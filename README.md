@@ -158,17 +158,21 @@ prompt: 24 chars -> 5 tokens
 prefill 0.15 s for 5 tokens (33.4 tok/s)
 ```
 
-Same machine, same model, single thread:
+Same machine, same model, single thread, same instrument (`llama-bench` style
+timing, 3 repeats, median):
 
 | Engine | Decode | Notes |
 |---|---:|---|
-| llama.cpp, AVX2 build | 24.02 tok/s | `llama-bench`, tg64 |
-| llama.cpp, native build | 28.47 tok/s | `llama-bench`, tg64 |
-| llm-rs | **30.0 tok/s** | `llm-gen`, greedy, 24 tokens |
+| llm.asm (assembly, 614 MiB Q8 weights) | **53.82 tok/s** | measured 2026-11-26, same VM |
+| llama.cpp, AVX2 build `0df4073` | 34.97 ± 0.23 tok/s | `llama-bench -p 0 -n 64 -t 1 -r 3` |
+| llm-rs | 26.2 tok/s | `llm-gen`, median of 11 runs |
 
-The gain comes from the row level AVX2 loop: feature detection runs once per
-row instead of once per 32 values, which took the engine from 24.6 to 30.0
-tok/s.
+An earlier version of this file claimed llm-rs was faster than llama.cpp at 30.0
+against 24.02 tok/s. That comparison was not controlled: the llama.cpp figure came
+from a run with a different thread setting, and llm-rs was timed on a shorter
+generation. With both sides measured by `llama-bench` semantics the order is the
+one above. The engine is 1.3x slower than llama.cpp and 2.1x slower than llm.asm
+on the same hardware, not faster.
 
 Vietnamese prompt check: `Thủ đô của Việt Nam là` encodes to 7 tokens and
 decodes back exactly. The tokenizer round trip is 5/5 on mixed English and
@@ -187,9 +191,10 @@ Kernel progression, single thread:
 | Packed: scales hoisted, values contiguous | 12.5 GB/s |
 | Packed plus raw pointers and a 2-block unroll | **17.9 GB/s** |
 
-Decoding 0.6B at Q8_0 reads 604 MB of weights per token, so 17.9 GB/s is worth
-about **33 tok/s** for this model, against 24 to 28 tok/s for llama.cpp single
-threaded on the same file. That is 1.2x to 1.4x on the same measurement.
+Decoding 0.6B at Q8_0 reads 604 MB of weights per token, so 17.9 GB/s caps this
+model at about 33 tok/s in this kernel. llama.cpp reaches 34.97 tok/s, that is
+22 GB/s, and llm.asm reaches 53.82 tok/s, 34 GB/s. The ceiling is not the machine,
+it is the kernel: the same memory delivers 34.3 GB/s to a plain scan.
 
 Memory ceiling measured on this VM with a 1 GiB scan: 34.3 GB/s single thread,
 40.2 GB/s with four. So the ceiling for 0.6B Q8 decode is about 66 tok/s.
@@ -198,8 +203,14 @@ Reference points, same machine, same model, decode only:
 
 | Engine | 1 thread | 4 threads |
 |---|---:|---:|
-| llama.cpp (Q8_0, AVX2 build) | 24.02 tok/s | 7.72 tok/s |
-| llama.cpp (Q8_0, native AVX-512 build) | 28.47 tok/s | 8.50 tok/s |
+| llama.cpp `0df4073`, AVX2 build | 34.97 ± 0.23 tok/s | 10.75 ± 3.65 tok/s |
+| llm-rs | 26.2 tok/s | 11.3 tok/s (3 workers + caller) |
+| llm.asm | 53.82 tok/s | 131.42 tok/s |
+
+llm.asm is the only engine here that gets faster with more threads on this box.
+It splits work by blocks with atomic claim, no per-matmul barrier, so threads
+never wait on each other. llama.cpp and llm-rs both barrier once per matmul, and
+on a 4 vCPU slice with 2 physical cores that barrier costs more than the split.
 
 ### Why threading does not help here
 
@@ -214,9 +225,35 @@ them. Its 4-thread run used 0.81 cores of CPU, that is, threads were blocked,
 not busy. Disabling AVX-512 in the build changed nothing (24.02 vs 28.47 tok/s),
 so instruction set is not the cause.
 
-This crate currently makes the same mistake: threads are spawned per call, so
-the parallel path measures 0.4x to 0.5x of single thread. That is the first
-thing to fix.
+llm-rs now keeps a persistent pool, which fixed scaling on a 24 thread desktop
+(Q4_K_M 15.4 to 33.1 tok/s) but still loses on this 4 vCPU VM (26.2 to 11.3),
+because it barriers per matmul the way llama.cpp does.
+
+
+## Against llama.cpp on the desktop (i7-13700F)
+
+Same files, same machine, decode only, 64 to 128 tokens. llama.cpp from the
+`ggml.llamacpp` winget package, `llama-bench -ngl 0 -t 8 -r 2`:
+
+| Engine | Q8_0 | Q4_K_M | Notes |
+|---|---:|---:|---|
+| llama.cpp, CPU only | **65.6 tok/s** | **98.4 tok/s** | 8 threads, `-ngl 0` |
+| llama.cpp, Vulkan (RTX 3060 Ti) | 369.6 tok/s | not run | GPU, 64 tokens |
+| llm-rs, default politeness | 27.2 tok/s | 28.4 to 30.7 tok/s | 8 workers + caller, 15 cores free |
+
+So on the user's own machine llama.cpp on the CPU is 2.4x faster on Q8_0 and
+about 3.3x faster on Q4_K_M. The gap is in the kernels, not the machine: our Q8
+row loop is worth 17.9 GB/s, llama.cpp holds 41.5 GB/s at 8 threads, and a plain
+memory scan on this box reaches far more than both.
+
+Ollama was not measured: its server accepts the TCP connection but never answers
+`/api/version` from the SSH session, and it ships the same ggml kernels as
+llama.cpp, so the CPU row above is the closest honest number. Its real advantage
+is GPU offload, which the Vulkan row shows.
+
+Also worth stating plainly: the first harness run of this engine claimed we were
+faster than llama.cpp. That was a config mismatch, corrected above and in the
+single thread table.
 
 ## Next steps, in order
 
