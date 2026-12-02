@@ -14,6 +14,8 @@ pub struct Config {
     pub threads: Option<usize>,
     /// `LLM_RS_FORCE_RAW`: take the slow dequantising path, for debugging.
     pub force_raw: bool,
+    /// `LLM_RS_NO_REPACK`: keep the plain per-row Q8_0 layout, for A/B runs.
+    pub repack: bool,
 }
 
 fn read() -> Config {
@@ -22,6 +24,7 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
+        repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
     }
 }
 

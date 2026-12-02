@@ -16,6 +16,7 @@ pub mod gemv;
 pub mod gguf;
 pub mod model;
 pub mod packed;
+pub mod packed4;
 pub mod pool;
 pub mod q4k;
 pub mod q6k;
