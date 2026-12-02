@@ -5,6 +5,7 @@
 use std::time::Instant;
 
 use llm_core::model::{KvCache, Model};
+use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
@@ -52,6 +53,14 @@ fn main() {
     );
     println!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
 
+    let threads: usize = std::env::var("LLM_RS_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let pool = if threads > 1 { Some(Pool::new(threads)) } else { None };
+    if let Some(p) = &pool {
+        println!("threads: {} + caller", p.size());
+    }
     let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
     let ids = tok.encode(prompt);
     println!("prompt: {} chars -> {} tokens: {:?}", prompt.chars().count(), ids.len(), ids);
@@ -59,7 +68,7 @@ fn main() {
     let mut logits = Vec::new();
     let t1 = Instant::now();
     for (pos, id) in ids.iter().enumerate() {
-        logits = model.forward(*id, pos, &mut kv);
+        logits = model.forward_pooled(*id, pos, &mut kv, pool.as_ref());
     }
     let prefill_s = t1.elapsed().as_secs_f64();
 
@@ -83,7 +92,7 @@ fn main() {
         if pos >= ctx {
             break;
         }
-        logits = model.forward(next, pos, &mut kv);
+        logits = model.forward_pooled(next, pos, &mut kv, pool.as_ref());
     }
     let gen_s = t2.elapsed().as_secs_f64();
 

@@ -103,7 +103,7 @@ pub fn gemv(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
 /// row instead of once per 32 values.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *const f32, nblk: usize) -> f32 {
+pub(crate) unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *const f32, nblk: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut acc = 0f32;
     let ones = _mm256_set1_epi16(1);
@@ -122,6 +122,51 @@ unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *const f32, n
         acc += *s.add(b) * *ad.add(b) * _mm_cvtsi128_si32(s32) as f32;
     }
     acc
+}
+
+/// Row dot over raw pointers, dispatching on the detected ISA once.
+pub(crate) unsafe fn row_ptr(
+    w: *const i8,
+    s: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    nblk: usize,
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return row_avx2(w, s, aq, ad, nblk);
+        }
+    }
+    let mut acc = 0f32;
+    for b in 0..nblk {
+        let mut sum = 0i32;
+        for i in 0..QK8_0 {
+            sum += (*w.add(b * QK8_0 + i) as i32) * (*aq.add(b * QK8_0 + i) as i32);
+        }
+        acc += *s.add(b) * *ad.add(b) * sum as f32;
+    }
+    acc
+}
+
+/// Rows `start..end` of the product, for the caller side of a pool split.
+pub fn gemv_rows(p: &PackedQ8, act: &ActQ8, start: usize, end: usize) -> Vec<f32> {
+    let bpr = p.blocks_per_row();
+    let mut out = vec![0f32; end.saturating_sub(start)];
+    for r in start..end {
+        // SAFETY: row r is inside the packed buffer, and the activation buffers
+        // cover cols values.
+        out[r - start] = unsafe {
+            row_ptr(
+                p.q.as_ptr().add(r * p.cols),
+                p.scales.as_ptr().add(r * bpr),
+                act.q.as_ptr(),
+                act.d.as_ptr(),
+                bpr,
+            )
+        };
+    }
+    out
 }
 
 /// Same product, but the inner loop walks raw pointers and unrolls two blocks.

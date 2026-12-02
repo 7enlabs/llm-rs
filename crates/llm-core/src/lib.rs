@@ -10,10 +10,14 @@
 //! - [`gemv`]: int8 matrix-vector product, AVX2 with a scalar fallback
 
 pub mod dequant;
+pub mod formats;
 pub mod gemv;
 pub mod gguf;
 pub mod model;
 pub mod packed;
+pub mod pool;
+pub mod q4k;
+pub mod q6k;
 pub mod quant;
 pub mod tokenizer;
 
