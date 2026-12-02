@@ -22,5 +22,5 @@ python3 - "$tmp" "$runs" <<'PY'
 import statistics, sys
 vals = [float(x) for x in open(sys.argv[1])]
 vals.sort()
-print(f"runs={sys.argv[2]} min={vals[0]:.1f} median={statistics.median(vals):.1f} max={vals[-1]:.1f} tok/s")
+print(f"runs={sys.argv[2]} min={vals[0]:.1f} median={statistics.median(vals):.1f} max={vals[-1]:.1f} spread={vals[-1]-vals[0]:.1f} tok/s")
 PY
