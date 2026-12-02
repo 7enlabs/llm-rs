@@ -37,7 +37,7 @@ fn main() {
     drop(g);
 
     let t0 = Instant::now();
-    let model = match Model::load(path) {
+    let model = match Model::load(path, llm_core::config::get().force_raw) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("load failed: {e}");
