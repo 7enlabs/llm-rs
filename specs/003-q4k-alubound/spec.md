@@ -2,7 +2,7 @@
 
 **Feature branch**: `003-q4k-alubound`
 **Created**: 2026-12-03
-**Status**: Draft. Baseline measured on the idle work box; no code written yet.
+**Status**: Open. Option 1 (four row grouping) tried and REJECTED: Q4_K_M 33.3 tok/s with it, 33.1 without, spreads 2.1% and 2.7%, so +0.6% is noise. Code removed, not shipped. Option 2 (table lookup) is next.
 
 ## The measurement that motivates this
 
