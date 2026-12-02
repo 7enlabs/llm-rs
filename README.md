@@ -249,10 +249,17 @@ loop around it. The gap is in the kernels, not the machine: our Q8
 row loop is worth 17.9 GB/s, llama.cpp holds 41.5 GB/s at 8 threads, and a plain
 memory scan on this box reaches far more than both.
 
-Ollama was not measured: its server accepts the TCP connection but never answers
-`/api/version` from the SSH session, and it ships the same ggml kernels as
-llama.cpp, so the CPU row above is the closest honest number. Its real advantage
-is GPU offload, which the Vulkan row shows.
+Ollama, same machine, `qwen3:0.6b` (522 MB, Q4_K_M class) through
+`/api/generate` with `num_predict: 96`:
+
+| Mode | Decode |
+|---|---:|
+| CPU (`num_gpu: 0`) | 89.1 tok/s |
+| GPU (`num_gpu: 99`) | 220.3 tok/s |
+
+So the CPU ordering on the user's machine is llama.cpp 98.4, Ollama 89.1, llm-rs
+28.4 to 30.7 tok/s on Q4_K_M. Ollama sits just under llama.cpp because it is the
+same ggml kernels with different thread defaults, and it adds a GPU path.
 
 Also worth stating plainly: the first harness run of this engine claimed we were
 faster than llama.cpp. That was a config mismatch, corrected above and in the
