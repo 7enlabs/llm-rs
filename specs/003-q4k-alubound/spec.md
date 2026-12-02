@@ -1,0 +1,81 @@
+# Feature Specification: Q4_K throughput
+
+**Feature branch**: `003-q4k-alubound`
+**Created**: 2026-12-03
+**Status**: Draft. Baseline measured on the idle work box; no code written yet.
+
+## The measurement that motivates this
+
+Same box, same binary, one thread, five runs each, spread under 11%:
+
+| Model | Bytes | Decode | Effective bandwidth |
+|---|---:|---:|---:|
+| Q8_0 | 639 MB | 37.0 tok/s | 23.6 GB/s |
+| Q4_K_M | 397 MB | 33.3 tok/s | **13.2 GB/s** |
+
+Q4_K reads 38% fewer bytes and is **10% slower**. That is the whole problem: the kernel,
+not the memory, is the limit.
+
+## Why (hypothesis, with arithmetic)
+
+Q8_0 reads 1.06 bytes per weight and does one `maddubs` per 32 values. Q4_K reads 0.56
+bytes per weight but must split each byte into low and high nibbles and do two `maddubs`
+per 32 bytes. ALU work per byte roughly doubles while bytes per weight halve, so if the
+kernel is ALU bound the bandwidth number falls by about half: 23.6 to 13.2 is 0.56x, which
+matches. This is a hypothesis until a variant changes one variable and the number moves.
+
+## User story 1 - Q4_K earns its smaller file (Priority: P1)
+
+Someone picks Q4_K_M because it is smaller and expects it to be faster. Today it is slower.
+
+**Independent test**: `scripts/bench-clean.sh <q4km> 1 96 5` against the Q8_0 run.
+
+**Acceptance scenarios**:
+
+1. **Given** the same prompt and thread count, **when** both quants run, **then** Q4_K_M
+   median is at least 1.15x the Q8_0 median, reflecting its 38% smaller file.
+2. **Given** the new kernel, **when** compared with the current scalar reference, **then**
+   results are bit identical for every row.
+
+## Requirements
+
+- **FR-001**: Q4_K GEMV MUST reach at least 23 GB/s of weight bytes on the work box, matching
+  today's Q8_0 number within 3%.
+- **FR-002**: decode of 0.6B Q4_K_M MUST reach at least 43 tok/s single thread (1.15x of 37.0).
+- **FR-003**: results MUST stay bit identical to the current kernel for every row, including
+  the min-term subtraction.
+- **FR-004**: the change MUST NOT raise peak memory by more than 5%, and MUST NOT change the
+  GGUF loader's accepted files.
+- **FR-005**: any instruction used MUST be feature-detected and have a working fallback; a
+  kernel that crashes on a CPU without the feature is not shippable.
+
+## Edge cases
+
+- CPU without AVX2: fall back to scalar, correctness unchanged, speed untested.
+- cols not a multiple of 256: rejected at load with the tensor name.
+- Tail rows in a four-row grouping: plain path, not padded.
+
+## Options, ranked by expected gain over cost
+
+1. **Four-row grouping for Q4_K** (same idea as spec 001, already proven +12% there):
+   one activation load amortised over four rows. Medium cost, moderate gain.
+2. **Table lookup on 4-bit groups** (T-MAC style): replace multiply by indexed lookup of
+   precomputed partial sums. Large gain possible, large cost, needs a rewrite.
+3. **VNNI** (`vpdpbusd`): one instruction per 4 bytes. Rejected before as a default because it
+   crashed on the i7-13700F; only viable feature-detected, and the Zen box is where it would
+   pay.
+4. **AVX-512** where available: more registers for the nibble split. Free on the right CPU,
+   nothing on this one.
+
+## Success criteria
+
+| Criterion | Measure |
+|---|---|
+| Bandwidth | Q4_K GEMV at least 23 GB/s |
+| Decode | Q4_K_M at least 43 tok/s, spread under 20% |
+| Exactness | zero difference against the current kernel |
+| Safety | runs on AVX2-only CPU without crashing |
+
+## Out of scope
+
+Quantisation changes that alter weights, speculative decoding, batching.
