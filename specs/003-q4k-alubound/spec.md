@@ -2,7 +2,7 @@
 
 **Feature branch**: `003-q4k-alubound`
 **Created**: 2026-12-03
-**Status**: Open. Option 1 (four row grouping) tried and REJECTED: Q4_K_M 33.3 tok/s with it, 33.1 without, spreads 2.1% and 2.7%, so +0.6% is noise. Code removed, not shipped. Option 2 (table lookup) is next.
+**Status**: Open. Option 1 rejected on measurement. Source reading of llama.cpp explains why: its Q4_K dot applies the 6-bit scales in *integer* and converts to float once per superblock, which needs one activation scale per 256 values (q8_K), while our activations carry a scale per 32. Porting it is a two-part change: activation format plus kernel. Option 2 (table lookup) stays as the fallback.
 
 ## The measurement that motivates this
 
@@ -66,6 +66,29 @@ Someone picks Q4_K_M because it is smaller and expects it to be faster. Today it
    pay.
 4. **AVX-512** where available: more registers for the nibble split. Free on the right CPU,
    nothing on this one.
+
+## What the source says (llama.cpp, quants.c, AVX2 path)
+
+```c
+p16l = _mm256_maddubs_epi16(q4l, q8l);
+p16l = _mm256_madd_epi16(scale_l, p16l);      // scale multiplied as an integer
+sumi = _mm256_add_epi32(sumi, sumj);          // accumulate the whole superblock in i32
+acc  = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(sumi), acc);   // one float convert
+```
+
+Two consequences we cannot copy for free:
+
+1. Its activation is `block_q8_K`: **one float scale per 256 values** plus per-16 integer
+   scales. Ours (`ActQ8`) carries a float scale per 32. With a scale per 32, the float
+   multiply cannot be hoisted out of the sub-block loop.
+2. Because of (1), results differ in the last bits from our current kernel, so the bit-exact
+   requirement in FR-003 has to become a tolerance plus a top-1 token check.
+
+## Decision needed before task 8
+
+Either accept `max |diff| <= 1e-4` relative and an unchanged top-1 token on 32 prompts, or keep
+bit-exactness and stop at option 2 (table lookup). The measurement in this spec is the input to
+that decision, not a substitute for it.
 
 ## Success criteria
 
