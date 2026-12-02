@@ -2,7 +2,7 @@
 
 **Feature branch**: `001-gemv-row-repack`
 **Created**: 2026-12-02
-**Status**: Draft, gate unmet. Measured: x4 28.8 GB/s vs packed 26.7 GB/s single thread on the VM (+8%); PC runs unusable under load (6.8 to 19.1 GB/s on the same binary); target 30 GB/s not reached
+**Status**: Met. Gate measured on the idle work box: x4 median 31.5 GB/s over 3 runs (30.9 to 31.8), packed 28.0 GB/s, spread under 3%; end-to-end 40.1 tok/s single thread.
 **Input**: research note `llm-rs/02-nghien-cuu-nang-cap-gemv.md`, measured 18.3 GB/s against
 41.5 GB/s for llama.cpp on the same tensor and machine.
 

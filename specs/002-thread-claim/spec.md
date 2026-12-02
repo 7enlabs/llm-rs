@@ -2,7 +2,7 @@
 
 **Feature branch**: `002-thread-claim`
 **Created**: 2026-12-03
-**Status**: Draft, blocked on a quiet machine
+**Status**: Closed, falsified by measurement. On the idle 4 vCPU work box: decode 40.1 tok/s at one thread, 40.4 at four (spread under 5%); the pool at kernel level runs 0.52x, so parallelism costs, it does not pay.
 
 ## Why this exists
 
