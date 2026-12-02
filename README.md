@@ -241,8 +241,11 @@ Same files, same machine, decode only, 64 to 128 tokens. llama.cpp from the
 | llama.cpp, Vulkan (RTX 3060 Ti) | 369.6 tok/s | not run | GPU, 64 tokens |
 | llm-rs, default politeness | 27.2 tok/s | 28.4 to 30.7 tok/s | 8 workers + caller, 15 cores free |
 
-So on the user's own machine llama.cpp on the CPU is 2.4x faster on Q8_0 and
-about 3.3x faster on Q4_K_M. The gap is in the kernels, not the machine: our Q8
+Kernel level, same tensor (`token_embd.weight`, 157.6 MiB), `llm-bench`:
+llm-rs reads it at **18.3 GB/s** on one thread, and llama.cpp sustains **41.5 GB/s**
+at eight. So on the user's own machine llama.cpp on the CPU is 2.4x faster on Q8_0
+and about 3.3x faster on Q4_K_M, and the deficit is inside the GEMV, not in the
+loop around it. The gap is in the kernels, not the machine: our Q8
 row loop is worth 17.9 GB/s, llama.cpp holds 41.5 GB/s at 8 threads, and a plain
 memory scan on this box reaches far more than both.
 
