@@ -99,6 +99,31 @@ pub fn gemv(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
     out
 }
 
+/// Whole-row dot in one AVX2 function, so feature detection happens once per
+/// row instead of once per 32 values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *const f32, nblk: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = 0f32;
+    let ones = _mm256_set1_epi16(1);
+    for b in 0..nblk {
+        let wv = _mm256_loadu_si256(w.add(b * QK8_0) as *const __m256i);
+        let av = _mm256_loadu_si256(aq.add(b * QK8_0) as *const __m256i);
+        let signed_a = _mm256_sign_epi8(av, wv);
+        let abs_w = _mm256_sign_epi8(wv, wv);
+        let prod = _mm256_maddubs_epi16(abs_w, signed_a);
+        let sum16 = _mm256_madd_epi16(prod, ones);
+        let lo = _mm256_castsi256_si128(sum16);
+        let hi = _mm256_extracti128_si256(sum16, 1);
+        let s32 = _mm_add_epi32(lo, hi);
+        let s32 = _mm_hadd_epi32(s32, s32);
+        let s32 = _mm_hadd_epi32(s32, s32);
+        acc += *s.add(b) * *ad.add(b) * _mm_cvtsi128_si32(s32) as f32;
+    }
+    acc
+}
+
 /// Same product, but the inner loop walks raw pointers and unrolls two blocks.
 /// Every addition stays in the same order as [`gemv`], so results are identical.
 pub fn gemv_fast(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
@@ -111,26 +136,13 @@ pub fn gemv_fast(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
         if std::is_x86_feature_detected!("avx2") {
             let wq = p.q.as_ptr();
             let aq = act.q.as_ptr();
+            let ad = act.d.as_ptr();
             for r in 0..p.rows {
-                let srow = &p.scales[r * bpr..(r + 1) * bpr];
+                let srow = unsafe { p.scales.as_ptr().add(r * bpr) };
                 let row = unsafe { wq.add(r * p.cols) };
-                let mut acc = 0f32;
-                let mut b = 0usize;
-                while b + 1 < bpr {
-                    // SAFETY: bounds are covered by the asserts above; both
-                    // buffers hold rows * cols and cols values respectively.
-                    let s0 = unsafe { dot_avx2(row.add(b * QK8_0), aq.add(b * QK8_0)) };
-                    let s1 = unsafe { dot_avx2(row.add((b + 1) * QK8_0), aq.add((b + 1) * QK8_0)) };
-                    acc += srow[b] * act.d[b] * s0 as f32;
-                    acc += srow[b + 1] * act.d[b + 1] * s1 as f32;
-                    b += 2;
-                }
-                while b < bpr {
-                    let s0 = unsafe { dot_avx2(row.add(b * QK8_0), aq.add(b * QK8_0)) };
-                    acc += srow[b] * act.d[b] * s0 as f32;
-                    b += 1;
-                }
-                out[r] = acc;
+                // SAFETY: row holds cols values, scales hold bpr entries, and
+                // the activation buffers cover cols values.
+                out[r] = unsafe { row_avx2(row, srow, aq, ad, bpr) };
             }
             return out;
         }

@@ -1,0 +1,139 @@
+//! End to end generation: prompt in, text out, tokens per second printed.
+//!
+//! usage: llm-gen <model.gguf> "<prompt>" [n_predict] [temperature]
+
+use std::time::Instant;
+
+use llm_core::model::{KvCache, Model};
+use llm_core::tokenizer::Tokenizer;
+use llm_core::Gguf;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("usage: llm-gen <model.gguf> \"<prompt>\" [n_predict] [temperature]");
+        std::process::exit(2);
+    }
+    let path = &args[1];
+    let prompt = &args[2];
+    let n_predict: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(32);
+    let temp: f32 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+
+    let g = match Gguf::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("open failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Some(t) => t,
+        None => {
+            eprintln!("no tokenizer in this GGUF");
+            std::process::exit(1);
+        }
+    };
+    drop(g);
+
+    let t0 = Instant::now();
+    let model = match Model::load(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("load failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let load_s = t0.elapsed().as_secs_f64();
+    let cfg = model.cfg;
+    let ctx = cfg.ctx.min(4096);
+    println!(
+        "loaded in {load_s:.1} s: {} layers, {} heads ({} kv), dim {}, vocab {}",
+        cfg.n_layer, cfg.n_head, cfg.n_head_kv, cfg.n_embd, cfg.vocab
+    );
+    println!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
+
+    let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+    let ids = tok.encode(prompt);
+    println!("prompt: {} chars -> {} tokens: {:?}", prompt.chars().count(), ids.len(), ids);
+
+    let mut logits = Vec::new();
+    let t1 = Instant::now();
+    for (pos, id) in ids.iter().enumerate() {
+        logits = model.forward(*id, pos, &mut kv);
+    }
+    let prefill_s = t1.elapsed().as_secs_f64();
+
+    let mut out_ids = Vec::new();
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    let t2 = Instant::now();
+    for step in 0..n_predict {
+        let next = if temp <= 0.0 {
+            argmax(&logits)
+        } else {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            sample(&logits, temp, rng)
+        };
+        if next == tok.eos {
+            break;
+        }
+        out_ids.push(next);
+        let pos = ids.len() + step;
+        if pos >= ctx {
+            break;
+        }
+        logits = model.forward(next, pos, &mut kv);
+    }
+    let gen_s = t2.elapsed().as_secs_f64();
+
+    let text = tok.decode(&out_ids);
+    println!("\n--- output ({:.2} s, {:.1} tok/s) ---", gen_s, out_ids.len() as f64 / gen_s.max(1e-9));
+    println!("{text}");
+    println!(
+        "\nprefill {:.2} s for {} tokens ({:.1} tok/s), decode {} tokens",
+        prefill_s,
+        ids.len(),
+        ids.len() as f64 / prefill_s.max(1e-9),
+        out_ids.len()
+    );
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, x) in v.iter().enumerate() {
+        if *x > bv {
+            bv = *x;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn sample(v: &[f32], temp: f32, rnd: u64) -> u32 {
+    let mut m = f32::NEG_INFINITY;
+    for x in v {
+        if *x > m {
+            m = *x;
+        }
+    }
+    let mut sum = 0f64;
+    let probs: Vec<f64> = v
+        .iter()
+        .map(|x| {
+            let p = (((*x - m) / temp) as f64).exp();
+            sum += p;
+            p
+        })
+        .collect();
+    let target = (rnd as f64 / u64::MAX as f64) * sum;
+    let mut acc = 0f64;
+    for (i, p) in probs.iter().enumerate() {
+        acc += p;
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    (probs.len() - 1) as u32
+}
