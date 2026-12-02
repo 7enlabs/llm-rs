@@ -199,22 +199,6 @@ pub fn gemv_fast(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
     let bpr = p.blocks_per_row();
     let mut out = vec![0f32; p.rows];
 
-    if std::env::var("LLM_RS_PERROW").is_ok() {
-        for r in 0..p.rows {
-            // SAFETY: row r is inside the buffers.
-            out[r] = unsafe {
-                row_ptr(
-                    p.q.as_ptr().add(r * p.cols),
-                    p.scales.as_ptr().add(r * bpr),
-                    act.q.as_ptr(),
-                    act.d.as_ptr(),
-                    bpr,
-                )
-            };
-        }
-        return out;
-    }
-
     #[cfg(target_arch = "x86_64")]
     {
         let args = (

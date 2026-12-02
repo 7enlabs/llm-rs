@@ -70,93 +70,11 @@ pub fn pack_q4_k(w: &[u8], rows: usize, cols: usize) -> PackedQ4K {
     }
 }
 
-#[inline]
-fn sum_i8(v: &[i8]) -> i32 {
-    let mut s = 0i32;
-    for x in v {
-        s += *x as i32;
-    }
-    s
-}
-
-/// Sum of `q * x` for 32 unsigned 4-bit values against 32 int8 activations.
-#[inline]
-fn dot_u8_i8(q: &[u8; 32], a: &[i8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: both inputs are 32 bytes long.
-            return unsafe { dot_u8_i8_avx2(q.as_ptr(), a.as_ptr()) };
-        }
-    }
-    let mut s = 0i32;
-    for i in 0..32 {
-        s += q[i] as i32 * a[i] as i32;
-    }
-    s
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_u8_i8_avx2(q: *const u8, a: *const i8) -> i32 {
-    use std::arch::x86_64::*;
-    let qv = _mm256_loadu_si256(q as *const __m256i);
-    let av = _mm256_loadu_si256(a as *const __m256i);
-    // q is unsigned 0..15, a is signed: maddubs does exactly this product.
-    let pairs = _mm256_maddubs_epi16(qv, av);
-    let sums = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-    let lo = _mm256_castsi256_si128(sums);
-    let hi = _mm256_extracti128_si256(sums, 1);
-    let s = _mm_add_epi32(lo, hi);
-    let s = _mm_hadd_epi32(s, s);
-    let s = _mm_hadd_epi32(s, s);
-    _mm_cvtsi128_si32(s)
-}
 
 
-/// One 64 value chunk: 32 packed bytes hold 32 low and 32 high nibbles.
-/// Returns (dot_lo, dot_hi, sum_lo, sum_hi) where sums are of the activations.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn chunk64_avx2(q: *const u8, a_lo: *const i8, a_hi: *const i8) -> (i32, i32) {
-    use std::arch::x86_64::*;
-    let mask = _mm256_set1_epi8(0x0f);
-    let raw = _mm256_loadu_si256(q as *const __m256i);
-    let lo = _mm256_and_si256(raw, mask);
-    let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask);
-    let alo = _mm256_loadu_si256(a_lo as *const __m256i);
-    let ahi = _mm256_loadu_si256(a_hi as *const __m256i);
 
-    let db = |qv: __m256i, av: __m256i| -> i32 {
-        let pairs = _mm256_maddubs_epi16(qv, av);
-        let sums = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-        let s = _mm_add_epi32(
-            _mm256_castsi256_si128(sums),
-            _mm256_extracti128_si256(sums, 1),
-        );
-        let s = _mm_hadd_epi32(s, s);
-        _mm_cvtsi128_si32(_mm_hadd_epi32(s, s))
-    };
-    (db(lo, alo), db(hi, ahi))
-}
 
-/// Scalar version of the same chunk product.
-fn chunk64(q: &[u8], a_lo: &[i8], a_hi: &[i8]) -> (i32, i32) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: q has 32 bytes, each activation slice has 32 values.
-            return unsafe { chunk64_avx2(q.as_ptr(), a_lo.as_ptr(), a_hi.as_ptr()) };
-        }
-    }
-    let mut lo = 0i32;
-    let mut hi = 0i32;
-    for i in 0..32 {
-        lo += (q[i] & 0x0f) as i32 * a_lo[i] as i32;
-        hi += (q[i] >> 4) as i32 * a_hi[i] as i32;
-    }
-    (lo, hi)
-}
+
 
 
 /// One full row of the Q4_K product, AVX2, unpacking inside the loop so feature

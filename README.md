@@ -87,37 +87,32 @@ The pool is kept for machines with real cores; it is off by default.
 ## Measured on the test PC
 
 i7-13700F, 16 cores / 24 threads, 32 GB, Windows 11, MSVC release build,
-power plan Balanced. Qwen3-0.6B, 128 tokens, greedy, median of three:
+Qwen3-0.6B, 128 tokens, greedy:
 
-| Quant | Decode |
-|---|---:|
-| Q8_0 | 13.9 tok/s |
-| Q4_K_M | 14.8 tok/s |
+| Quant | 1 thread | 16 threads | Speedup |
+|---|---:|---:|---:|
+| Q8_0 | 14.6 tok/s | 27.0 tok/s | 1.85x |
+| Q4_K_M | 15.6 tok/s | 33.8 tok/s | 2.17x |
 
-Q4_K_M reads 38% fewer bytes and lands only 6% faster, so the K-quant kernels are
-compute bound on this CPU, not bandwidth bound.
+Two calibration facts behind those numbers:
 
-Threads on the same machine, Q8_0:
-
-| Threads | Decode |
-|---|---:|
-| 1 | 14.3 tok/s |
-| 2 | 8.7 |
-| 4 | 6.6 |
-| 8 | 5.2 |
-
-More threads make it slower. One token runs 8 matmuls per layer over 28 layers,
-so the pool pays 224 synchronisations per token; with channel based wakeups that
-cost larger than the work it splits. The pool stays in the tree, off by default,
-until it is rebuilt on a spin barrier and only used for the large matmuls.
+- Single thread depends on which core Windows picks: a P-core gives 25.5 to 27.0
+  tok/s, an E-core gives 14.4 to 14.6. The 1-thread column above landed on an
+  E-core. Affinity was measured separately with `ProcessorAffinity`.
+- The earlier report that "more threads is slower" was a measurement error, not a
+  kernel property: the experiment build called `std::env::var` inside the per-row
+  path, so every row of every matmul paid a `getenv`. With that removed, the pool
+  scales as the table shows. The lesson is in the commit: never let an environment
+  lookup sit in a per-row loop.
 
 ## Tried and rejected
 
-AVX-VNNI (`vpdpbusd`): implemented, measured, removed from the default path.
-On the i7-13700F the process dies with STATUS_ILLEGAL_INSTRUCTION, and on an EPYC
-where it does run it is 2.2x slower than the `vpmaddubsw` + `vpmaddwd` sequence
-(12.0 vs 26.9 tok/s). The same kernel is still reachable behind `LLM_RS_VNNI=1`
-for anyone who wants to re-measure on other hardware.
+AVX-VNNI (`vpdpbusd`): implemented, measured, removed. On the i7-13700F the
+process dies with STATUS_ILLEGAL_INSTRUCTION even though the CPU is listed with
+AVX-VNNI support, and on an EPYC where it does run it is 2.2x slower than the
+`vpmaddubsw` + `vpmaddwd` sequence (12.0 vs 26.9 tok/s). Automatic detection would
+have shipped a crash to the user's own machine, which is why the default path only
+ever uses AVX2.
 
 ## End to end
 

@@ -7,7 +7,7 @@
 //! the dot in two halves.
 
 use crate::dequant::{f16_to_f32, Q6_K_SIZE, QK_K};
-use crate::quant::{ActQ8, QK};
+use crate::quant::ActQ8;
 
 #[derive(Debug, Clone)]
 pub struct PackedQ6K {
@@ -48,133 +48,10 @@ pub fn pack_q6_k(w: &[u8], rows: usize, cols: usize) -> PackedQ6K {
     }
 }
 
-#[inline]
-fn dot16(q: &[i8], a: &[i8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: both slices hold 16 bytes.
-            return unsafe { dot16_avx2(q.as_ptr(), a.as_ptr()) };
-        }
-    }
-    let mut s = 0i32;
-    for i in 0..16 {
-        s += q[i] as i32 * a[i] as i32;
-    }
-    s
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot16_avx2(q: *const i8, a: *const i8) -> i32 {
-    use std::arch::x86_64::*;
-    let qv = _mm_loadu_si128(q as *const __m128i);
-    let av = _mm_loadu_si128(a as *const __m128i);
-    let signed_a = _mm_sign_epi8(av, qv);
-    let abs_q = _mm_sign_epi8(qv, qv);
-    let pairs = _mm_maddubs_epi16(abs_q, signed_a);
-    let sums = _mm_madd_epi16(pairs, _mm_set1_epi16(1));
-    let s = _mm_hadd_epi32(sums, sums);
-    let s = _mm_hadd_epi32(s, s);
-    _mm_cvtsi128_si32(s)
-}
 
 
-/// One 128 value chunk: four groups of 32 signed values built from nibbles and
-/// high bits, each group split in two halves of 16 for the 16 value scales.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn chunk128_avx2(
-    ql: *const u8,
-    qh: *const u8,
-    a: *const i8,
-    d: *const f32,
-    sc: *const f32,
-) -> f32 {
-    use std::arch::x86_64::*;
-    let m0f = _mm256_set1_epi8(0x0f);
-    let m03 = _mm256_set1_epi8(0x03);
-    let c32 = _mm256_set1_epi8(32);
 
-    let qa = _mm256_loadu_si256(ql as *const __m256i); // ql[0..32]
-    let qb = _mm256_loadu_si256(ql.add(32) as *const __m256i); // ql[32..64]
-    let h = _mm256_loadu_si256(qh as *const __m256i);
 
-    let lo_a = _mm256_and_si256(qa, m0f);
-    let lo_b = _mm256_and_si256(qb, m0f);
-    let hi_a = _mm256_and_si256(_mm256_srli_epi16(qa, 4), m0f);
-    let hi_b = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m0f);
-
-    let g0 = _mm256_sub_epi8(
-        _mm256_or_si256(lo_a, _mm256_slli_epi16(_mm256_and_si256(h, m03), 4)),
-        c32,
-    );
-    let g1 = _mm256_sub_epi8(
-        _mm256_or_si256(lo_b, _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), m03), 4)),
-        c32,
-    );
-    let g2 = _mm256_sub_epi8(
-        _mm256_or_si256(hi_a, _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), m03), 4)),
-        c32,
-    );
-    let g3 = _mm256_sub_epi8(
-        _mm256_or_si256(hi_b, _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m03), 4)),
-        c32,
-    );
-
-    let groups = [g0, g1, g2, g3];
-    let mut acc = 0f32;
-    for g in 0..4 {
-        let av = _mm256_loadu_si256(a.add(g * 32) as *const __m256i);
-        let qv = groups[g];
-        let signed_a = _mm256_sign_epi8(av, qv);
-        let abs_q = _mm256_sign_epi8(qv, qv);
-        let pairs = _mm256_maddubs_epi16(abs_q, signed_a);
-        let sums = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-        // each 128-bit lane holds 16 values, matching one 16 value scale
-        let lane_lo = _mm_add_epi32(
-            _mm256_castsi256_si128(sums),
-            _mm_srli_si128(_mm256_castsi256_si128(sums), 8),
-        );
-        let lane_hi_full = _mm256_extracti128_si256(sums, 1);
-        let lane_hi = _mm_add_epi32(lane_hi_full, _mm_srli_si128(lane_hi_full, 8));
-        let s0 = _mm_cvtsi128_si32(_mm_hadd_epi32(lane_lo, lane_lo));
-        let s1 = _mm_cvtsi128_si32(_mm_hadd_epi32(lane_hi, lane_hi));
-        acc += *d.add(g) * (*sc.add(g * 2) * s0 as f32 + *sc.add(g * 2 + 1) * s1 as f32);
-    }
-    acc
-}
-
-/// Scalar version of one 128 value chunk.
-fn chunk128(ql: &[u8], qh: &[u8], a: &[i8], d: &[f32], sc: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: ql has 64 bytes, qh 32, a 128 values, d 4, sc 8.
-            return unsafe { chunk128_avx2(ql.as_ptr(), qh.as_ptr(), a.as_ptr(), d.as_ptr(), sc.as_ptr()) };
-        }
-    }
-    let mut acc = 0f32;
-    for g in 0..4 {
-        let mut q = [0i8; 32];
-        for j in 0..32 {
-            let lo_a = ql[j];
-            let lo_b = ql[j + 32];
-            let hb = qh[j];
-            q[j] = match g {
-                0 => ((lo_a & 0x0f) | ((hb & 3) << 4)) as i8,
-                1 => ((lo_b & 0x0f) | (((hb >> 2) & 3) << 4)) as i8,
-                2 => ((lo_a >> 4) | (((hb >> 4) & 3) << 4)) as i8,
-                _ => ((lo_b >> 4) | (((hb >> 6) & 3) << 4)) as i8,
-            } - 32;
-        }
-        let aa = &a[g * 32..g * 32 + 32];
-        let s0 = dot16(&q[0..16], &aa[0..16]);
-        let s1 = dot16(&q[16..32], &aa[16..32]);
-        acc += d[g] * (sc[g * 2] * s0 as f32 + sc[g * 2 + 1] * s1 as f32);
-    }
-    acc
-}
 
 
 /// One full row of the Q6_K product, AVX2, with the unpack inside the loop.
