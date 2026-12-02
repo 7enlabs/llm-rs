@@ -318,7 +318,7 @@ impl Model {
         let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
         // Keeps the generic path testable: with this set, quantized matrices go
         // through Raw (dequant per row) instead of their native kernel.
-        let force_raw = std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1");
+        let force_raw = crate::config::get().force_raw;
         for t in &g.tensors {
             let rows = t.rows() as usize;
             let cols = t.cols() as usize;
