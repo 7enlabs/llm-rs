@@ -119,6 +119,24 @@ Two calibration facts behind those numbers:
   scales as the table shows. The lesson is in the commit: never let an environment
   lookup sit in a per-row loop.
 
+
+## Threads and courtesy
+
+A generation run is a guest on the machine. Defaults follow that:
+
+- Fewer than 8 logical processors: single threaded. A 4 vCPU box loses more to
+  synchronisation than it gains (25.1 tok/s single against 14.2 with two workers).
+- Otherwise: `min(8, cores / 2)` workers plus the calling thread, and the worker
+  threads are created at `THREAD_PRIORITY_BELOW_NORMAL` so Windows and whatever
+  the person is doing keep their share.
+- `LLM_RS_THREADS=N` overrides the worker count, clamped to `cores - 1`.
+  `LLM_RS_THREADS=0` forces single threaded.
+
+On the i7-13700F this means 8 workers plus the caller out of 24 logical cores,
+leaving 15 for the system, and Qwen3-0.6B Q4_K_M decodes at 30.7 tok/s. Asking for
+all 16 workers reaches 33.1 tok/s, so the polite setting costs about 7% of peak
+speed and gives back most of the machine.
+
 ## Tried and rejected
 
 AVX-VNNI (`vpdpbusd`): implemented, measured, removed. On the i7-13700F the
