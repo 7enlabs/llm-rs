@@ -10,9 +10,11 @@ This is a scaffold with measurements, not a production engine.
 
 | Item | Value |
 |---|---|
-| Tests | 15 passing (`cargo test`) |
+| Tests | 23 passing (`cargo test`) |
 | Dependencies | none |
 | Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed |
+| Model | Qwen3 decoder: GQA, per-head QK norm, RoPE, SwiGLU, tied output |
+| Tokenizer | byte level BPE from GGUF, round trip 5/5 on mixed English and Vietnamese |
 | Targets | x86-64 (AVX2), scalar fallback |
 
 ## Layout
@@ -22,7 +24,11 @@ crates/llm-core/src/gguf.rs      GGUF header, metadata, tensor index, tensor rea
 crates/llm-core/src/dequant.rs   dequantization, ported from ggml-quants.c
 crates/llm-core/src/quant.rs     f32 to int8 activations, one scale per 32 values
 crates/llm-core/src/gemv.rs      int8 GEMV, AVX2 abs/sign + vpmaddubsw
+crates/llm-core/src/packed.rs    packed weights, row level AVX2, parallel rows
+crates/llm-core/src/model.rs     Qwen3 decoder with KV cache
+crates/llm-core/src/tokenizer.rs byte level BPE from GGUF metadata
 crates/llm-bench/src/main.rs     benchmark against a real GGUF tensor
+crates/llm-bench/src/bin/llm-gen.rs   prompt in, text out, tokens per second
 ```
 
 ## Run
@@ -31,7 +37,38 @@ crates/llm-bench/src/main.rs     benchmark against a real GGUF tensor
 cargo test
 cargo run --release -p llm-bench -- /path/to/model.gguf
 cargo run --release -p llm-bench -- /path/to/model.gguf token_embd.weight 20 4
+cargo run --release -p llm-bench --bin llm-gen -- /path/to/model.gguf "The capital of France is" 24 0
 ```
+
+`llm-gen` arguments: model, prompt, tokens to generate, temperature (0 = greedy).
+
+## End to end
+
+Qwen3-0.6B-Q8_0, single thread, greedy, this machine:
+
+```
+loaded in 1.0 s: 28 layers, 16 heads (8 kv), dim 1024, vocab 151936
+prompt: 24 chars -> 5 tokens
+--- output (0.80 s, 30.0 tok/s) ---
+ Paris. The capital of France is also the capital of the Republic of France.
+prefill 0.15 s for 5 tokens (33.4 tok/s)
+```
+
+Same machine, same model, single thread:
+
+| Engine | Decode | Notes |
+|---|---:|---|
+| llama.cpp, AVX2 build | 24.02 tok/s | `llama-bench`, tg64 |
+| llama.cpp, native build | 28.47 tok/s | `llama-bench`, tg64 |
+| llm-rs | **30.0 tok/s** | `llm-gen`, greedy, 24 tokens |
+
+The gain comes from the row level AVX2 loop: feature detection runs once per
+row instead of once per 32 values, which took the engine from 24.6 to 30.0
+tok/s.
+
+Vietnamese prompt check: `Thủ đô của Việt Nam là` encodes to 7 tokens and
+decodes back exactly. The tokenizer round trip is 5/5 on mixed English and
+Vietnamese test strings.
 
 ## Measured
 
