@@ -10,9 +10,9 @@ This is a scaffold with measurements, not a production engine.
 
 | Item | Value |
 |---|---|
-| Tests | 12 passing (`cargo test`) |
+| Tests | 15 passing (`cargo test`) |
 | Dependencies | none |
-| Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0 |
+| Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed |
 | Targets | x86-64 (AVX2), scalar fallback |
 
 ## Layout
@@ -35,38 +35,59 @@ cargo run --release -p llm-bench -- /path/to/model.gguf token_embd.weight 20 4
 
 ## Measured
 
-Machine: AMD EPYC, 4 vCPU, 7 GB RAM. Model: Qwen3-0.6B-Q8_0.gguf.
-Tensor: `token_embd.weight`, 151936 x 1024, 155.58 M elements, 157.6 MiB.
+Machine: AMD EPYC, 4 vCPU (2 physical cores with SMT), 7 GB RAM.
+Model: Qwen3-0.6B-Q8_0.gguf. Tensor: `token_embd.weight`, 151936 x 1024, 157.6 MiB.
 
-| Threads | Time per GEMV | Throughput |
-|---:|---:|---:|
-| 1 | 64.16 ms | 2.6 GB/s |
-| 4 | 63.94 ms | 2.6 GB/s |
+Kernel progression, single thread:
 
-Reference points on the same machine, same model, decode only:
+| Version | Throughput |
+|---|---:|
+| Direct 34-byte block reads, f16 decode per block | 2.6 GB/s |
+| Packed: scales hoisted, values contiguous | 12.5 GB/s |
+| Packed plus raw pointers and a 2-block unroll | **17.9 GB/s** |
+
+Decoding 0.6B at Q8_0 reads 604 MB of weights per token, so 17.9 GB/s is worth
+about **33 tok/s** for this model, against 24 to 28 tok/s for llama.cpp single
+threaded on the same file. That is 1.2x to 1.4x on the same measurement.
+
+Memory ceiling measured on this VM with a 1 GiB scan: 34.3 GB/s single thread,
+40.2 GB/s with four. So the ceiling for 0.6B Q8 decode is about 66 tok/s.
+
+Reference points, same machine, same model, decode only:
 
 | Engine | 1 thread | 4 threads |
 |---|---:|---:|
 | llama.cpp (Q8_0, AVX2 build) | 24.02 tok/s | 7.72 tok/s |
 | llama.cpp (Q8_0, native AVX-512 build) | 28.47 tok/s | 8.50 tok/s |
-| llm.asm (NASM, Q8) | 53.82 tok/s | 131.42 tok/s |
 
-Two things stand out. First, llama.cpp gets slower with more threads on this
-machine: the 4-thread run used 0.81 cores of CPU (real 17.2 s, user+sys 14.0 s),
-so the threads are blocked rather than competing for CPU. Second, even single
-threaded it runs at less than half the assembly engine's rate.
+### Why threading does not help here
 
-The gap is real: 2.6 GB/s means roughly 5 GFLOP/s, while decoding 0.6B at
-28 tok/s needs about 34 GFLOP/s. The kernel is the bottleneck, not the format.
+This VM has 4 vCPUs but only about **2 physical cores**. Running the same CPU
+bound work on 1 thread takes 0.064 s; on 4 threads it takes 0.118 s, and 8
+threads take 0.286 s. Hyperthread siblings share a core, so extra threads
+contend instead of scaling.
+
+llama.cpp compounds this: `ggml_barrier` is a pure spin barrier, every graph
+node has one, and the pool runs in lockstep, so the slowest thread gates all of
+them. Its 4-thread run used 0.81 cores of CPU, that is, threads were blocked,
+not busy. Disabling AVX-512 in the build changed nothing (24.02 vs 28.47 tok/s),
+so instruction set is not the cause.
+
+This crate currently makes the same mistake: threads are spawned per call, so
+the parallel path measures 0.4x to 0.5x of single thread. That is the first
+thing to fix.
 
 ## Next steps, in order
 
-1. Precompute f16 block scales once at load, so the inner loop only reads i8.
-2. Unroll two blocks per iteration and drop the per-block slice construction.
-3. Replace thread spawn per call with a spin-then-futex pool, the shape used by
-   llm.asm, which avoids the syscall on the fast path.
-4. Q4_K int8 dot, so Q4_K_M models get the same path instead of dequant to f32.
-5. Compare against `llama-bench` with fixed thread count and report GFLOPS.
+1. Persistent pool of 2 threads with a short spin then futex, so a call does
+   not create threads. Gate: parallel must beat single threaded, it currently
+   loses.
+2. Q4_K int8 dot, so Q4_K_M models get the packed path instead of dequant.
+   Gate: same GB/s as Q8_0 on the same tensor size.
+3. GEMM for prefill, tinyBLAS style block tiling. Gate: 512-token prompt at
+   least 1.5x faster than llama.cpp on this machine.
+4. End-to-end decode loop, so tok/s is measured rather than derived from GEMV.
+   Gate: 0.6B Q8 at 45+ tok/s, about 27 GB/s, under the 40 GB/s ceiling.
 
 ## License
 
