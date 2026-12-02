@@ -15,3 +15,7 @@
 Task 6 decides it. Tasks 3 to 5 can be green and the spec still fails if decode does not pass
 43 tok/s; in that case the result is recorded as negative and option 2 (table lookup) becomes
 the next spec.
+| 8 | Add `block_q8_K` style activation quantisation (one scale per 256, per-16 integer scales) beside the existing per-32 one | FR-001 | `cargo test q8k_roundtrip` and a diff against `quantize()` within 1e-3 on random vectors |
+| 9 | Rewrite the Q4_K row kernel to apply scales as integers and convert once per superblock | FR-001 | `cargo test q4k_int_close_to_current` with max relative diff at most 1e-4 |
+| 10 | Top-1 token equality on 32 prompts between old and new kernels | FR-003 (revised) | script comparing generated token ids, all 32 identical |
+| 11 | Measure bandwidth and decode on the work box | FR-001, FR-002 | at least 23 GB/s and at least 43 tok/s, spreads under 20% |
