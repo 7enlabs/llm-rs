@@ -10,7 +10,7 @@ A task without a check is not a task, it is a wish.
 | 3 (done) | Implement the four-row AVX2 kernel and dispatch it from `Mat::row`/`gemv_fast` | FR-002 | `cargo test q8x4_matches_per_row_every_row` (random data, 6 rows to cover a tail of 2) |
 | 4 | Keep `LLM_RS_FORCE_RAW=1` bypassing the repack | edge cases | `scripts/verify.sh` with `LLM_RS_FORCE_RAW=1` must still produce Paris text and exit 1 only on the rate floor |
 | 5 | Print one repacked group from a debug binary | FR-006 | `cargo run --example repack_dump -- <model>` prints 4 rows x 1 block, decodable by hand |
-| 6 | Measure kernel bandwidth on the PC and record it in README | success criteria | `llm-bench` median of 5 on `token_embd`, at least **30 GB/s** |
+| 6 (measured, FAILED) | Measure kernel bandwidth on the PC and record it in README | success criteria | `llm-bench` shows x4 28.8 vs packed 26.7 GB/s on the VM; PC unstable; 30 GB/s not reached |
 | 7 | Confirm end-to-end decode has not regressed | FR-005 | `scripts/bench.sh` median at 8 workers, at least 27.2 tok/s, `hermes verify` green |
 
 ## Order and gates
