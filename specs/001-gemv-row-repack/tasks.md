@@ -5,9 +5,9 @@ A task without a check is not a task, it is a wish.
 
 | # | Task | Spec ref | Check that proves it |
 |---|---|---|---|
-| 1 | Add `Mat::Q8x4` variant and the load-time repack for tensors with rows >= 4, tails stay `Q8` | FR-001, FR-003 | `cargo test q8x4_layout_roundtrip` builds a synthetic tensor, repacks, unpacks, compares bytes |
-| 2 | Reject tensors whose columns are not a multiple of the 32-value block, naming the tensor | edge cases | `cargo test q8x4_rejects_bad_columns` |
-| 3 | Implement the four-row AVX2 kernel and dispatch it from `Mat::row`/`gemv_fast` | FR-002 | `cargo test q8x4_matches_per_row_every_row` (random data, 6 rows to cover a tail of 2) |
+| 1 (done) | Add `Mat::Q8x4` variant and the load-time repack for tensors with rows >= 4, tails stay `Q8` | FR-001, FR-003 | `cargo test q8x4_layout_roundtrip` builds a synthetic tensor, repacks, unpacks, compares bytes |
+| 2 (done) | Reject tensors whose columns are not a multiple of the 32-value block, naming the tensor | edge cases | `cargo test q8x4_rejects_bad_columns` |
+| 3 (done) | Implement the four-row AVX2 kernel and dispatch it from `Mat::row`/`gemv_fast` | FR-002 | `cargo test q8x4_matches_per_row_every_row` (random data, 6 rows to cover a tail of 2) |
 | 4 | Keep `LLM_RS_FORCE_RAW=1` bypassing the repack | edge cases | `scripts/verify.sh` with `LLM_RS_FORCE_RAW=1` must still produce Paris text and exit 1 only on the rate floor |
 | 5 | Print one repacked group from a debug binary | FR-006 | `cargo run --example repack_dump -- <model>` prints 4 rows x 1 block, decodable by hand |
 | 6 | Measure kernel bandwidth on the PC and record it in README | success criteria | `llm-bench` median of 5 on `token_embd`, at least **30 GB/s** |

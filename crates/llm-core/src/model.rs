@@ -33,6 +33,8 @@ pub struct Config {
 #[derive(Debug)]
 pub enum Mat {
     Q8(PackedQ8),
+    /// Q8_0 with four rows interleaved, see [`crate::packed4`].
+    Q8x4(crate::packed4::PackedQ8x4),
     Q4K(PackedQ4K),
     Q6K(PackedQ6K),
     /// Plain f32 weights, used for F16 tensors and small matrices.
@@ -52,6 +54,7 @@ impl Mat {
     pub fn rows(&self) -> usize {
         match self {
             Mat::Q8(p) => p.rows,
+            Mat::Q8x4(p) => p.rows,
             Mat::Q4K(p) => p.rows,
             Mat::Q6K(p) => p.rows,
             Mat::F32 { rows, .. } => *rows,
@@ -62,6 +65,7 @@ impl Mat {
     pub fn cols(&self) -> usize {
         match self {
             Mat::Q8(p) => p.cols,
+            Mat::Q8x4(p) => p.cols,
             Mat::Q4K(p) => p.cols,
             Mat::Q6K(p) => p.cols,
             Mat::F32 { cols, .. } => *cols,
@@ -72,6 +76,7 @@ impl Mat {
     pub fn gemv(&self, act: &ActQ8) -> Vec<f32> {
         match self {
             Mat::Q8(p) => gemv_fast(p, act),
+            Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
             Mat::Q4K(p) => gemv_q4k(p, act),
             Mat::Q6K(p) => gemv_q6k(p, act),
             Mat::F32 { data, rows, cols } => {
@@ -114,6 +119,7 @@ impl Mat {
     /// Dequantize a single row to f32. Only the embedding table needs this.
     pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
+            Mat::Q8x4(p) => crate::packed4::row_x4(p, r),
             Mat::Q8(p) => {
                 let blocks = p.cols / 32;
                 (0..p.cols)
@@ -348,7 +354,12 @@ impl Model {
                 }
                 "Q8_0" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;
-                    mats.insert(t.name.clone(), Mat::Q8(pack_q8_0(&raw, rows, cols)));
+                    let m = if crate::config::get().repack && rows % 4 == 0 && rows >= 8 {
+                        Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols))
+                    } else {
+                        Mat::Q8(pack_q8_0(&raw, rows, cols))
+                    };
+                    mats.insert(t.name.clone(), m);
                 }
                 "Q4_K" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;
