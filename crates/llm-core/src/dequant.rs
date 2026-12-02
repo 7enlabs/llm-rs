@@ -125,6 +125,7 @@ pub fn dequant_q6_k(blocks: &[u8]) -> Vec<f32> {
     let mut out = vec![0f32; nb * QK_K];
     for i in 0..nb {
         let b = &blocks[i * Q6_K_SIZE..(i + 1) * Q6_K_SIZE];
+        // ggml layout: ql[128], qh[64], scales[16], f16 d at the end
         let ql = &b[0..128];
         let qh = &b[128..192];
         let sc = &b[192..208];

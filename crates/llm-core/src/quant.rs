@@ -11,6 +11,9 @@ pub struct ActQ8 {
     pub q: Vec<i8>,
     /// One scale per block.
     pub d: Vec<f32>,
+    /// Integer sum of each block, so kernels that need the activation sum
+    /// (Q4_K subtracts a min term) never recompute it per row.
+    pub sum: Vec<i32>,
 }
 
 impl ActQ8 {
@@ -24,6 +27,7 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
     let nb = x.len().div_ceil(QK);
     let mut q = vec![0i8; nb * QK];
     let mut d = vec![0f32; nb];
+    let mut sum = vec![0i32; nb];
     for b in 0..nb {
         let start = b * QK;
         let end = (start + QK).min(x.len());
@@ -37,12 +41,16 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
         let scale = if maxabs > 0.0 { maxabs / 127.0 } else { 0.0 };
         d[b] = scale;
         if scale > 0.0 {
+            let mut s = 0i32;
             for i in start..end {
-                q[i] = (x[i] / scale).round().clamp(-127.0, 127.0) as i8;
+                let v = (x[i] / scale).round().clamp(-127.0, 127.0) as i8;
+                q[i] = v;
+                s += v as i32;
             }
+            sum[b] = s;
         }
     }
-    ActQ8 { q, d }
+    ActQ8 { q, d, sum }
 }
 
 /// Dequantize back to f32, used by tests and by fallback paths.

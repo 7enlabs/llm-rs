@@ -10,10 +10,11 @@ This is a scaffold with measurements, not a production engine.
 
 | Item | Value |
 |---|---|
-| Tests | 23 passing (`cargo test`) |
+| Tests | 30 passing (`cargo test`) |
 | Dependencies | none |
 | Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed |
 | Model | Qwen3 decoder: GQA, per-head QK norm, RoPE, SwiGLU, tied output |
+| Formats | every ggml block type: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
 | Tokenizer | byte level BPE from GGUF, round trip 5/5 on mixed English and Vietnamese |
 | Targets | x86-64 (AVX2), scalar fallback |
 
@@ -41,6 +42,46 @@ cargo run --release -p llm-bench --bin llm-gen -- /path/to/model.gguf "The capit
 ```
 
 `llm-gen` arguments: model, prompt, tokens to generate, temperature (0 = greedy).
+
+
+## Formats
+
+Native int8 kernels: Q8_0, Q4_K, Q6_K. Every other type goes through a generic
+path that dequantizes one row at a time (correct, roughly 14x slower), so a file
+from any quantizer loads and runs. Q8_1 has no `to_float` in ggml itself, so it is
+the only type without an external check.
+
+Correctness was checked against ggml's own `to_float` on real and random blocks,
+one block per type, byte for byte from llama.cpp at `0df4073`:
+
+| Type | Match with ggml |
+|---|---|
+| Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q8_0 | exact, max diff 0.0e0 |
+| Q8_1 | not checked, ggml has no reference path |
+
+The layout bugs this caught: Q2_K keeps `d` and `dmin` at the end of the block,
+Q6_K keeps `d` at the end, and Q3_K packs 12 scale bytes into a 16 byte buffer.
+All three are easy to get wrong and none of them fail a unit test written from
+the same wrong assumption, which is why the C reference matters.
+
+## Speed
+
+Qwen3-0.6B, single thread, greedy, this machine (2 real cores, AVX2):
+
+| Quant | Size | Decode |
+|---|---:|---:|
+| Q8_0 | 640 MB | 25.7 tok/s |
+| Q4_K_M | 397 MB | 23.8 tok/s |
+| Q4_K_M, generic row path | 397 MB | 1.7 tok/s |
+
+Q4_K_M is not faster than Q8_0 here even though it reads 38% fewer bytes: unpacking
+nibbles and the extra per-sub-block min term costs more than the bandwidth saved at
+this size. On a model large enough to be bandwidth bound the order flips.
+
+Threads: `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
+VM it is slower, 25.7 down to 12.3 tok/s, because there are only two real cores and
+each matmul is small enough that channel round trips cost more than the split saves.
+The pool is kept for machines with real cores; it is off by default.
 
 ## End to end
 

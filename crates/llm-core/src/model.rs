@@ -10,7 +10,10 @@ use std::io;
 
 use crate::gguf::{Gguf, Value};
 use crate::packed::{gemv_fast, pack_q8_0, PackedQ8};
-use crate::quant::quantize;
+use crate::q4k::{gemv_q4k, pack_q4_k, PackedQ4K};
+use crate::q6k::{gemv_q6k, pack_q6_k, PackedQ6K};
+use crate::pool::Pool;
+use crate::quant::{quantize, ActQ8};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
@@ -26,24 +29,181 @@ pub struct Config {
     pub ctx: usize,
 }
 
+/// Weight matrix in one of the two quantized layouts this crate implements.
+#[derive(Debug)]
+pub enum Mat {
+    Q8(PackedQ8),
+    Q4K(PackedQ4K),
+    Q6K(PackedQ6K),
+    /// Plain f32 weights, used for F16 tensors and small matrices.
+    F32 { data: Vec<f32>, rows: usize, cols: usize },
+    /// Any other block type: kept as raw bytes and dequantized per row.
+    /// Correct for every type ggml defines, just slower than a native kernel.
+    Raw {
+        raw: Vec<u8>,
+        kind: String,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+}
+
+impl Mat {
+    pub fn rows(&self) -> usize {
+        match self {
+            Mat::Q8(p) => p.rows,
+            Mat::Q4K(p) => p.rows,
+            Mat::Q6K(p) => p.rows,
+            Mat::F32 { rows, .. } => *rows,
+            Mat::Raw { rows, .. } => *rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Mat::Q8(p) => p.cols,
+            Mat::Q4K(p) => p.cols,
+            Mat::Q6K(p) => p.cols,
+            Mat::F32 { cols, .. } => *cols,
+            Mat::Raw { cols, .. } => *cols,
+        }
+    }
+
+    pub fn gemv(&self, act: &ActQ8) -> Vec<f32> {
+        match self {
+            Mat::Q8(p) => gemv_fast(p, act),
+            Mat::Q4K(p) => gemv_q4k(p, act),
+            Mat::Q6K(p) => gemv_q6k(p, act),
+            Mat::F32 { data, rows, cols } => {
+                let x = crate::quant::dequantize(act);
+                let mut out = vec![0f32; *rows];
+                for r in 0..*rows {
+                    let w = &data[r * cols..(r + 1) * cols];
+                    let mut s = 0f32;
+                    for i in 0..*cols {
+                        s += w[i] * x[i];
+                    }
+                    out[r] = s;
+                }
+                out
+            }
+            Mat::Raw {
+                raw,
+                kind,
+                rows,
+                cols,
+                row_bytes,
+            } => {
+                let x = crate::quant::dequantize(act);
+                let mut out = vec![0f32; *rows];
+                for r in 0..*rows {
+                    let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                    let w = crate::formats::dequant_by_name(kind, bytes)
+                        .unwrap_or_else(|| vec![0f32; *cols]);
+                    let mut s = 0f32;
+                    for i in 0..*cols {
+                        s += w[i] * x[i];
+                    }
+                    out[r] = s;
+                }
+                out
+            }
+        }
+    }
+
+    /// Dequantize a single row to f32. Only the embedding table needs this.
+    pub fn row(&self, r: usize) -> Vec<f32> {
+        match self {
+            Mat::Q8(p) => {
+                let blocks = p.cols / 32;
+                (0..p.cols)
+                    .map(|i| p.q[r * p.cols + i] as f32 * p.scales[r * blocks + i / 32])
+                    .collect()
+            }
+            Mat::Q4K(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let qbase = (r * bpr + b) * 128;
+                    let sbase = (r * bpr + b) * 8;
+                    for c in 0..4 {
+                        for i in 0..32 {
+                            let byte = p.qs[qbase + c * 32 + i];
+                            out[b * 256 + c * 64 + i] =
+                                p.sc[sbase + c * 2] * (byte & 0x0f) as f32 - p.mn[sbase + c * 2];
+                            out[b * 256 + c * 64 + 32 + i] =
+                                p.sc[sbase + c * 2 + 1] * (byte >> 4) as f32 - p.mn[sbase + c * 2 + 1];
+                        }
+                    }
+                }
+                out
+            }
+            Mat::Q6K(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let lbase = (r * bpr + b) * 128;
+                    let hbase = (r * bpr + b) * 64;
+                    let sbase = (r * bpr + b) * 16;
+                    for chunk in 0..2 {
+                        let ql = &p.ql[lbase + chunk * 64..lbase + chunk * 64 + 64];
+                        let qh = &p.qh[hbase + chunk * 32..hbase + chunk * 32 + 32];
+                        let sc = &p.sc[sbase + chunk * 8..sbase + chunk * 8 + 8];
+                        for j in 0..32 {
+                            let lo_a = ql[j];
+                            let lo_b = ql[j + 32];
+                            let hb = qh[j];
+                            let base = b * 256 + chunk * 128;
+                            for (slot, raw) in [
+                                (0usize, (lo_a & 0x0f) | ((hb & 3) << 4)),
+                                (32, (lo_b & 0x0f) | (((hb >> 2) & 3) << 4)),
+                                (64, (lo_a >> 4) | (((hb >> 4) & 3) << 4)),
+                                (96, (lo_b >> 4) | (((hb >> 6) & 3) << 4)),
+                            ] {
+                                let q = raw as i32 - 32;
+                                out[base + slot + j] = sc[slot / 16 + j / 16] * q as f32;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            Mat::F32 { data, cols, .. } => data[r * cols..(r + 1) * cols].to_vec(),
+            Mat::Raw {
+                raw,
+                kind,
+                cols,
+                row_bytes,
+                ..
+            } => {
+                let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                let mut v = crate::formats::dequant_by_name(kind, bytes)
+                    .unwrap_or_else(|| vec![0f32; *cols]);
+                v.truncate(*cols);
+                v
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Layer {
     pub attn_norm: Vec<f32>,
-    pub wq: PackedQ8,
+    pub wq: Mat,
     pub q_norm: Vec<f32>,
-    pub wk: PackedQ8,
+    pub wk: Mat,
     pub k_norm: Vec<f32>,
-    pub wv: PackedQ8,
-    pub wo: PackedQ8,
+    pub wv: Mat,
+    pub wo: Mat,
     pub ffn_norm: Vec<f32>,
-    pub gate: PackedQ8,
-    pub up: PackedQ8,
-    pub down: PackedQ8,
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
 }
 
 pub struct Model {
     pub cfg: Config,
-    pub tok_embd: PackedQ8,
+    pub tok_embd: Mat,
     pub layers: Vec<Layer>,
     pub out_norm: Vec<f32>,
 }
@@ -154,17 +314,17 @@ impl Model {
             ctx: get_u(&p("context_length")).unwrap_or(4096) as usize,
         };
 
-        let mut q8: HashMap<String, PackedQ8> = HashMap::new();
+        let mut mats: HashMap<String, Mat> = HashMap::new();
         let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
+        // Keeps the generic path testable: with this set, quantized matrices go
+        // through Raw (dequant per row) instead of their native kernel.
+        let force_raw = std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1");
         for t in &g.tensors {
+            let rows = t.rows() as usize;
+            let cols = t.cols() as usize;
+            let is_matrix = t.dims.len() >= 2;
             match t.kind {
-                "Q8_0" => {
-                    let raw = g.read_tensor(path, &t.name)?;
-                    let rows = t.rows() as usize;
-                    let cols = t.cols() as usize;
-                    q8.insert(t.name.clone(), pack_q8_0(&raw, rows, cols));
-                }
-                "F32" => {
+                "F32" if !is_matrix => {
                     let raw = g.read_tensor(path, &t.name)?;
                     let mut v = Vec::with_capacity(raw.len() / 4);
                     for c in raw.chunks_exact(4) {
@@ -172,17 +332,61 @@ impl Model {
                     }
                     f32s.insert(t.name.clone(), v);
                 }
+                "F32" | "F16" => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let v = crate::formats::dequant_by_name(t.kind, &raw).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "bad float tensor")
+                    })?;
+                    mats.insert(
+                        t.name.clone(),
+                        Mat::F32 {
+                            data: v,
+                            rows,
+                            cols,
+                        },
+                    );
+                }
+                "Q8_0" if !force_raw => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    mats.insert(t.name.clone(), Mat::Q8(pack_q8_0(&raw, rows, cols)));
+                }
+                "Q4_K" if !force_raw => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    mats.insert(t.name.clone(), Mat::Q4K(pack_q4_k(&raw, rows, cols)));
+                }
+                "Q6_K" if !force_raw => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    mats.insert(t.name.clone(), Mat::Q6K(pack_q6_k(&raw, rows, cols)));
+                }
                 other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("tensor {} has type {other}, only Q8_0 and F32 supported", t.name),
-                    ))
+                    let bs = match crate::formats::block_size(other) {
+                        Some(b) => b,
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("tensor {} has unsupported type {other}", t.name),
+                            ))
+                        }
+                    };
+                    let bv = crate::formats::block_values(other);
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let row_bytes = (cols / bv) * bs;
+                    mats.insert(
+                        t.name.clone(),
+                        Mat::Raw {
+                            raw,
+                            kind: other.to_string(),
+                            rows,
+                            cols,
+                            row_bytes,
+                        },
+                    );
                 }
             }
         }
 
-        let mut take_q8 = |n: &str| -> io::Result<PackedQ8> {
-            q8.remove(n)
+        let mut take_mat = |n: &str| -> io::Result<Mat> {
+            mats.remove(n)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
         };
         let mut take_f32 = |n: &str| -> io::Result<Vec<f32>> {
@@ -191,23 +395,23 @@ impl Model {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
         };
 
-        let tok_embd = take_q8("token_embd.weight")?;
+        let tok_embd = take_mat("token_embd.weight")?;
         let out_norm = take_f32("output_norm.weight")?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let b = |s: &str| format!("blk.{i}.{s}");
             layers.push(Layer {
                 attn_norm: take_f32(&b("attn_norm.weight"))?,
-                wq: take_q8(&b("attn_q.weight"))?,
+                wq: take_mat(&b("attn_q.weight"))?,
                 q_norm: take_f32(&b("attn_q_norm.weight"))?,
-                wk: take_q8(&b("attn_k.weight"))?,
+                wk: take_mat(&b("attn_k.weight"))?,
                 k_norm: take_f32(&b("attn_k_norm.weight"))?,
-                wv: take_q8(&b("attn_v.weight"))?,
-                wo: take_q8(&b("attn_output.weight"))?,
+                wv: take_mat(&b("attn_v.weight"))?,
+                wo: take_mat(&b("attn_output.weight"))?,
                 ffn_norm: take_f32(&b("ffn_norm.weight"))?,
-                gate: take_q8(&b("ffn_gate.weight"))?,
-                up: take_q8(&b("ffn_up.weight"))?,
-                down: take_q8(&b("ffn_down.weight"))?,
+                gate: take_mat(&b("ffn_gate.weight"))?,
+                up: take_mat(&b("ffn_up.weight"))?,
+                down: take_mat(&b("ffn_down.weight"))?,
             });
         }
 
@@ -221,25 +425,37 @@ impl Model {
 
     /// One decode step: returns logits for the next token.
     pub fn forward(&self, token: u32, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+        self.forward_pooled(token, pos, kv, None)
+    }
+
+    /// Same step, splitting every matmul across the pool when one is given.
+    pub fn forward_pooled(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+    ) -> Vec<f32> {
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
 
-        let mut x = vec![0f32; c.n_embd];
-        let row = token as usize * c.n_embd;
-        let blocks = c.n_embd / 32;
-        let sbase = token as usize * blocks;
-        for i in 0..c.n_embd {
-            x[i] = self.tok_embd.q[row + i] as f32 * self.tok_embd.scales[sbase + i / 32];
+        #[inline]
+        fn mm(m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
+            match pool {
+                Some(p) => p.gemv_mat(m, act),
+                None => m.gemv(act),
+            }
         }
+        let mut x = self.tok_embd.row(token as usize);
 
         for (li, layer) in self.layers.iter().enumerate() {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
             let ha = quantize(&h);
 
-            let mut q = gemv_fast(&layer.wq, &ha);
-            let mut k = gemv_fast(&layer.wk, &ha);
-            let v = gemv_fast(&layer.wv, &ha);
+            let mut q = mm(&layer.wq, &ha, pool);
+            let mut k = mm(&layer.wk, &ha, pool);
+            let v = mm(&layer.wv, &ha, pool);
 
             for hh in 0..c.n_head {
                 let s = hh * c.head_dim;
@@ -288,24 +504,24 @@ impl Model {
                 }
             }
 
-            let ao = gemv_fast(&layer.wo, &quantize(&attn));
+            let ao = mm(&layer.wo, &quantize(&attn), pool);
             for i in 0..c.n_embd {
                 x[i] += ao[i];
             }
 
             let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
             let ha2 = quantize(&h2);
-            let gate = gemv_fast(&layer.gate, &ha2);
-            let up = gemv_fast(&layer.up, &ha2);
+            let gate = mm(&layer.gate, &ha2, pool);
+            let up = mm(&layer.up, &ha2, pool);
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
-            let down = gemv_fast(&layer.down, &quantize(&act));
+            let down = mm(&layer.down, &quantize(&act), pool);
             for i in 0..c.n_embd {
                 x[i] += down[i];
             }
         }
 
         let xf = rmsnorm(&x, &self.out_norm, c.eps);
-        gemv_fast(&self.tok_embd, &quantize(&xf))
+        mm(&self.tok_embd, &quantize(&xf), pool)
     }
 }
 
