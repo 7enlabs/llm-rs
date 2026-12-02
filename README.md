@@ -89,10 +89,24 @@ The pool is kept for machines with real cores; it is off by default.
 i7-13700F, 16 cores / 24 threads, 32 GB, Windows 11, MSVC release build,
 Qwen3-0.6B, 128 tokens, greedy:
 
-| Quant | 1 thread | 16 threads | Speedup |
-|---|---:|---:|---:|
-| Q8_0 | 14.6 tok/s | 27.0 tok/s | 1.85x |
-| Q4_K_M | 15.6 tok/s | 33.8 tok/s | 2.17x |
+| Threads | Q8_0 | Q4_K_M |
+|---|---:|---:|
+| 1 | 14.3 tok/s | 15.4 tok/s |
+| 2 | 19.0 | 26.3 |
+| 4 | 20.4 | 27.5 |
+| 8 | 21.9 | 27.1 |
+| 16 | 27.2 | 33.1 |
+
+Medians of three independent runs, 128 tokens each. Two shapes in that table:
+
+- Q4_K_M nearly doubles at two threads (15.4 to 26.3) and then plateaus: it is
+  compute bound, so extra workers mostly idle once the cores are fed.
+- Q8_0 crawls (14.3 to 19.0 at two threads) because it is moving 639 MB per token
+  and hits memory bandwidth, not arithmetic.
+
+Implied bandwidth at 16 threads: 17.4 GB/s for Q8_0 and 13.1 GB/s for Q4_K_M, both
+well under what a dual channel desktop should reach, so there is headroom left in
+the kernels themselves, not only in the threading.
 
 Two calibration facts behind those numbers:
 
