@@ -277,7 +277,7 @@ impl KvCache {
 }
 
 impl Model {
-    pub fn load(path: &str) -> io::Result<Model> {
+    pub fn load(path: &str, force_raw: bool) -> io::Result<Model> {
         let g = Gguf::open(path)?;
         let get_u = |k: &str| -> io::Result<u64> {
             match g.kv.get(k) {
@@ -316,9 +316,9 @@ impl Model {
 
         let mut mats: HashMap<String, Mat> = HashMap::new();
         let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
-        // Keeps the generic path testable: with this set, quantized matrices go
-        // through Raw (dequant per row) instead of their native kernel.
-        let force_raw = crate::config::get().force_raw;
+        // `force_raw` is passed in, not read here: a process wide flag read at load
+        // time pins the path for every later caller in the same process, which makes
+        // the two paths untestable in one test binary.
         for t in &g.tensors {
             let rows = t.rows() as usize;
             let cols = t.cols() as usize;
