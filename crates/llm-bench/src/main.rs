@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use llm_core::gemv::{gemv_q8_0, gemv_q8_0_parallel};
 use llm_core::packed::{gemv, gemv_fast, gemv_parallel, pack_q8_0};
+use llm_core::packed4::{gemv_x4, pack_q8_0_x4};
 use llm_core::quant::quantize;
 use llm_core::Gguf;
 
@@ -129,5 +130,23 @@ fn main() {
         ps / pm
     );
     println!("pack time {pack_ms:.1} ms (one off at load)");
+    // Four row interleaved layout: one activation load shared by four rows.
+    if rows % 4 == 0 && rows >= 8 {
+        let p4 = pack_q8_0_x4(&w, rows, cols);
+        let _ = gemv_x4(&p4, &act);
+        let t0 = Instant::now();
+        for _ in 0..repeats {
+            let out = gemv_x4(&p4, &act);
+            sink += out[0];
+        }
+        let xs = t0.elapsed().as_secs_f64() / repeats as f64;
+        println!(
+            "x4, 1 thread   {:>8.3} ms   {:>6.1} GB/s   vs packed {:.2}x",
+            xs * 1e3,
+            gbs(xs),
+            ps / xs
+        );
+    }
+
     println!("(checksum {sink:.3}, ignore)");
 }
