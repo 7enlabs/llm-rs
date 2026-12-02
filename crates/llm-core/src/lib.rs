@@ -12,6 +12,7 @@
 pub mod dequant;
 pub mod gemv;
 pub mod gguf;
+pub mod packed;
 pub mod quant;
 
 pub use gguf::Gguf;

@@ -8,6 +8,7 @@
 use std::time::Instant;
 
 use llm_core::gemv::{gemv_q8_0, gemv_q8_0_parallel};
+use llm_core::packed::{gemv, gemv_fast, gemv_parallel, pack_q8_0};
 use llm_core::quant::quantize;
 use llm_core::Gguf;
 
@@ -97,5 +98,36 @@ fn main() {
         gbs(multi),
         single / multi
     );
+
+    // Packed layout: scales and values contiguous, packed once at load.
+    let t0 = Instant::now();
+    let p = pack_q8_0(&w, rows, cols);
+    let pack_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let _ = gemv(&p, &act);
+    let _ = gemv_fast(&p, &act);
+    let t0 = Instant::now();
+    for _ in 0..repeats {
+        let out = gemv_fast(&p, &act);
+        sink += out[0];
+    }
+    let ps = t0.elapsed().as_secs_f64() / repeats as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..repeats {
+        let out = gemv_parallel(&p, &act, threads);
+        sink += out[0];
+    }
+    let pm = t0.elapsed().as_secs_f64() / repeats as f64;
+
+    println!();
+    println!("packed, 1 thread   {:>8.3} ms   {:>6.1} GB/s", ps * 1e3, gbs(ps));
+    println!(
+        "packed, {threads} threads   {:>8.3} ms   {:>6.1} GB/s   speedup {:.2}x",
+        pm * 1e3,
+        gbs(pm),
+        ps / pm
+    );
+    println!("pack time {pack_ms:.1} ms (one off at load)");
     println!("(checksum {sink:.3}, ignore)");
 }
