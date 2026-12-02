@@ -17,8 +17,8 @@ fn main() {
     }
     let path = &args[1];
     let prompt = &args[2];
-    let n_predict: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(32);
-    let temp: f32 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let n_predict: usize = args.get(3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(32);
+    let temp: f32 = args.get(4).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
 
     let g = match Gguf::open(path) {
         Ok(g) => g,
@@ -53,13 +53,27 @@ fn main() {
     );
     println!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
 
-    let threads: usize = std::env::var("LLM_RS_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let pool = if threads > 1 { Some(Pool::new(threads)) } else { None };
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // Unset means "leave the machine usable"; LLM_RS_THREADS=0 means single thread.
+    let threads: usize = match std::env::var("LLM_RS_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) => v.min(cores.saturating_sub(1)),
+        None => llm_core::pool::auto_workers(),
+    };
+    let pool = if threads > 1 {
+        llm_core::pool::lower_priority();
+        Some(Pool::new(threads))
+    } else {
+        None
+    };
     if let Some(p) = &pool {
-        println!("threads: {} + caller", p.size());
+        println!(
+            "threads: {} + caller ({} logical cores, {} left for the system)",
+            p.size(),
+            cores,
+            cores - p.size() - 1
+        );
+    } else {
+        println!("threads: 1 of {cores} logical cores");
     }
     let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
     let ids = tok.encode(prompt);

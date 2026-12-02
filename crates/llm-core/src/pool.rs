@@ -80,6 +80,45 @@ unsafe fn row_of(
     }
 }
 
+
+/// How many workers to use when the caller does not say.
+///
+/// A generation run should never take the whole machine: Windows and whatever the
+/// person is doing need cores too. The policy is half the logical processors,
+/// capped at 8, which on a 24 thread desktop leaves 15 threads free. Machines with
+/// fewer than 8 logical processors stay single threaded.
+pub fn auto_workers() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // On a small box (a 4 vCPU sandbox, a laptop on battery) extra workers lose
+    // more to synchronisation than they gain, so stay single threaded.
+    if cores < 8 {
+        return 1;
+    }
+    (cores / 2).clamp(1, 8)
+}
+
+/// Drop this thread below normal priority so the desktop stays responsive while
+/// a generation is running. Windows honors it; other platforms are left alone.
+pub fn lower_priority() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        }
+        // THREAD_PRIORITY_BELOW_NORMAL
+        const BELOW_NORMAL: i32 = -1;
+        // SAFETY: both calls take the current thread pseudo handle, which needs
+        // no cleanup.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), BELOW_NORMAL);
+        }
+    }
+}
+
 impl Pool {
     pub fn new(n: usize) -> Pool {
         let n = n.max(1);
@@ -90,6 +129,7 @@ impl Pool {
             tx.push(t);
             let d = done_tx.clone();
             std::thread::spawn(move || {
+                lower_priority();
                 while let Ok(job) = r.recv() {
                     // SAFETY: see the note on the `Send` impl above.
                     unsafe {
