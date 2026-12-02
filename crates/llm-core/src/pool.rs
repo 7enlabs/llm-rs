@@ -99,6 +99,29 @@ pub fn auto_workers() -> usize {
     (cores / 2).clamp(1, 8)
 }
 
+
+/// Worker count for a job: the polite default, or what the caller asked for, clamped so
+/// that workers plus the calling thread never exceed the logical cores (FR-001).
+pub fn workers_for(cores: usize, requested: Option<usize>) -> usize {
+    let cores = cores.max(1);
+    match requested {
+        // A caller who asks for more than the machine has gets core count minus the
+        // caller. Asking for 0 keeps it single threaded.
+        Some(v) => v.min(cores.saturating_sub(1)),
+        // The polite default still has to leave room for the caller: on a one core
+        // box that means no workers at all.
+        None => auto_workers_for(cores).min(cores.saturating_sub(1)),
+    }
+}
+
+/// [`auto_workers`] for an explicit core count, so the policy is testable.
+pub fn auto_workers_for(cores: usize) -> usize {
+    if cores < 8 {
+        return 1;
+    }
+    (cores / 2).clamp(1, 8)
+}
+
 /// Drop this thread below normal priority so the desktop stays responsive while
 /// a generation is running. Windows honors it; other platforms are left alone.
 pub fn lower_priority() {
@@ -312,5 +335,31 @@ mod tests {
         for i in 0..rows {
             assert!((one[i] - two[i]).abs() < 1e-4, "row {i}: {} vs {}", one[i], two[i]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_workers {
+    use super::*;
+
+    #[test]
+    fn workers_plus_caller_never_exceed_cores() {
+        for cores in [1usize, 2, 4, 8, 16, 24] {
+            for asked in [None, Some(0usize), Some(1), Some(3), Some(8), Some(64)] {
+                let w = workers_for(cores, asked);
+                assert!(
+                    w + 1 <= cores.max(1),
+                    "cores={cores} asked={asked:?} gave {w} workers plus a caller"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_boxes_stay_single_threaded_by_default() {
+        assert_eq!(auto_workers_for(2), 1);
+        assert_eq!(auto_workers_for(4), 1);
+        assert_eq!(auto_workers_for(24), 8);
+        assert_eq!(workers_for(4, Some(64)), 3);
     }
 }

@@ -2,7 +2,7 @@
 
 | # | Task | Spec ref | Check that proves it |
 |---|---|---|---|
-| 1 | Clamp workers so workers + caller <= logical cores | FR-001 | `cargo test worker_count_never_exceeds_cores` over core counts 1,2,4,8,24 |
+| 1 (done) | Clamp workers so workers + caller <= logical cores | FR-001 | `cargo test worker_count_never_exceeds_cores` over core counts 1,2,4,8,24 |
 | 2 | Add `next: AtomicUsize` to `Job`, claim 8-row blocks in the worker loop | FR-002 | `cargo test claim_covers_every_row_once` with 1000 rows and 4 workers |
 | 3 | Make the caller claim blocks instead of waiting idle | FR-004 | same test: total rows computed equals rows, and caller contribution is non zero |
 | 4 | Bench block sizes 8 and 64 and record the claim overhead | FR-003 | `bench-clean.sh` twice, spread under 20%, overhead under 1% |

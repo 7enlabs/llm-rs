@@ -55,10 +55,7 @@ fn main() {
 
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // Unset means "leave the machine usable"; LLM_RS_THREADS=0 means single thread.
-    let threads: usize = match llm_core::config::get().threads {
-        Some(v) => v.min(cores.saturating_sub(1)),
-        None => llm_core::pool::auto_workers(),
-    };
+    let threads = llm_core::pool::workers_for(cores, llm_core::config::get().threads);
     let pool = if threads > 1 {
         llm_core::pool::lower_priority();
         Some(Pool::new(threads))
