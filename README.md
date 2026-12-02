@@ -280,3 +280,16 @@ single thread table.
 ## License
 
 MIT
+
+## Quants, measured on the idle work box
+
+Same binary, one thread, five runs each, spread under 11%:
+
+| File | Bytes | Decode | Effective bandwidth |
+|---|---:|---:|---:|
+| Qwen3-0.6B Q8_0 | 639 MB | 37.0 tok/s | 23.6 GB/s |
+| Qwen3-0.6B Q4_K_M | 397 MB | 33.3 tok/s | 13.2 GB/s |
+
+Q4_K_M reads 38% fewer bytes and is 10% slower, so its kernel is the limit, not memory.
+Spec `003-q4k-alubound` tracks that; the Q8_0 side is at 81% of its measured kernel ceiling
+(31.5 GB/s after the four-row repack).
