@@ -124,6 +124,29 @@ pub(crate) unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *c
     acc
 }
 
+
+
+/// Whole matmul with AVX2, so the ISA check runs once per call instead of once
+/// per row. The embedding table alone is 151936 rows, and a branch plus an
+/// atomic load on every row costs more than it looks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rows_avx2(
+    q: *const i8,
+    s: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    rows: usize,
+    cols: usize,
+    bpr: usize,
+    out: *mut f32,
+) {
+    for r in 0..rows {
+        *out.add(r) = row_avx2(q.add(r * cols), s.add(r * bpr), aq, ad, bpr);
+    }
+}
+
+
 /// Row dot over raw pointers, dispatching on the detected ISA once.
 pub(crate) unsafe fn row_ptr(
     w: *const i8,
@@ -176,25 +199,43 @@ pub fn gemv_fast(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
     let bpr = p.blocks_per_row();
     let mut out = vec![0f32; p.rows];
 
+    if std::env::var("LLM_RS_PERROW").is_ok() {
+        for r in 0..p.rows {
+            // SAFETY: row r is inside the buffers.
+            out[r] = unsafe {
+                row_ptr(
+                    p.q.as_ptr().add(r * p.cols),
+                    p.scales.as_ptr().add(r * bpr),
+                    act.q.as_ptr(),
+                    act.d.as_ptr(),
+                    bpr,
+                )
+            };
+        }
+        return out;
+    }
+
     #[cfg(target_arch = "x86_64")]
     {
+        let args = (
+            p.q.as_ptr(),
+            p.scales.as_ptr(),
+            act.q.as_ptr(),
+            act.d.as_ptr(),
+            p.rows,
+            p.cols,
+            bpr,
+            out.as_mut_ptr(),
+        );
         if std::is_x86_feature_detected!("avx2") {
-            let wq = p.q.as_ptr();
-            let aq = act.q.as_ptr();
-            let ad = act.d.as_ptr();
-            for r in 0..p.rows {
-                let srow = unsafe { p.scales.as_ptr().add(r * bpr) };
-                let row = unsafe { wq.add(r * p.cols) };
-                // SAFETY: row holds cols values, scales hold bpr entries, and
-                // the activation buffers cover cols values.
-                out[r] = unsafe { row_avx2(row, srow, aq, ad, bpr) };
-            }
+            unsafe { rows_avx2(args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7) };
             return out;
         }
     }
 
     gemv(p, act)
 }
+
 
 /// Rows split across threads.
 pub fn gemv_parallel(p: &PackedQ8, act: &ActQ8, threads: usize) -> Vec<f32> {
