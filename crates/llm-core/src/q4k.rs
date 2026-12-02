@@ -131,6 +131,67 @@ pub(crate) unsafe fn row_avx2(
     acc
 }
 
+
+/// Vectorised variant: no horizontal reduction inside the loop and no scalar float
+/// chain. Products stay in f32 lanes until the end of the superblock, so the order of
+/// the float additions differs from [`row_avx2`] in the last bits; the difference is
+/// bounded and checked by `vec_path_close_to_scalar_path`.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn row_avx2_vec(
+    qs: *const u8,
+    sc: *const f32,
+    mn: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    asum: *const i32,
+    nblk: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let mask = _mm256_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    // The min term is a scalar: broadcasting it into a vector would count it once per
+    // lane on the final reduction, which is eight times too many.
+    let mut acc_min = 0f32;
+
+    for b in 0..nblk {
+        let qp = qs.add(b * 128);
+        let sp = sc.add(b * 8);
+        let mp = mn.add(b * 8);
+        for c in 0..4 {
+            let raw = _mm256_loadu_si256(qp.add(c * 32) as *const __m256i);
+            let lo = _mm256_and_si256(raw, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask);
+            let alo = _mm256_loadu_si256(aq.add(b * 256 + c * 64) as *const __m256i);
+            let ahi = _mm256_loadu_si256(aq.add(b * 256 + c * 64 + 32) as *const __m256i);
+
+            // Eight partial i32 sums per half, kept as lanes.
+            let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), ones);
+            let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), ones);
+
+            let dlo = *ad.add(b * 8 + c * 2);
+            let dhi = *ad.add(b * 8 + c * 2 + 1);
+            // Fused factors: the sub-block weight scale times the activation scale, and
+            // the min term likewise, one vector each instead of four scalars.
+            let slo = _mm256_set1_ps(*sp.add(c * 2) * dlo);
+            let shi = _mm256_set1_ps(*sp.add(c * 2 + 1) * dhi);
+            acc_min -= *mp.add(c * 2) * dlo * *asum.add(b * 8 + c * 2) as f32;
+            acc_min -= *mp.add(c * 2 + 1) * dhi * *asum.add(b * 8 + c * 2 + 1) as f32;
+
+            acc = _mm256_fmadd_ps(slo, _mm256_cvtepi32_ps(plo), acc);
+            acc = _mm256_fmadd_ps(shi, _mm256_cvtepi32_ps(phi), acc);
+        }
+    }
+
+    let s = acc;
+    let lo = _mm256_castps256_ps128(s);
+    let hi = _mm256_extractf128_ps(s, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    _mm_cvtss_f32(q) + acc_min
+}
+
 /// Portable version of the same row product.
 pub(crate) unsafe fn row_scalar(
     qs: *const u8,
@@ -176,7 +237,7 @@ pub(crate) unsafe fn row(
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
-            return row_avx2(qs, sc, mn, aq, ad, asum, nblk);
+            return row_avx2_vec(qs, sc, mn, aq, ad, asum, nblk);
         }
     }
     row_scalar(qs, sc, mn, aq, ad, asum, nblk)
