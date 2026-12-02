@@ -133,9 +133,9 @@ A generation run is a guest on the machine. Defaults follow that:
   `LLM_RS_THREADS=0` forces single threaded.
 
 On the i7-13700F this means 8 workers plus the caller out of 24 logical cores,
-leaving 15 for the system, and Qwen3-0.6B Q4_K_M decodes at 30.7 tok/s. Asking for
-all 16 workers reaches 33.1 tok/s, so the polite setting costs about 7% of peak
-speed and gives back most of the machine.
+leaving 15 for the system, and Qwen3-0.6B Q4_K_M decodes at 28.4 to 30.7 tok/s across two runs. Asking for
+all 16 workers reaches 33.1 tok/s, so the polite setting costs about 7 to 14% of
+peak speed and gives back most of the machine.
 
 ## Tried and rejected
 
