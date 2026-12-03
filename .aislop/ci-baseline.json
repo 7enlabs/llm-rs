@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "rule": "clippy/clippy::type_complexity",
+      "engine": "lint",
+      "file": "crates/llm-bench/src/bin/kernel_probe.rs",
+      "fingerprint": "715f212189e6230c",
+      "count": 1
+    },
+    {
+      "rule": "clippy/dead_code",
+      "engine": "lint",
+      "file": "crates/llm-bench/src/bin/kernel_probe.rs",
+      "fingerprint": "9d126308131f38ec",
+      "count": 1
+    },
+    {
+      "rule": "complexity/function-too-long",
+      "engine": "code-quality",
+      "file": "crates/llm-bench/src/bin/llm-gen.rs",
+      "fingerprint": "72879bbc234f8df8",
+      "count": 1
+    },
+    {
+      "rule": "complexity/function-too-long",
+      "engine": "code-quality",
+      "file": "crates/llm-bench/src/main.rs",
+      "fingerprint": "72879bbc234f8df8",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/meta-comment",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/gguf.rs",
+      "fingerprint": "44b34abc51b6c53b",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "27349fda4b320d77",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "368aa8fd7998546a",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "4faa3fdeef5dd753",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "7cfbfc6fd8b6e548",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "f0555cb541ada458",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::empty_line_after_outer_attr",
+      "engine": "lint",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "df66de340e242f39",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::needless_range_loop",
+      "engine": "lint",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "dcff47a515a25fda",
+      "count": 1
+    },
+    {
+      "rule": "complexity/file-too-large",
+      "engine": "code-quality",
+      "file": "crates/llm-core/src/model.rs",
+      "fingerprint": "message:f0d194b7e90d96a1",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::too_many_arguments",
+      "engine": "lint",
+      "file": "crates/llm-core/src/packed.rs",
+      "fingerprint": "3782e1d965cee6a4",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/pool.rs",
+      "fingerprint": "97bf8163c0dade69",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::needless_range_loop",
+      "engine": "lint",
+      "file": "crates/llm-core/src/pool.rs",
+      "fingerprint": "6a6b9e716221a806",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::needless_range_loop",
+      "engine": "lint",
+      "file": "crates/llm-core/src/pool.rs",
+      "fingerprint": "d3827206dc217ed9",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::too_many_arguments",
+      "engine": "lint",
+      "file": "crates/llm-core/src/pool.rs",
+      "fingerprint": "e68ecb651b0cdbff",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::empty_line_after_doc_comments",
+      "engine": "lint",
+      "file": "crates/llm-core/src/q4k_v2.rs",
+      "fingerprint": "6aab44491d5e2db7",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::explicit_counter_loop",
+      "engine": "lint",
+      "file": "crates/llm-core/src/q4k_v2.rs",
+      "fingerprint": "faddfeddcb6d43e5",
+      "count": 1
+    },
+    {
+      "rule": "clippy/clippy::too_many_arguments",
+      "engine": "lint",
+      "file": "crates/llm-core/src/q4k_v2.rs",
+      "fingerprint": "01b1a18bde0885b3",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/tokenizer.rs",
+      "fingerprint": "71e79424cfba9f77",
+      "count": 1
+    },
+    {
+      "rule": "ai-slop/rust-non-test-unwrap",
+      "engine": "ai-slop",
+      "file": "crates/llm-core/src/tokenizer.rs",
+      "fingerprint": "c7e0dbea01a77657",
+      "count": 1
+    },
+    {
+      "rule": "cppcheck/nullPointerOutOfMemory",
+      "engine": "lint",
+      "file": "scripts/stream_bw_mt.c",
+      "fingerprint": "e52008a71404aba1",
+      "count": 1
+    },
+    {
+      "rule": "cppcheck/nullPointerOutOfMemory",
+      "engine": "lint",
+      "file": "scripts/stream_bw_mt.c",
+      "fingerprint": "ea7e2c4279b54fa1",
+      "count": 1
+    }
+  ]
+}

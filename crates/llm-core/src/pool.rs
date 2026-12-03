@@ -926,7 +926,7 @@ mod tests_workers {
             for asked in [None, Some(0usize), Some(1), Some(3), Some(8), Some(64)] {
                 let w = workers_for(cores, asked);
                 assert!(
-                    w + 1 <= cores.max(1),
+                    w < cores.max(1),
                     "cores={cores} asked={asked:?} gave {w} workers plus a caller"
                 );
             }

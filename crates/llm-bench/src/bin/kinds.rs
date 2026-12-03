@@ -53,9 +53,9 @@ fn main() {
                 let raw = g.read_tensor(&path, &t.name).expect("tensor");
                 Mat::Q6K(pack_q6_k(&raw, rows, cols))
             }
-            "Q8_0" if cols % 32 == 0 => {
+            "Q8_0" if cols.is_multiple_of(32) => {
                 let raw = g.read_tensor(&path, &t.name).expect("tensor");
-                if repack && rows % 4 == 0 {
+                if repack && rows.is_multiple_of(4) {
                     Mat::Q8x4(pack_q8_0_x4(&raw, rows, cols))
                 } else {
                     Mat::Q8(pack_q8_0(&raw, rows, cols))

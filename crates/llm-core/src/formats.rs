@@ -273,13 +273,15 @@ pub fn dequant_by_name(kind: &str, data: &[u8]) -> Option<Vec<f32>> {
     match kind {
         "F32" => {
             let mut out = Vec::with_capacity(data.len() / 4);
-            for c in data.chunks_exact(4) {
+            for c in data.as_chunks::<4>().0 {
                 out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             }
             Some(out)
         }
         "F16" => Some(
-            data.chunks_exact(2)
+            data.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect(),
         ),
