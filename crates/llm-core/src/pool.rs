@@ -115,6 +115,8 @@ pub struct Pool {
     handles: Vec<std::thread::Thread>,
     pending: std::sync::Arc<AtomicUsize>,
     stop: std::sync::Arc<AtomicBool>,
+    poison: std::sync::Arc<AtomicBool>,
+    fault: std::sync::Arc<AtomicBool>,
     n: usize,
     rr: AtomicUsize,
     /// Jobs handed to workers since the pool was made. A layout that quietly falls
@@ -305,11 +307,19 @@ impl Pool {
         );
         let pending = std::sync::Arc::new(AtomicUsize::new(0));
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // A worker that panics never reports, and `finish` used to spin on `pending` forever:
+        // one bad kernel turned a crash into a hang with no message. The worker now catches the
+        // panic, still reports, and raises this flag so the caller is told the result is
+        // incomplete instead of waiting for a number that will never come.
+        let poison = std::sync::Arc::new(AtomicBool::new(false));
+        let fault = std::sync::Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(n);
         for slot in slots.iter() {
             let slot = std::sync::Arc::clone(slot);
             let pending = std::sync::Arc::clone(&pending);
             let stop = std::sync::Arc::clone(&stop);
+            let poison = std::sync::Arc::clone(&poison);
+            let fault = std::sync::Arc::clone(&fault);
             let h = std::thread::spawn(move || {
                 lower_priority();
                 let mut seen = 0u64;
@@ -335,12 +345,23 @@ impl Pool {
                         let mut q = slot.jobs.lock().unwrap();
                         q.drain(..).collect()
                     };
-                    for job in &batch {
-                        // SAFETY: the buffers outlive the batch, see `unsafe impl Send`.
-                        unsafe {
-                            run_items(job);
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for job in &batch {
+                            // Fault injection for the deadlock test: a panic in a kernel is the
+                            // one thing a caller cannot recover from on its own.
+                            if fault.swap(false, Ordering::Relaxed) {
+                                panic!("injected kernel fault");
+                            }
+                            // SAFETY: the buffers outlive the batch, see `unsafe impl Send`.
+                            unsafe {
+                                run_items(job);
+                            }
                         }
+                    }));
+                    if ran.is_err() {
+                        poison.store(true, Ordering::Release);
                     }
+                    // Reported even after a panic, or the caller waits forever.
                     pending.fetch_sub(batch.len(), Ordering::Release);
                 }
             });
@@ -351,6 +372,8 @@ impl Pool {
             handles,
             pending,
             stop,
+            poison,
+            fault,
             n,
             rr: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
@@ -482,6 +505,13 @@ impl Pool {
 
     /// Wait until every job handed out so far has reported. The caller's own share was
     /// already computed in `split_begin`.
+    /// Arms exactly one injected kernel panic, so a test can prove that a panic in a worker is
+    /// reported rather than awaited. Test builds only: nothing in the engine can set it.
+    #[cfg(test)]
+    pub(crate) fn panic_on_next_job(&self) {
+        self.fault.store(true, Ordering::Relaxed);
+    }
+
     fn finish(&self, sent: usize) {
         if sent == 0 {
             return;
@@ -494,6 +524,11 @@ impl Pool {
             } else {
                 std::thread::yield_now();
             }
+        }
+        if self.poison.load(Ordering::Acquire) {
+            // The buffers behind this result were written by some workers and not others, so the
+            // numbers are wrong in a way no caller can detect. Say so and stop.
+            panic!("a worker panicked: this matmul is incomplete and its output must be discarded");
         }
     }
 
@@ -755,6 +790,39 @@ mod tests {
             }
         }
         w
+    }
+
+    #[test]
+    fn a_panicking_worker_is_reported_not_awaited() {
+        // Before the poison flag, `finish` spun on `pending` and a panicking kernel hung the
+        // caller with no message. Run the call on its own thread: if it hangs, this test fails
+        // on the timeout instead of hanging the suite.
+        let rows = 300;
+        let cols = 128;
+        let w = weights(rows, cols);
+        let p = std::sync::Arc::new(pack_q8_0(&w, rows, cols));
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let act = quantize(&x);
+        let pool = std::sync::Arc::new(Pool::new(2));
+        pool.panic_on_next_job();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = std::sync::Arc::clone(&p);
+        let pool2 = std::sync::Arc::clone(&pool);
+        let act2 = act.clone();
+        std::thread::spawn(move || {
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool2.gemv(&p2, &act2)));
+            let _ = tx.send(r.is_err());
+        });
+        let panicked = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(v) => v,
+            Err(_) => panic!("the caller hung instead of being told the worker died"),
+        };
+        assert!(
+            panicked,
+            "an injected kernel panic must surface to the caller"
+        );
     }
 
     #[test]

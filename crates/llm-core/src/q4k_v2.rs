@@ -464,8 +464,10 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ4KV2 {
 /// without owning the packed matrix.
 ///
 /// # Safety
-/// Every pointer must address a matrix of `bpr * rows` blocks for some `rows > r`, and `out`
-/// must hold `acts.len()` floats.
+/// Every pointer must address a matrix of `bpr * rows` blocks for some `rows > r`. Each
+/// `ActView` in `acts` must point at a live activation of `bpr * 256` values: `q` at that many
+/// signed bytes, `d` at `bpr` floats, `bsum` at `bpr * 8` integers. `out` must hold
+/// `acts.len()` floats and `acts` may not be longer than four.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn row4_raw(
