@@ -11,12 +11,27 @@ use llm_core::q4k_v2;
 use llm_core::quant::quantize;
 use std::time::Instant;
 
+/// A numeric argument, refused by name instead of panicking on a typo. The same rule llm-gen
+/// follows: a tool that exists to produce numbers must not quietly measure a default.
+fn num(s: Option<String>, fallback: usize, what: &str) -> usize {
+    match s {
+        None => fallback,
+        Some(v) => match v.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("{what} must be a number, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+    }
+}
+
 fn main() {
     let mut a = std::env::args().skip(1);
-    let cols: usize = a.next().map(|v| v.parse().unwrap()).unwrap_or(1024);
-    let rows: usize = a.next().map(|v| v.parse().unwrap()).unwrap_or(1536);
-    let mats: usize = a.next().map(|v| v.parse().unwrap()).unwrap_or(168);
-    let passes: usize = a.next().map(|v| v.parse().unwrap()).unwrap_or(5);
+    let cols: usize = num(a.next(), 1024, "cols");
+    let rows: usize = num(a.next(), 1536, "rows");
+    let mats: usize = num(a.next(), 168, "mats");
+    let passes: usize = num(a.next(), 5, "passes");
 
     // A plausible Q4_K v2 block stream: random bytes are enough, the kernel does not look
     // at meaning, only at 144 bytes per 256 values.
@@ -69,7 +84,7 @@ fn main() {
         t_many.push(s.elapsed().as_secs_f64() * 1e3);
     }
     let med = |v: &mut Vec<f64>| {
-        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        v.sort_by(|x, y| x.total_cmp(y));
         v[v.len() / 2]
     };
     let one_ms = med(&mut t_one);

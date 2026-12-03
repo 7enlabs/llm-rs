@@ -20,7 +20,7 @@ const BLK: usize = 148;
 unsafe fn base(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     let m4 = _mm256_set1_epi8(0x0f);
     let mut acc = _mm256_setzero_ps();
-    let mut q = p.qs.as_ptr().add(r * blk * (BLK / BLK) * 128);
+    let mut q = p.qs.as_ptr().add(r * blk * 128);
     let mut s = p.sc.as_ptr().add(r * blk * 8);
     let mut mn = p.mn.as_ptr().add(r * blk * 8);
     let mut d = p.d.as_ptr().add(r * blk);
