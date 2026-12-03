@@ -555,17 +555,17 @@ unsafe fn axpy_f16_avx2(out: &mut [f32], w: f32, src: &[u16]) {
 /// stream past, so each position costs a load of its own K vector instead of reloading the
 /// query. Returns the four scores.
 #[inline]
-pub fn dot4_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 4] {
+pub fn dot8_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("f16c")
         {
-            return unsafe { dot4_f16_avx2(q, k, stride, base, n) };
+            return unsafe { dot8_f16_avx2(q, k, stride, base, n) };
         }
     }
-    let mut out = [0f32; 4];
+    let mut out = [0f32; 8];
     for (i, o) in out.iter_mut().enumerate() {
         let start = (base + i) * stride;
         *o = q
@@ -580,9 +580,9 @@ pub fn dot4_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot4_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 4] {
+unsafe fn dot8_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
     use std::arch::x86_64::*;
-    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut acc = [_mm256_setzero_ps(); 8];
     let mut i = 0;
     while i + 8 <= n {
         let qv = _mm256_loadu_ps(q.as_ptr().add(i));
@@ -593,8 +593,8 @@ unsafe fn dot4_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usi
         }
         i += 8;
     }
-    let mut out = [0f32; 4];
-    for lane in 0..4 {
+    let mut out = [0f32; 8];
+    for lane in 0..8 {
         let lo = _mm256_castps256_ps128(acc[lane]);
         let hi = _mm256_extractf128_ps(acc[lane], 1);
         let s = _mm_add_ps(lo, hi);
@@ -614,14 +614,14 @@ unsafe fn dot4_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usi
 
 /// Four weighted adds at once, keeping the accumulator vector in registers across positions.
 #[inline]
-pub fn axpy4_f16(out: &mut [f32], w: [f32; 4], v: &[u16], stride: usize, base: usize, n: usize) {
+pub fn axpy8_f16(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("f16c")
         {
-            unsafe { axpy4_f16_avx2(out, w, v, stride, base, n) };
+            unsafe { axpy8_f16_avx2(out, w, v, stride, base, n) };
             return;
         }
     }
@@ -635,18 +635,16 @@ pub fn axpy4_f16(out: &mut [f32], w: [f32; 4], v: &[u16], stride: usize, base: u
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn axpy4_f16_avx2(out: &mut [f32], w: [f32; 4], v: &[u16], stride: usize, base: usize, n: usize) {
+unsafe fn axpy8_f16_avx2(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
     use std::arch::x86_64::*;
-    let wv = [
-        _mm256_set1_ps(w[0]),
-        _mm256_set1_ps(w[1]),
-        _mm256_set1_ps(w[2]),
-        _mm256_set1_ps(w[3]),
-    ];
+    let mut wv = [_mm256_setzero_ps(); 8];
+    for (lane, v) in wv.iter_mut().enumerate() {
+        *v = _mm256_set1_ps(w[lane]);
+    }
     let mut i = 0;
     while i + 8 <= n {
         let mut acc = _mm256_loadu_ps(out.as_ptr().add(i));
-        for lane in 0..4 {
+        for lane in 0..8 {
             let src = v.as_ptr().add((base + lane) * stride + i);
             let kv = _mm256_cvtph_ps(_mm_loadu_si128(src as *const __m128i));
             acc = _mm256_fmadd_ps(wv[lane], kv, acc);
@@ -1050,10 +1048,10 @@ impl Model {
                 // Four positions at a time: the query stays in registers for the dots and the
                 // output vector stays in registers across the weighted adds.
                 let mut t = 0;
-                while t + 4 <= pos + 1 {
-                    let s = dot4_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
-                    scores[t..t + 4].copy_from_slice(&s);
-                    t += 4;
+                while t + 8 <= pos + 1 {
+                    let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
+                    scores[t..t + 8].copy_from_slice(&s);
+                    t += 8;
                 }
                 while t <= pos {
                     let kb = layer_base + t * kv_dim;
@@ -1066,10 +1064,13 @@ impl Model {
                 softmax_inplace(&mut scores[..pos + 1]);
                 let out = &mut attn[hh * hd..(hh + 1) * hd];
                 let mut t = 0;
-                while t + 4 <= pos + 1 {
-                    let w = [scores[t], scores[t + 1], scores[t + 2], scores[t + 3]];
-                    axpy4_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
-                    t += 4;
+                while t + 8 <= pos + 1 {
+                    let mut w = [0f32; 8];
+                    for (k, wt) in w.iter_mut().enumerate() {
+                        *wt = scores[t + k];
+                    }
+                    axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                    t += 8;
                 }
                 while t <= pos {
                     let vb = layer_base + t * kv_dim;
