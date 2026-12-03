@@ -135,6 +135,59 @@ pub fn row_scalar(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
     acc
 }
 
+/// Four activations through one pass over the weights.
+///
+/// Prefill used to call `gemv` four times per batch, streaming the same Q6_K weights four times,
+/// and Q6_K is most of the prefill matmul time. Here each block is unpacked once and dotted
+/// against up to four activations before the loop moves on.
+pub fn row4(p: &PackedQ6KV2, r: usize, acts: &[&ActQ8K]) -> [f32; 4] {
+    let bpr = p.blocks_per_row();
+    let n = acts.len().min(4);
+    let mut acc = [0f32; 4];
+    for b in 0..bpr {
+        let bi = r * bpr + b;
+        let ql = &p.ql[bi * 128..bi * 128 + 128];
+        let qh = &p.qh[bi * 64..bi * 64 + 64];
+        let si = &p.si[bi * 16..bi * 16 + 16];
+        let mut dot = [0i32; 4];
+        for half in 0..2usize {
+            let (qlo, qho, sco) = (half * 64, half * 32, half * 8);
+            for l in 0..32usize {
+                let is = l / 16;
+                let a0 = b * 256 + half * 128 + l;
+                let q1 = ((ql[qlo + l] & 0x0f) | ((qh[qho + l] & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
+                let w0 = q1 * si[sco + is] as i32;
+                let w1 = q2 * si[sco + is + 2] as i32;
+                let w2 = q3 * si[sco + is + 4] as i32;
+                let w3 = q4 * si[sco + is + 6] as i32;
+                for (j, a) in acts.iter().enumerate().take(n) {
+                    let q = &a.q;
+                    dot[j] += w0 * q[a0] as i32
+                        + w1 * q[a0 + 32] as i32
+                        + w2 * q[a0 + 64] as i32
+                        + w3 * q[a0 + 96] as i32;
+                }
+            }
+        }
+        for j in 0..n {
+            acc[j] += p.d[bi] * acts[j].d[b] * dot[j] as f32;
+        }
+    }
+    acc
+}
+
+/// Every row, four activations at a time.
+pub fn gemv4(p: &PackedQ6KV2, acts: &[&ActQ8K]) -> Vec<[f32; 4]> {
+    let mut out = vec![[0f32; 4]; p.rows];
+    for (r, slot) in out.iter_mut().enumerate() {
+        *slot = row4(p, r, acts);
+    }
+    out
+}
+
 pub fn gemv(p: &PackedQ6KV2, act: &ActQ8K) -> Vec<f32> {
     let mut out = vec![0f32; p.rows];
     #[cfg(target_arch = "x86_64")]
@@ -402,6 +455,31 @@ mod tests {
                 (v[r] - s).abs() / s.abs().max(1.0) < 1e-3,
                 "row {r}: {v:?} vs {s}"
             );
+        }
+    }
+
+    #[test]
+    fn the_batched_rows_match_one_at_a_time() {
+        let (rows, cols) = (5usize, 512usize);
+        let p = pack(&synthetic(rows, cols), rows, cols);
+        let xs: Vec<Vec<f32>> = (0..4)
+            .map(|j| {
+                (0..cols)
+                    .map(|i| ((i * (j + 3) % 71) as f32 - 35.0) / 7.0)
+                    .collect()
+            })
+            .collect();
+        let acts: Vec<ActQ8K> = xs.iter().map(|x| requantize(&quantize(x))).collect();
+        let views: Vec<&ActQ8K> = acts.iter().collect();
+        let batched = gemv4(&p, &views);
+        for (r, row) in batched.iter().enumerate() {
+            for (j, got) in row.iter().enumerate() {
+                let want = row_scalar(&p, r, &acts[j]);
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "row {r} activation {j}: batched {got} vs single {want}"
+                );
+            }
         }
     }
 }
