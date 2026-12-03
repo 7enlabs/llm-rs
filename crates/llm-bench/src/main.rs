@@ -10,6 +10,7 @@ use std::time::Instant;
 use llm_core::gemv::{gemv_q8_0, gemv_q8_0_parallel};
 use llm_core::packed::{gemv, gemv_fast, gemv_parallel, pack_q8_0};
 use llm_core::packed4::{gemv_x4, pack_q8_0_x4};
+use llm_core::pool::Pool;
 use llm_core::quant::quantize;
 use llm_core::Gguf;
 
@@ -140,6 +141,33 @@ fn main() {
             sink += out[0];
         }
         let xs = t0.elapsed().as_secs_f64() / repeats as f64;
+
+        // The pool the engine actually uses, on the same matrix: this is the number
+        // that says whether a matmul scales, independently of the rest of the model.
+        let m4 = llm_core::model::Mat::Q8x4(pack_q8_0_x4(&w, rows, cols));
+        let mut scaled = Vec::new();
+        for workers in [1usize, threads.max(2)] {
+            let pool = Pool::new(workers);
+            let _ = pool.gemv_mat(&m4, &act);
+            let t0 = Instant::now();
+            for _ in 0..repeats {
+                sink += pool.gemv_mat(&m4, &act)[0];
+            }
+            let s = t0.elapsed().as_secs_f64() / repeats as f64;
+            scaled.push((workers, s));
+        }
+        println!(
+            "pool, 1 worker  {:>8.3} ms   {:>6.1} GB/s",
+            scaled[0].1 * 1e3,
+            w.len() as f64 / scaled[0].1 / 1e9
+        );
+        println!(
+            "pool, {} workers {:>7.3} ms   {:>6.1} GB/s   speedup {:.2}x",
+            scaled[1].0,
+            scaled[1].1 * 1e3,
+            w.len() as f64 / scaled[1].1 / 1e9,
+            scaled[0].1 / scaled[1].1
+        );
         println!(
             "x4, 1 thread   {:>8.3} ms   {:>6.1} GB/s   vs packed {:.2}x",
             xs * 1e3,

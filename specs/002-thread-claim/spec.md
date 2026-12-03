@@ -2,7 +2,7 @@
 
 **Feature branch**: `002-thread-claim`
 **Created**: 2026-12-03
-**Status**: Claim pool built, measured, rejected. On the same box and the same run: claim gives 32.4 tok/s at one worker and 32.7 at four, static split gives 39.9 and 39.5. Whichever way it is sliced, handing rows out at run time is slower here, so the scaling gap is not in the dispatch. Next hypothesis to test is the kernel's per-thread memory behaviour, not the pool.
+**Status**: Root cause found and fixed. The four-row repack changed the bank layout to `Mat::Q8x4`, and `Pool::gemv_mat` had no arm for it, so every Q8 tensor fell back to the single-threaded path: threading looked broken while the pool was never called. With the arm added, plus one round trip per projection group, Q8_0 goes 37.1 -> 51.3 tok/s and Q4_K_M 33.4 -> 63.7 at four threads on the work box. A guard test fails if any layout stops reaching the workers.
 
 ## Why this exists
 

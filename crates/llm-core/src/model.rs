@@ -464,9 +464,17 @@ impl Model {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
             let ha = quantize(&h);
 
-            let mut q = mm(&layer.wq, &ha, pool);
-            let mut k = mm(&layer.wk, &ha, pool);
-            let v = mm(&layer.wv, &ha, pool);
+            // One round trip for the three projections that share `ha`.
+            let (mut q, mut k, v) = match pool {
+                Some(p) => {
+                    let mut outs = p.gemv_group(&[&layer.wq, &layer.wk, &layer.wv], &ha);
+                    let v = outs.pop().unwrap();
+                    let k = outs.pop().unwrap();
+                    let q = outs.pop().unwrap();
+                    (q, k, v)
+                }
+                None => (mm(&layer.wq, &ha, pool), mm(&layer.wk, &ha, pool), mm(&layer.wv, &ha, pool)),
+            };
 
             for hh in 0..c.n_head {
                 let s = hh * c.head_dim;
@@ -522,8 +530,14 @@ impl Model {
 
             let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
             let ha2 = quantize(&h2);
-            let gate = mm(&layer.gate, &ha2, pool);
-            let up = mm(&layer.up, &ha2, pool);
+            let (gate, up) = match pool {
+                Some(p) => {
+                    let mut outs = p.gemv_group(&[&layer.gate, &layer.up], &ha2);
+                    let up = outs.pop().unwrap();
+                    (outs.pop().unwrap(), up)
+                }
+                None => (mm(&layer.gate, &ha2, pool), mm(&layer.up, &ha2, pool)),
+            };
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
             let down = mm(&layer.down, &quantize(&act), pool);
             for i in 0..c.n_embd {
