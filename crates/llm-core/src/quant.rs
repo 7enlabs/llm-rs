@@ -132,6 +132,8 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
     for b in 0..nb {
         let start = b * QK;
         let end = (start + QK).min(x.len());
+        // Same reason as `requantize`: the intrinsic is x86 only.
+        #[cfg(target_arch = "x86_64")]
         if avx {
             // SAFETY: start..end is inside `x` and `q`, at most one block of 32.
             let (scale, s) = unsafe {

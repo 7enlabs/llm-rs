@@ -134,6 +134,9 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
                 std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
             #[cfg(not(target_arch = "x86_64"))]
             let fast = false;
+            // The vector requantiser only exists on x86, so the branch has to be compiled out
+            // rather than merely never taken: otherwise the call is still resolved.
+            #[cfg(target_arch = "x86_64")]
             if fast {
                 let off = b * QK_K + sub * 32;
                 // SAFETY: off..off+32 is one 32-value group inside both buffers.

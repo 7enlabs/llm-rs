@@ -142,6 +142,7 @@ unsafe fn run_items(job: &Job) {
                 }
             }
         }
+        #[cfg(target_arch = "x86_64")]
         Kind::Q4KV2x4 {
             qs,
             sc,
@@ -198,6 +199,9 @@ unsafe fn row_of(
             asum,
             bpr,
         ),
+        #[cfg(not(target_arch = "x86_64"))]
+        Kind::Q4KV2 { .. } => unreachable!("x86 only job on a portable build"),
+        #[cfg(target_arch = "x86_64")]
         Kind::Q4KV2 {
             qs,
             sc,
@@ -215,6 +219,9 @@ unsafe fn row_of(
             wb,
             bpr,
         ),
+        #[cfg(not(target_arch = "x86_64"))]
+        Kind::Q6KV2 { .. } => unreachable!("x86 only job on a portable build"),
+        #[cfg(target_arch = "x86_64")]
         Kind::Q6KV2 { ql, qh, si, d } => crate::q6k_v2::row_ptrs(
             ql.add(row * bpr * 128),
             qh.add(row * bpr * 64),

@@ -143,6 +143,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_dot_matches_scalar() {
         if !std::is_x86_feature_detected!("avx2") {
