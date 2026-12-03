@@ -33,15 +33,110 @@ impl ActQ8 {
     }
 }
 
+
+/// Quantize one block of up to 32 values to int8, exactly like the scalar path below:
+/// the scale comes from the largest absolute value, and rounding is half away from zero.
+/// `round()` on x86 compiles to a call into `roundf`, which showed up as its own 1.4% of a
+/// single-threaded run; adding the signed half and truncating is the same result without the
+/// call, and it vectorises.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) -> (f32, i32) {
+    use std::arch::x86_64::*;
+    let sign = _mm256_set1_ps(-0.0);
+    let mut vmax = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(x.add(i));
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign, v));
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(vmax);
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let m = _mm_max_ps(lo, hi);
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    let m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    let mut maxabs = _mm_cvtss_f32(m);
+    while i < n {
+        maxabs = maxabs.max((*x.add(i)).abs());
+        i += 1;
+    }
+    if maxabs == 0.0 {
+        for j in 0..n {
+            *q.add(j) = 0;
+        }
+        return (0.0, 0);
+    }
+    let scale = maxabs / 127.0;
+    // Divide rather than multiply by a reciprocal: the scalar path divides, and one unit
+    // different in the last bit flips a quantised value, which changes the generated text.
+    let sv = _mm256_set1_ps(scale);
+    let half = _mm256_set1_ps(0.5);
+    let halfneg = _mm256_set1_ps(-0.5);
+    let zero = _mm256_setzero_ps();
+    let vmaxv = _mm256_set1_ps(127.0);
+    let vminv = _mm256_set1_ps(-127.0);
+    let mut sum = _mm256_setzero_si256();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_div_ps(_mm256_loadu_ps(x.add(i)), sv);
+        // round half away from zero: add the signed half, then truncate toward zero.
+        let r = _mm256_add_ps(v, _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)));
+        let r = _mm256_max_ps(_mm256_min_ps(r, vmaxv), vminv);
+        let iv = _mm256_cvttps_epi32(r);
+        sum = _mm256_add_epi32(sum, iv);
+        // 8 x i32 -> 8 x i8
+        let packed = _mm256_packs_epi32(iv, iv);
+        let packed = _mm256_packs_epi16(packed, packed);
+        let lane = _mm256_extract_epi32(packed, 0);
+        let bytes = lane.to_le_bytes();
+        for k in 0..4 {
+            *q.add(i + k) = bytes[k] as i8;
+        }
+        let lane = _mm256_extract_epi32(packed, 4);
+        let bytes = lane.to_le_bytes();
+        for k in 0..4 {
+            *q.add(i + 4 + k) = bytes[k] as i8;
+        }
+        i += 8;
+    }
+    while i < n {
+        let v = (*x.add(i) / scale).round().clamp(-127.0, 127.0) as i8;
+        *q.add(i) = v;
+        sum = _mm256_add_epi32(sum, _mm256_set1_epi32(v as i32));
+        i += 1;
+    }
+    let lo = _mm256_castsi256_si128(sum);
+    let hi = _mm256_extracti128_si256(sum, 1);
+    let s = _mm_add_epi32(lo, hi);
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    (scale, _mm_cvtsi128_si32(s))
+}
+
 /// Quantize to int8 with a symmetric scale per block of 32.
 pub fn quantize(x: &[f32]) -> ActQ8 {
     let nb = x.len().div_ceil(QK);
     let mut q = vec![0i8; nb * QK];
     let mut d = vec![0f32; nb];
     let mut sum = vec![0i32; nb];
+    #[cfg(target_arch = "x86_64")]
+    let avx = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx = false;
+
     for b in 0..nb {
         let start = b * QK;
         let end = (start + QK).min(x.len());
+        if avx {
+            // SAFETY: start..end is inside `x` and `q`, at most one block of 32.
+            let (scale, s) = unsafe {
+                quantize_block_avx2(x.as_ptr().add(start), end - start, q.as_mut_ptr().add(start))
+            };
+            d[b] = scale;
+            sum[b] = s;
+            continue;
+        }
         let mut maxabs = 0f32;
         for v in &x[start..end] {
             let a = v.abs();
