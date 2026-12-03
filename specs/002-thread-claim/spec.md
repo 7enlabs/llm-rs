@@ -2,7 +2,7 @@
 
 **Feature branch**: `002-thread-claim`
 **Created**: 2026-12-03
-**Status**: Closed, falsified by measurement. On the idle 4 vCPU work box: decode 40.1 tok/s at one thread, 40.4 at four (spread under 5%); the pool at kernel level runs 0.52x, so parallelism costs, it does not pay.
+**Status**: Reopened. The closure was wrong: llama.cpp on the same 4 vCPU box goes 47.9 -> 87.5 tok/s from one thread to four (1.83x) while our engine goes 39.8 -> 40.4 (1.01x). 'Bandwidth saturated' does not explain a 2x gap, so the pool is the defect after all.
 
 ## Why this exists
 
