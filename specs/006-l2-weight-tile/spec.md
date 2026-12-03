@@ -85,3 +85,39 @@ f32.
 The requirements above stand as written. What changes is which one is worth doing first: FR-001's
 traffic counter is no longer the measurement that decides the plan, and the kernel work is now
 about instruction count per MAC, not about cache residency.
+
+## Amendment 2: the kernel I proposed rewriting already exists
+
+Before writing a word of it, I read `row_ptrs` in `q4k_v2.rs`. Line 355 and 356 are:
+
+    let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), slo);
+    let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), shi);
+
+That is the integer dot product. `maddubs` multiplies unsigned nibbles by signed activations,
+`madd_epi16` folds the pairs and applies the sub-block scale in the same instruction. The v2
+kernel never widens a nibble to f32; the **v1** kernel does. I confused the two files, and the
+"fewer instructions per MAC" conclusion in the previous amendment was describing work that was
+already done.
+
+So the count is 2 instructions per 32 multiply-adds, 16 MAC per instruction, and no reordering
+gets below that while a per-32 scale has to be folded in: deferring the scale costs a `mullo` and
+an `add` per block, which is three instructions where there are two. That is why the comment at
+line 340 records an earlier two-block interleave being reverted after the compiler spilled 56 of
+190 instructions per block.
+
+## Where the 6x actually is, and why the earlier rejection was measured wrong
+
+This box has `avx512f`, `avx512bw`, `avx512vl`, `avx512_vnni` **and** `avx_vnni`. On zmm,
+`maddubs_epi16` works on 64 bytes at once, so the same 2 instructions cover 64 multiply-adds
+instead of 32: **4x the MAC per instruction**, on a kernel that is measured to be compute bound at
+a sixth of AVX2 peak.
+
+Task 14 of spec 004 rejected AVX-512 after a probe measured 1.19x. That probe streamed a
+cache-resident matrix and was therefore **memory bound**, which is exactly the workload where wide
+vectors do not help. The kernel this spec is about is compute bound, which is the workload where
+they do. The rejection was correct for the probe and wrong as a general conclusion, and the record
+should say so.
+
+The next attempt is a zmm variant of `row_ptrs` behind an env flag, measured on MAC per
+instruction and on first-token time, with the logits compared against the AVX2 path before it is
+promoted. That is a new kernel attempt with its own grid, not a rewrite of something missing.
