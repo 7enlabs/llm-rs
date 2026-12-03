@@ -1,0 +1,251 @@
+//! Q6_K with the 8 bit block scales kept as integers.
+//!
+//! `token_embd` is Q6_K and 78 MB of the 372 MB model, and every token has to run
+//! the whole thing to get logits over 151936 rows. Phase timers put that one matrix
+//! at 13.3 ms per token, more than the entire Q4_K side (11.9 ms) on a fifth of the
+//! bytes. The disassembly says why: 220 instructions per 256 values, of which 58 are
+//! horizontal reductions, because Q6_K changes scale every 16 values.
+//!
+//! Here the two scales of a 32 value group are blended into one i16 vector and go
+//! into `vpmaddwd`, so the scale is applied inside the multiply and the partial sum
+//! never leaves the vector registers. With an activation that carries one scale per
+//! 256 values (`ActQ8K`), the block factor is applied once per super block instead of
+//! sixteen times.
+
+use crate::dequant::{f16_to_f32, Q6_K_SIZE, QK_K};
+use crate::q4k_v2::ActQ8K;
+
+#[derive(Debug, Clone)]
+pub struct PackedQ6KV2 {
+    pub ql: Vec<u8>,
+    pub qh: Vec<u8>,
+    /// Raw int8 scale per 16 values, sixteen per super block.
+    pub si: Vec<i8>,
+    /// Block factor from the file's f16 `d`, one per super block.
+    pub d: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl PackedQ6KV2 {
+    pub fn blocks_per_row(&self) -> usize {
+        self.cols / QK_K
+    }
+}
+
+pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ6KV2 {
+    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    let bpr = cols / QK_K;
+    assert!(w.len() >= rows * bpr * Q6_K_SIZE, "weight buffer too small");
+    let n = rows * bpr;
+    let mut ql = Vec::with_capacity(n * 128);
+    let mut qh = Vec::with_capacity(n * 64);
+    let mut si = Vec::with_capacity(n * 16);
+    let mut d = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = i * Q6_K_SIZE;
+        ql.extend_from_slice(&w[off..off + 128]);
+        qh.extend_from_slice(&w[off + 128..off + 192]);
+        for j in 0..16 {
+            si.push(w[off + 192 + j] as i8);
+        }
+        d.push(f16_to_f32(u16::from_le_bytes([w[off + 208], w[off + 209]])));
+    }
+    PackedQ6KV2 { ql, qh, si, d, rows, cols }
+}
+
+pub fn row_scalar(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
+    let bpr = p.blocks_per_row();
+    let mut acc = 0f32;
+    for b in 0..bpr {
+        let bi = r * bpr + b;
+        let ql = &p.ql[bi * 128..bi * 128 + 128];
+        let qh = &p.qh[bi * 64..bi * 64 + 64];
+        let si = &p.si[bi * 16..bi * 16 + 16];
+        let mut dot = 0i32;
+        // Same mapping as dequant_q6_k: two halves of 128 values, four interleaved
+        // groups per half, two scales per group.
+        for n in 0..2usize {
+            let (qlo, qho, sco) = (n * 64, n * 32, n * 8);
+            for l in 0..32usize {
+                let is = l / 16;
+                let a0 = b * 256 + n * 128 + l;
+                let q1 = ((ql[qlo + l] & 0x0f) | ((qh[qho + l] & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
+                dot += q1 * si[sco + is] as i32 * act.q[a0] as i32;
+                dot += q2 * si[sco + is + 2] as i32 * act.q[a0 + 32] as i32;
+                dot += q3 * si[sco + is + 4] as i32 * act.q[a0 + 64] as i32;
+                dot += q4 * si[sco + is + 6] as i32 * act.q[a0 + 96] as i32;
+            }
+        }
+        acc += p.d[bi] * act.d[b] * dot as f32;
+    }
+    acc
+}
+
+pub fn gemv(p: &PackedQ6KV2, act: &ActQ8K) -> Vec<f32> {
+    let mut out = vec![0f32; p.rows];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            for (r, slot) in out.iter_mut().enumerate() {
+                // SAFETY: row r is inside the packed buffers, activation covers cols.
+                *slot = unsafe { row_avx2(p, r, act) };
+            }
+            return out;
+        }
+    }
+    for (r, slot) in out.iter_mut().enumerate() {
+        *slot = row_scalar(p, r, act);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_avx2(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
+    use std::arch::x86_64::*;
+    let bpr = p.blocks_per_row();
+    let m0f = _mm256_set1_epi8(0x0f);
+    let m03 = _mm256_set1_epi8(0x03);
+    let c32 = _mm256_set1_epi8(32);
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..bpr {
+        let bi = r * bpr + b;
+        let lp = p.ql.as_ptr().add(bi * 128);
+        let hp = p.qh.as_ptr().add(bi * 64);
+        let sp = p.si.as_ptr().add(bi * 16);
+        let ap = act.q.as_ptr().add(b * 256);
+        let mut iacc = _mm256_setzero_si256();
+
+        for chunk in 0..2 {
+            let qa = _mm256_loadu_si256(lp.add(chunk * 64) as *const __m256i);
+            let qb = _mm256_loadu_si256(lp.add(chunk * 64 + 32) as *const __m256i);
+            let h = _mm256_loadu_si256(hp.add(chunk * 32) as *const __m256i);
+
+            let lo_a = _mm256_and_si256(qa, m0f);
+            let lo_b = _mm256_and_si256(qb, m0f);
+            let hi_a = _mm256_and_si256(_mm256_srli_epi16(qa, 4), m0f);
+            let hi_b = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m0f);
+
+            let g0 = _mm256_sub_epi8(
+                _mm256_or_si256(lo_a, _mm256_slli_epi16(_mm256_and_si256(h, m03), 4)),
+                c32,
+            );
+            let g1 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    lo_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), m03), 4),
+                ),
+                c32,
+            );
+            let g2 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_a,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), m03), 4),
+                ),
+                c32,
+            );
+            let g3 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m03), 4),
+                ),
+                c32,
+            );
+
+            let base = ap.add(chunk * 128);
+            let sb = chunk * 8;
+            for (gi, gv) in [g0, g1, g2, g3].into_iter().enumerate() {
+                let av = _mm256_loadu_si256(base.add(gi * 32) as *const __m256i);
+                // maddubs wants an unsigned first operand, so the usual ggml trick:
+                // absolute value on the weights, sign moved onto the activation.
+                let qv = _mm256_sign_epi8(gv, gv);
+                let av = _mm256_sign_epi8(av, gv);
+                let sums = _mm256_maddubs_epi16(qv, av);
+
+                // Two scales per 32 value group: the low 8 pair lanes and the high 8.
+                let s0 = _mm256_set1_epi16(*sp.add(sb + gi * 2) as i16);
+                let s1 = _mm256_set1_epi16(*sp.add(sb + gi * 2 + 1) as i16);
+                // blend_epi16 only has eight mask bits and repeats them over the two
+                // halves, so the split has to be done at 32 bit lane granularity:
+                // lanes 0..3 (pairs of the first 16 values) keep s0, 4..7 take s1.
+                let sv = _mm256_blend_epi32(s0, s1, 0b1111_0000);
+                let scaled = _mm256_madd_epi16(sums, sv);
+                iacc = _mm256_add_epi32(iacc, scaled);
+            }
+        }
+
+        // One conversion and one fma per super block instead of sixteen.
+        let factor = _mm256_set1_ps(p.d[bi] * act.d[b]);
+        acc = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc), acc);
+    }
+
+    let lo = _mm256_castps256_ps128(acc);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    _mm_cvtss_f32(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::q6k::{gemv_q6k, pack_q6_k};
+    use crate::q4k_v2::requantize;
+    use crate::quant::quantize;
+
+    fn synthetic(rows: usize, cols: usize) -> Vec<u8> {
+        let bpr = cols / QK_K;
+        let mut w = vec![0u8; rows * bpr * Q6_K_SIZE];
+        for (i, byte) in w.iter_mut().enumerate() {
+            *byte = ((i * 53 + 7) % 251) as u8;
+        }
+        for b in 0..rows * bpr {
+            let off = b * Q6_K_SIZE;
+            for j in 0..16 {
+                w[off + 192 + j] = (j as u8).wrapping_mul(9).wrapping_add(3) % 40;
+            }
+            let d = 0.0121f32.to_bits() as u16;
+            w[off + 208..off + 210].copy_from_slice(&d.to_le_bytes());
+        }
+        w
+    }
+
+    #[test]
+    fn integer_scales_match_the_float_path() {
+        let (rows, cols) = (5usize, 512usize);
+        let w = synthetic(rows, cols);
+        let old = pack_q6_k(&w, rows, cols);
+        let new = pack(&w, rows, cols);
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 11 % 31) as f32 - 15.0) / 8.0).collect();
+        let act = quantize(&x);
+        let wide = requantize(&act);
+
+        let a = gemv_q6k(&old, &act);
+        let b = gemv(&new, &wide);
+        let mut worst = 0f32;
+        for (u, v) in a.iter().zip(&b) {
+            worst = worst.max((u - v).abs() / u.abs().max(1.0));
+        }
+        assert!(worst < 5e-3, "worst relative difference: {worst:e}");
+    }
+
+    #[test]
+    fn scalar_matches_the_vector_path() {
+        let (rows, cols) = (3usize, 256usize);
+        let w = synthetic(rows, cols);
+        let p = pack(&w, rows, cols);
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 17) as f32 - 8.0) / 5.0).collect();
+        let act = requantize(&quantize(&x));
+        let v = gemv(&p, &act);
+        for r in 0..rows {
+            let s = row_scalar(&p, r, &act);
+            assert!((v[r] - s).abs() / s.abs().max(1.0) < 1e-3, "row {r}: {v:?} vs {s}");
+        }
+    }
+}

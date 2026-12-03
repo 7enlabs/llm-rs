@@ -21,6 +21,7 @@ pub mod pool;
 pub mod q4k;
 pub mod q4k_v2;
 pub mod q6k;
+pub mod q6k_v2;
 pub mod quant;
 pub mod tokenizer;
 

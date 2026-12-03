@@ -12,6 +12,7 @@ use crate::gguf::{Gguf, Value};
 use crate::packed::{gemv_fast, pack_q8_0, PackedQ8};
 use crate::q4k::{gemv_q4k, pack_q4_k, PackedQ4K};
 use crate::q4k_v2::PackedQ4KV2;
+use crate::q6k_v2::PackedQ6KV2;
 use crate::q6k::{gemv_q6k, pack_q6_k, PackedQ6K};
 use crate::pool::Pool;
 use crate::quant::{quantize, ActQ8};
@@ -38,6 +39,7 @@ pub enum Mat {
     Q8x4(crate::packed4::PackedQ8x4),
     Q4K(PackedQ4K),
     Q4KV2(PackedQ4KV2),
+    Q6KV2(PackedQ6KV2),
     Q6K(PackedQ6K),
     /// Plain f32 weights, used for F16 tensors and small matrices.
     F32 { data: Vec<f32>, rows: usize, cols: usize },
@@ -52,6 +54,51 @@ pub enum Mat {
     },
 }
 
+/// Coarse phase timers, off unless `LLM_RS_PHASE` is set. They exist because the
+/// microbenchmarks kept disagreeing with the model: a kernel can be 30 percent
+/// faster on a warm tensor and change nothing here, so the model itself has to say
+/// where its time goes.
+pub mod phase {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static MATMUL: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN: AtomicU64 = AtomicU64::new(0);
+    pub static NORM_QUANT: AtomicU64 = AtomicU64::new(0);
+    pub static Q4: AtomicU64 = AtomicU64::new(0);
+    pub static Q6: AtomicU64 = AtomicU64::new(0);
+    pub static OTH: AtomicU64 = AtomicU64::new(0);
+    static ON: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    pub fn enabled() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            u64::MAX => {
+                let on = std::env::var("LLM_RS_PHASE").is_ok() as u64;
+                ON.store(on, Ordering::Relaxed);
+                on == 1
+            }
+            v => v == 1,
+        }
+    }
+
+    #[inline]
+    pub fn add(counter: &AtomicU64, nanos: u128) {
+        counter.fetch_add(nanos as u64, Ordering::Relaxed);
+    }
+
+    pub fn dump() -> String {
+        let m = MATMUL.load(Ordering::Relaxed) as f64 / 1e6;
+        let a = ATTN.load(Ordering::Relaxed) as f64 / 1e6;
+        let n = NORM_QUANT.load(Ordering::Relaxed) as f64 / 1e6;
+        let q4 = Q4.load(Ordering::Relaxed) as f64 / 1e6;
+        let q6 = Q6.load(Ordering::Relaxed) as f64 / 1e6;
+        let oth = OTH.load(Ordering::Relaxed) as f64 / 1e6;
+        let total = m + a + n;
+        format!(
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] attention {a:.1} norm+quant {n:.1} accounted {total:.1}"
+        )
+    }
+}
+
 impl Mat {
     pub fn rows(&self) -> usize {
         match self {
@@ -59,6 +106,7 @@ impl Mat {
             Mat::Q8x4(p) => p.rows,
             Mat::Q4K(p) => p.rows,
             Mat::Q4KV2(p) => p.rows,
+            Mat::Q6KV2(p) => p.rows,
             Mat::Q6K(p) => p.rows,
             Mat::F32 { rows, .. } => *rows,
             Mat::Raw { rows, .. } => *rows,
@@ -71,6 +119,7 @@ impl Mat {
             Mat::Q8x4(p) => p.cols,
             Mat::Q4K(p) => p.cols,
             Mat::Q4KV2(p) => p.cols,
+            Mat::Q6KV2(p) => p.cols,
             Mat::Q6K(p) => p.cols,
             Mat::F32 { cols, .. } => *cols,
             Mat::Raw { cols, .. } => *cols,
@@ -83,6 +132,7 @@ impl Mat {
             Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
             Mat::Q4K(p) => gemv_q4k(p, act),
             Mat::Q4KV2(p) => crate::q4k_v2::gemv(p, act.wide()),
+            Mat::Q6KV2(p) => crate::q6k_v2::gemv(p, act.wide()),
             Mat::Q6K(p) => gemv_q6k(p, act),
             Mat::F32 { data, rows, cols } => {
                 let x = crate::quant::dequantize(act);
@@ -122,7 +172,8 @@ impl Mat {
     }
 
     /// Dequantize a single row to f32. Only the embedding table needs this.
-    pub fn row(&self, r: usize) -> Vec<f32> {
+    
+pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
             Mat::Q8x4(p) => crate::packed4::row_x4(p, r),
             Mat::Q8(p) => {
@@ -130,6 +181,31 @@ impl Mat {
                 (0..p.cols)
                     .map(|i| p.q[r * p.cols + i] as f32 * p.scales[r * blocks + i / 32])
                     .collect()
+            }
+            Mat::Q6KV2(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let bi = r * bpr + b;
+                    let ql = &p.ql[bi * 128..bi * 128 + 128];
+                    let qh = &p.qh[bi * 64..bi * 64 + 64];
+                    for n in 0..2usize {
+                        let (qlo, qho, sco) = (n * 64, n * 32, n * 8);
+                        for l in 0..32usize {
+                            let is = l / 16;
+                            let q1 = ((ql[qlo + l] & 0x0f) | ((qh[qho + l] & 3) << 4)) as i32 - 32;
+                            let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4)) as i32 - 32;
+                            let q3 = ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                            let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
+                            let b0 = b * 256 + n * 128 + l;
+                            out[b0] = p.d[bi] * p.si[bi * 16 + sco + is] as f32 * q1 as f32;
+                            out[b0 + 32] = p.d[bi] * p.si[bi * 16 + sco + is + 2] as f32 * q2 as f32;
+                            out[b0 + 64] = p.d[bi] * p.si[bi * 16 + sco + is + 4] as f32 * q3 as f32;
+                            out[b0 + 96] = p.d[bi] * p.si[bi * 16 + sco + is + 6] as f32 * q4 as f32;
+                        }
+                    }
+                }
+                out
             }
             Mat::Q4KV2(p) => {
                 let bpr = p.cols / 256;
@@ -398,7 +474,12 @@ impl Model {
                 }
                 "Q6_K" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;
-                    mats.insert(t.name.clone(), Mat::Q6K(pack_q6_k(&raw, rows, cols)));
+                    let m = if crate::config::get().q6k_v2 {
+                        Mat::Q6KV2(crate::q6k_v2::pack(&raw, rows, cols))
+                    } else {
+                        Mat::Q6K(pack_q6_k(&raw, rows, cols))
+                    };
+                    mats.insert(t.name.clone(), m);
                 }
                 other => {
                     let bs = match crate::formats::block_size(other) {
@@ -484,10 +565,22 @@ impl Model {
 
         #[inline]
         fn mm(m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
-            match pool {
+            let timed = phase::enabled();
+            let t0 = std::time::Instant::now();
+            let out = match pool {
                 Some(p) => p.gemv_mat(m, act),
                 None => m.gemv(act),
+            };
+            if timed {
+                let ns = t0.elapsed().as_nanos();
+                phase::add(&phase::MATMUL, ns);
+                match m {
+                    Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
+                    Mat::Q6K(_) => phase::add(&phase::Q6, ns),
+                    _ => phase::add(&phase::OTH, ns),
+                }
             }
+            out
         }
         let mut x = self.tok_embd.row(token as usize);
 
@@ -507,6 +600,7 @@ impl Model {
                 None => (mm(&layer.wq, &ha, pool), mm(&layer.wk, &ha, pool), mm(&layer.wv, &ha, pool)),
             };
 
+            let attn_t0 = std::time::Instant::now();
             for hh in 0..c.n_head {
                 let s = hh * c.head_dim;
                 let head = &mut q[s..s + c.head_dim];
@@ -552,6 +646,10 @@ impl Model {
                         out[d] += w * kv.v[vb + d];
                     }
                 }
+            }
+
+            if phase::enabled() {
+                phase::add(&phase::ATTN, attn_t0.elapsed().as_nanos());
             }
 
             let ao = mm(&layer.wo, &quantize(&attn), pool);
