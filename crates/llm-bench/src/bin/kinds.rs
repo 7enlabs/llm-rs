@@ -16,10 +16,25 @@ use llm_core::q4k_v2;
 use llm_core::q6k::pack_q6_k;
 use llm_core::quant::{quantize, ActQ8};
 
+/// A numeric argument, refused by name instead of panicking on a typo. The same rule llm-gen
+/// follows: a tool that exists to produce numbers must not quietly measure a default.
+fn num(s: Option<String>, fallback: usize, what: &str) -> usize {
+    match s {
+        None => fallback,
+        Some(v) => match v.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("{what} must be a number, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: kinds <model.gguf> [repeats]");
-    let repeats: usize = args.next().unwrap_or_else(|| "16".into()).parse().unwrap();
+    let repeats: usize = num(args.next(), 16, "repeats");
     let repack = llm_core::config::get().repack;
 
     let g = Gguf::open(&path).expect("open gguf");

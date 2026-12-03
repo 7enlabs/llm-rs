@@ -16,17 +16,28 @@ use llm_core::q4k::{gemv_q4k, pack_q4_k};
 use llm_core::q4k_v2;
 use llm_core::quant::quantize;
 
+/// A numeric argument, refused by name instead of panicking on a typo. The same rule llm-gen
+/// follows: a tool that exists to produce numbers must not quietly measure a default.
+fn num(s: Option<String>, fallback: usize, what: &str) -> usize {
+    match s {
+        None => fallback,
+        Some(v) => match v.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("{what} must be a number, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+    }
+}
+
 fn main() {
     let mut args = env::args().skip(1);
     let path = args
         .next()
         .expect("usage: q4kstream <model.gguf> [cols] [repeats]");
-    let cols: usize = args
-        .next()
-        .unwrap_or_else(|| "1024".into())
-        .parse()
-        .unwrap();
-    let repeats: usize = args.next().unwrap_or_else(|| "3".into()).parse().unwrap();
+    let cols: usize = num(args.next(), 1024, "cols");
+    let repeats: usize = num(args.next(), 3, "repeats");
 
     let g = Gguf::open(&path).expect("open gguf");
     let mut raw = Vec::new();

@@ -103,8 +103,6 @@ pub fn gemv_q8_0_parallel(
 
     std::thread::scope(|s| {
         for (t, slot) in out.chunks_mut(chunk).enumerate() {
-            let w = w;
-            let act = act;
             s.spawn(move || {
                 let start_row = t * chunk;
                 for (i, o) in slot.iter_mut().enumerate() {

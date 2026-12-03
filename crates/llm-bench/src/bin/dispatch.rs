@@ -33,7 +33,9 @@ fn raw_q4k(rows: usize, cols: usize) -> Vec<u8> {
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // total_cmp orders a NaN instead of returning None: a wave of NaN timings used to be a
+    // panic in the reporting code rather than a number that looks wrong.
+    v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
 

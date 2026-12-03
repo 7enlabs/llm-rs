@@ -126,6 +126,10 @@ unsafe fn rows4_avx2(
 }
 
 /// One group of four rows, the unit a worker claims in the pool.
+///
+/// # Safety
+/// `q` must address `4 * bpr * 32` signed bytes, `s` `4 * bpr` floats, `aq` `bpr * 32`
+/// signed bytes and `ad` `bpr` floats, all live for the call. Requires AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn group_avx2(
@@ -163,6 +167,11 @@ pub unsafe fn group_avx2(
 
 /// Four outputs for group `g` from raw pointers, so the pool can call it without
 /// rebuilding a `PackedQ8x4` (and copying the activation) on every claim.
+///
+/// # Safety
+/// `g` must be a complete group inside the matrix: `q` reads from `g * 4 * bpr * 32`,
+/// `s` from `g * 4 * bpr`, against `aq` of `bpr * 32` signed bytes and `ad` of `bpr`
+/// floats, all live for the call.
 pub unsafe fn group_raw(
     q: *const i8,
     s: *const f32,

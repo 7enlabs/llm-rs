@@ -116,6 +116,9 @@ pub struct Pool {
     pending: std::sync::Arc<AtomicUsize>,
     stop: std::sync::Arc<AtomicBool>,
     poison: std::sync::Arc<AtomicBool>,
+    /// Only the test hook writes it, and the worker reads it through its own clone, so nothing
+    /// in a release build ever touches this field.
+    #[allow(dead_code)]
     fault: std::sync::Arc<AtomicBool>,
     n: usize,
     rr: AtomicUsize,

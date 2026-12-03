@@ -231,7 +231,6 @@ impl Mat {
     }
 
     /// Dequantize a single row to f32. Only the embedding table needs this.
-
     pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
             Mat::Q8x4(p) => crate::packed4::row_x4(p, r),
