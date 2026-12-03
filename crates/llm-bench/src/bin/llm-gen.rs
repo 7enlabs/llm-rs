@@ -99,9 +99,8 @@ fn main() {
 
     let mut logits = Vec::new();
     let t1 = Instant::now();
-    for (pos, id) in ids.iter().enumerate() {
-        logits = model.forward_pooled(*id, pos, &mut kv, pool.as_ref());
-    }
+    let batch = llm_core::config::get().prefill_batch;
+    logits = model.prefill(&ids, &mut kv, pool.as_ref(), batch);
     let prefill_s = t1.elapsed().as_secs_f64();
 
     // `LLM_RS_DUMP_LOGITS=path` appends the f32 logits of every decoding step, so two builds

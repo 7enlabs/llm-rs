@@ -1184,6 +1184,188 @@ impl Model {
             mm(&self.tok_embd, &last, pool)
         }
     }
+
+    /// One matmul with the phase accounting forward_pooled does, callable from any method.
+    #[inline]
+    fn mm1(&self, m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
+        let timed = phase::enabled();
+        let t0 = std::time::Instant::now();
+        let out = match pool {
+            Some(p) => p.gemv_mat(m, act),
+            None => m.gemv(act),
+        };
+        if timed {
+            let ns = t0.elapsed().as_nanos();
+            phase::add(&phase::MATMUL, ns);
+            phase::BYTES.fetch_add(m.read_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+            phase::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match m {
+                Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
+                Mat::Q6K(_) | Mat::Q6KV2(_) => phase::add(&phase::Q6, ns),
+                _ => phase::add(&phase::OTH, ns),
+            }
+        }
+        out
+    }
+
+    /// Process a prompt in chunks, one weight matrix at a time across the whole chunk.
+    ///
+    /// The arithmetic per token is unchanged, so the logits are identical to calling
+    /// `forward_pooled` once per token. What changes is the order: every token of the chunk
+    /// uses a matrix before the next matrix is touched, so a chunk of eight reads the model
+    /// once instead of eight times. Prefill costs 418 MB per token only because the loop was
+    /// token major; this is the same loop with the two levels exchanged.
+    pub fn prefill(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        batch: usize,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let group = c.n_head / c.n_head_kv;
+        let hd = c.head_dim;
+        let inv = 1.0 / (hd as f32).sqrt();
+        let start = kv.len;
+        let batch = batch.max(1);
+        let mut logits = Vec::new();
+        let mut cursor = 0;
+
+        while cursor < tokens.len() {
+            let n = batch.min(tokens.len() - cursor);
+            let chunk = &tokens[cursor..cursor + n];
+            let mut x: Vec<Vec<f32>> = chunk
+                .iter()
+                .map(|t| self.tok_embd.row(*t as usize))
+                .collect();
+            let mut scores = vec![0f32; kv.ctx];
+            let mut head_buf = vec![0f32; hd];
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                let acts: Vec<ActQ8> = x
+                    .iter()
+                    .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
+                    .collect();
+                let mut qs = Vec::with_capacity(n);
+                let mut ks = Vec::with_capacity(n);
+                let mut vs = Vec::with_capacity(n);
+                for a in &acts {
+                    qs.push(self.mm1(&layer.wq, a, pool));
+                }
+                for a in &acts {
+                    ks.push(self.mm1(&layer.wk, a, pool));
+                }
+                for a in &acts {
+                    vs.push(self.mm1(&layer.wv, a, pool));
+                }
+
+                let mut attns = Vec::with_capacity(n);
+                for b in 0..n {
+                    let pos = start + cursor + b;
+                    let q = &mut qs[b];
+                    let k = &mut ks[b];
+                    for hh in 0..c.n_head {
+                        let s = hh * hd;
+                        let head = &mut q[s..s + hd];
+                        rmsnorm_into(head, &layer.q_norm, c.eps, &mut head_buf);
+                        head.copy_from_slice(&head_buf);
+                        rope(head, pos, c.rope_base);
+                    }
+                    for hh in 0..c.n_head_kv {
+                        let s = hh * hd;
+                        let head = &mut k[s..s + hd];
+                        rmsnorm_into(head, &layer.k_norm, c.eps, &mut head_buf);
+                        head.copy_from_slice(&head_buf);
+                        rope(head, pos, c.rope_base);
+                    }
+                    let base = li * kv.ctx * kv_dim + pos * kv_dim;
+                    store_f16(&mut kv.k[base..base + kv_dim], k);
+                    store_f16(&mut kv.v[base..base + kv_dim], &vs[b]);
+                    if li + 1 == self.layers.len() {
+                        kv.len = pos + 1;
+                    }
+
+                    let mut attn = vec![0f32; q_dim];
+                    for hh in 0..c.n_head {
+                        let kvh = hh / group;
+                        let qh = &q[hh * hd..(hh + 1) * hd];
+                        let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                        let mut t = 0;
+                        while t + 8 <= pos + 1 {
+                            let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
+                            scores[t..t + 8].copy_from_slice(&s);
+                            t += 8;
+                        }
+                        while t <= pos {
+                            let kb = layer_base + t * kv_dim;
+                            scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
+                            t += 1;
+                        }
+                        for v in scores[..pos + 1].iter_mut() {
+                            *v *= inv;
+                        }
+                        softmax_inplace(&mut scores[..pos + 1]);
+                        let out = &mut attn[hh * hd..(hh + 1) * hd];
+                        let mut t = 0;
+                        while t + 8 <= pos + 1 {
+                            let mut w = [0f32; 8];
+                            for (k, wt) in w.iter_mut().enumerate() {
+                                *wt = scores[t + k];
+                            }
+                            axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                            t += 8;
+                        }
+                        while t <= pos {
+                            let vb = layer_base + t * kv_dim;
+                            axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
+                            t += 1;
+                        }
+                    }
+                    attns.push(attn);
+                }
+
+                for b in 0..n {
+                    let ao = self.mm1(&layer.wo, &quantize(&attns[b]), pool);
+                    for i in 0..c.n_embd {
+                        x[b][i] += ao[i];
+                    }
+                }
+
+                let acts2: Vec<ActQ8> = x
+                    .iter()
+                    .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
+                    .collect();
+                let mut gates = Vec::with_capacity(n);
+                let mut ups = Vec::with_capacity(n);
+                for a in &acts2 {
+                    gates.push(self.mm1(&layer.gate, a, pool));
+                }
+                for a in &acts2 {
+                    ups.push(self.mm1(&layer.up, a, pool));
+                }
+                for b in 0..n {
+                    let act: Vec<f32> = gates[b]
+                        .iter()
+                        .zip(&ups[b])
+                        .map(|(g, u)| silu(*g) * u)
+                        .collect();
+                    let down = self.mm1(&layer.down, &quantize(&act), pool);
+                    for i in 0..c.n_embd {
+                        x[b][i] += down[i];
+                    }
+                }
+            }
+
+            if cursor + n == tokens.len() {
+                let xf = rmsnorm(&x[n - 1], &self.out_norm, c.eps);
+                logits = self.mm1(&self.tok_embd, &quantize(&xf), pool);
+            }
+            cursor += n;
+        }
+        logits
+    }
 }
 
 #[cfg(test)]

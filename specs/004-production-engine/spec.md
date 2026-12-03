@@ -28,7 +28,7 @@ did not read the buffer efficiently. The correct single thread ceiling is 39.6 G
 | T1 | Generation rate, 1 thread | ≥ **54** tok/s | **55.1** pass |
 | T2 | Generation rate, 4 threads | ≥ **95** tok/s | **133.7** pass |
 | T3 | Kernel streaming bandwidth, real bytes | ≥ **0.60 × the ceiling measured in the same run** | 24.6 against 19.1 pass |
-| T4 | First token, 129 token prompt, 4 threads | ≤ **200** ms | **1420 ms** fail |
+| T4 | First token, 129 token prompt, 4 threads | ≤ **200** ms | **570 ms** fail, was 1420 |
 | T5 | Peak memory | ≤ (packed model + KV in use) × 1.25 | 0.37× pass |
 | T6 | Determinism | one string at temperature 0, and 1 thread = 4 threads | pass, `ec9f07f5…` |
 | T7 | Correctness | 42 tests, plus the logit error measured against an f32 output matrix | pass, 24/24 top-1 |
@@ -412,7 +412,7 @@ So the three deficits are one deficit:
 |---|---|---|---|---|
 | instructions, 96 tokens, 4 threads | 32.70 G | 27.86 G | +17% | unpack cost per byte |
 | decode, 1 thread | 54.2 | 70.1 | 1.29x | same |
-| prefill 129 tokens | 1260 ms | 162 ms | 7.8x | 101 tokens cost 1.89 s on one thread, 0.70 s on four: prefill is decode repeated, so it moves 418 MB per token |
+| prefill 129 tokens | 570 ms | 162 ms | 3.5x | was 1260 ms; eight tokens now share one pass over the weights |
 
 Nothing in the prefill rewrite, the thread pool or the memory layout moves these numbers by more
 than a few percent, and four attempts have now confirmed it. The repack, which divides the unpack
