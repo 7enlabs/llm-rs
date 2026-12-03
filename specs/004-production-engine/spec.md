@@ -155,6 +155,34 @@ So sánh với v1 (106 lệnh mỗi khối): v2 vẫn nhiều lệnh hơn nhưng
 thật. Ghép cặp năm vòng trong model thật, một luồng: v1 trung vị **48,8** tok/s, v2 trung vị
 **51,2**, v2 thắng 5/5.
 
+## Bốn luồng không lên vì pool thiếu nhánh, không phải vì máy
+
+Đo 20 vòng xen kẽ (`scripts/threads.sh`), lấy trung vị:
+
+| luồng | trung vị | nhỏ | lớn |
+|---|---:|---:|---:|
+| 1 | 47,8 | 41,8 | 50,5 |
+| 2 | 58,1 | 39,1 | 64,3 |
+| 3 | 59,0 | 39,1 | 62,2 |
+| 4 | 58,1 | 43,9 | 62,6 |
+
+Từ hai luồng trở đi không thêm gì, dù máy có bốn lõi thật: đo riêng một vòng tính số nguyên
+thuần cho 1/2/3/4 luồng là 0,41 / 0,41 / 0,42 / 0,44 giây, tức máy vẫn cho đủ lõi.
+
+Nguyên nhân: khi đổi mặc định sang Q4_K v2, `Mat::Q4KV2` **không có nhánh trong pool**, nên mọi
+ma trận Q4_K rơi vào `other => other.gemv(act)` và chạy một luồng trên caller. Bốn luồng chỉ còn
+chia nhau tensor Q6_K của `token_embd`. Thêm nhánh `Kind::Q4KV2` (kèm `row_ptrs` cho ma trận v2
+và test đối chiếu với kernel một luồng):
+
+| | trước | sau |
+|---|---:|---:|
+| 1 luồng | 47,4 | 47,4 |
+| 2 luồng | — | 76,5 |
+| 4 luồng | 58,1 | **77,5** |
+
+Tăng tốc theo luồng từ 1,22 lần lên **1,63 lần**. Đây là lỗi em tự gây ra ở lượt trước và không
+phát hiện vì chỉ đo một luồng.
+
 ## Điều đã thử và bị loại
 
 | Thử | Kết quả | Lý do loại |
