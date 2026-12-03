@@ -101,6 +101,8 @@ pub(crate) unsafe fn row_avx2(
         let qp = qs.add(b * 128);
         let sp = sc.add(b * 8);
         let mp = mn.add(b * 8);
+        let dp = ad.add(b * 8);
+        let amp = asum.add(b * 8);
         for c in 0..4 {
             let raw = _mm256_loadu_si256(qp.add(c * 32) as *const __m256i);
             let lo = _mm256_and_si256(raw, mask);
@@ -153,14 +155,17 @@ pub(crate) unsafe fn row_avx2_vec(
     let mask = _mm256_set1_epi8(0x0f);
     let ones = _mm256_set1_epi16(1);
     let mut acc = _mm256_setzero_ps();
-    // The min term is a scalar: broadcasting it into a vector would count it once per
-    // lane on the final reduction, which is eight times too many.
-    let mut acc_min = 0f32;
+    // The min term runs in its own vector, eight sub blocks at a time, and is
+    // subtracted once at the end. Scalar accumulators showed up as vmulss/vsubss
+    // in the disassembly, two multiplies and a subtract per sub block.
+    let mut acc_min = _mm256_setzero_ps();
 
     for b in 0..nblk {
         let qp = qs.add(b * 128);
         let sp = sc.add(b * 8);
         let mp = mn.add(b * 8);
+        let dp = ad.add(b * 8);
+        let amp = asum.add(b * 8);
         for c in 0..4 {
             let raw = _mm256_loadu_si256(qp.add(c * 32) as *const __m256i);
             let lo = _mm256_and_si256(raw, mask);
@@ -178,12 +183,14 @@ pub(crate) unsafe fn row_avx2_vec(
             // the min term likewise, one vector each instead of four scalars.
             let slo = _mm256_set1_ps(*sp.add(c * 2) * dlo);
             let shi = _mm256_set1_ps(*sp.add(c * 2 + 1) * dhi);
-            acc_min -= *mp.add(c * 2) * dlo * *asum.add(b * 8 + c * 2) as f32;
-            acc_min -= *mp.add(c * 2 + 1) * dhi * *asum.add(b * 8 + c * 2 + 1) as f32;
 
             acc = _mm256_fmadd_ps(slo, _mm256_cvtepi32_ps(plo), acc);
             acc = _mm256_fmadd_ps(shi, _mm256_cvtepi32_ps(phi), acc);
         }
+        let mnv = _mm256_loadu_ps(mp);
+        let dv = _mm256_loadu_ps(dp);
+        let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(amp as *const __m256i));
+        acc_min = _mm256_fmadd_ps(mnv, _mm256_mul_ps(dv, sumv), acc_min);
     }
 
     let s = acc;
@@ -192,7 +199,12 @@ pub(crate) unsafe fn row_avx2_vec(
     let q = _mm_add_ps(lo, hi);
     let q = _mm_hadd_ps(q, q);
     let q = _mm_hadd_ps(q, q);
-    _mm_cvtss_f32(q) + acc_min
+    let mlo = _mm256_castps256_ps128(acc_min);
+    let mhi = _mm256_extractf128_ps(acc_min, 1);
+    let m = _mm_add_ps(mlo, mhi);
+    let m = _mm_hadd_ps(m, m);
+    let m = _mm_hadd_ps(m, m);
+    _mm_cvtss_f32(q) - _mm_cvtss_f32(m)
 }
 
 /// Portable version of the same row product.
