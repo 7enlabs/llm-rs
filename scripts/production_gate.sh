@@ -64,6 +64,9 @@ calibrate() {
 # nothing until you know how fast the machine was streaming at that moment.
 ceiling=$(calibrate)
 [ -n "$ceiling" ] && note "box ceiling, 1 thread (calibration)" "$ceiling GB/s right now"
+# A failed calibration used to switch T1 and T4 to their absolute thresholds without a word, so
+# a slow reading on a slow box looked like a slow engine. Say which rule is in force.
+[ -z "$ceiling" ] && note "box ceiling, 1 thread (calibration)" "unavailable: falling back to absolute thresholds"
 
 # T6a: determinism at temperature 0
 # Hash only the generated text: the tok/s line changes every run and is not engine behaviour.

@@ -10,10 +10,11 @@
 #include <time.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdio.h>
 int main(int argc,char**argv){
   size_t n = 400ul*1024*1024;
   unsigned char *p = malloc(n);
-  if(!p) return 1;
+  if(!p){ fprintf(stderr,"stream_bw: cannot allocate %zu bytes\n", n); return 1; }
   memset(p, 1, n);
   int reps = argc>1?atoi(argv[1]):5;
   double best=1e9;
