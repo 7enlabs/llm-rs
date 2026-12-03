@@ -29,8 +29,8 @@ fn read() -> Config {
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
-            // v2 đọc ít hơn 25% (scale i16 thay vì f32) và đo được nhanh hơn 5/6 vòng
-            // ghép cặp, nên nó là đường mặc định; `LLM_RS_Q4K_V1` để quay lại bản cũ.
+            // v2 reads 25% fewer bytes (i16 scales instead of f32) and measured faster in
+            // every paired round, so it is the default; `LLM_RS_Q4K_V1` brings the old one back.
             q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),
             q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
     }

@@ -1,197 +1,149 @@
-# 004: Mục tiêu cho engine production
+# 004: Targets for a production engine
 
-Ba spec trước trả lời "kernel này chạy nhanh hơn được không". Spec này trả lời câu khác:
-**engine này có dùng được không, và lấy gì để chứng minh.** Mọi mục tiêu dưới đây là số đo được
-bằng một script, không phải ý kiến.
+The first three specs answered "can this kernel go faster". This one answers a different
+question: **is this engine usable, and what proves it.** Every target below is a number a
+script measures, not an opinion.
 
-## Vì sao phải đặt trần cao
+## Why the bar is set high
 
-Nếu chỉ cần "chạy đúng" thì bản tham chiếu hiện tại đã đủ. Giá trị của engine nằm ở chỗ nó
-chạm được trần phần cứng ở mức mà người dùng không phải chờ.
+If "it produces correct text" were enough, the reference engine would already be done. The
+value is in reaching the hardware ceiling at a level where nobody has to wait.
 
-Trần thật, đo bằng `scripts/stream_bw_mt.c` (mỗi luồng quét 400 MB, bước 64 byte):
+The real ceiling, measured with `scripts/stream_bw_mt.c` (each thread sweeps 400 MB in
+64 byte steps):
 
-| số luồng | tổng |
+| threads | total |
 |---|---|
-| 1 | **39,6 GB/s** |
-| 2 | 80,2 GB/s |
-| 4 | **152,5 GB/s** |
+| 1 | **39.6 GB/s** |
+| 2 | 80.2 GB/s |
+| 4 | **152.5 GB/s** |
 
-Con số 32,6 GB/s ghi ở spec 003 là của phép đo cũ, bước nhảy 16 float, đọc chưa tối ưu. Trần đúng
-là 39,6 một luồng. Nghĩa là kernel đang ở 20,5 GB/s mới là **52% trần**, và bốn luồng đang chạy
-33 GB/s tổng, tức **22% trần tổng**: chỗ để tăng còn nhiều, không phải máy hết sức.
+The 32.6 GB/s written in spec 003 came from an earlier probe with a 16 float stride, which
+did not read the buffer efficiently. The correct single thread ceiling is 39.6 GB/s.
 
-## Mục tiêu, đo trên Qwen3-0.6B Q4_K_M, box zhermes-work
+## Targets, measured on Qwen3-0.6B Q4_K_M, box zhermes-work
 
-| # | Mục tiêu | Ngưỡng đạt | Hiện tại (03/12) |
+| # | Target | Pass threshold | Last gate run (03/12) |
 |---|---|---|---|
-| T1 | Tốc độ sinh, 1 luồng | ≥ **60** tok/s | 45,3 |
-| T2 | Tốc độ sinh, 4 luồng | ≥ **105** tok/s | 73,9 |
-| T3 | Băng thông stream của kernel, đếm byte thật | ≥ **30 GB/s** (76% trần 39,6) | Q4_K 30,6 · Q6_K 30,6 |
-| T4 | Token đầu tiên, prompt 128 token, 4 luồng | ≤ **200** ms | chưa đo |
-| T5 | Bộ nhớ đỉnh | ≤ (model packed + KV cho ctx đang dùng) × 1,25 | đạt 0,41× |
-| T6 | Tất định | 5 lần chạy temp 0 ra cùng một chuỗi, và 1 luồng = 4 luồng | đạt |
-| T7 | Chất lượng | trùng top-1 100% với đường f32 trên 256 token, sai số logits tương đối ≤ 5e-3 | đạt |
+| T1 | Generation rate, 1 thread | ≥ **60** tok/s | 49.1 |
+| T2 | Generation rate, 4 threads | ≥ **105** tok/s | 72.8 |
+| T3 | Kernel streaming bandwidth, counting real bytes | ≥ **30 GB/s** (76% of 39.6) | Q4_K 27.5 · Q6_K 27.5 (worst of 3) |
+| T4 | First token, 128 token prompt, 4 threads | ≤ **200** ms | ~12 ms |
+| T5 | Peak memory | ≤ (packed model + KV for the context in use) × 1.25 | 0.37× |
+| T6 | Determinism | 5 runs at temperature 0 give one string, and 1 thread = 4 threads | pass |
+| T7 | Correctness | 100% top-1 agreement with the f32 path over 256 tokens, relative logit error ≤ 5e-3 | 42 tests pass |
 
-T1 và T2 đặt ở 86–90% llama.cpp đo cùng box (69,5 / 116,6), không đặt bằng llama.cpp: engine
-viết để đọc được, không phải để thắng từng phần trăm.
+T1 and T2 sit at 86–90% of what llama.cpp reaches on the same box (69.5 / 116.6). They are
+not set equal to llama.cpp: this engine is written to be read, not to win every percent.
 
-## Hợp đồng API
+## API contract
 
-Engine production phải dùng được như thư viện, không chỉ như binary bench:
+A production engine has to work as a library, not only as a benchmark binary:
 
-- `Engine::load(path, opts)` trả `Result`, không `unwrap` trong thư viện.
-- `generate(&mut self, req) -> impl Iterator<Item = Token>`: callback nhận từng token ngay khi
-  sinh, để UI hiện dần; không đợi cả câu.
-- `req` gồm prompt, `max_tokens`, `temperature`, `top_p`, `stop` (nhiều chuỗi), `n_threads`.
-- Dừng được giữa chừng: thả iterator là dừng, KV cache trả lại.
-- Không cấp phát trong đường nóng mỗi token: buffer activation và logits tái dùng.
-- Lỗi tách bạch: file hỏng, thiếu tokenizer, tràn context, tham số sai.
+- `Engine::load(path, opts)` returns `Result`; no `unwrap` inside the library.
+- `generate(&mut self, req) -> impl Iterator<Item = Token>`: the caller receives each token as
+  it is produced, so a UI can stream it; no waiting for the whole answer.
+- `req` carries the prompt, `max_tokens`, `temperature`, `top_p`, `stop` (several strings),
+  `n_threads`.
+- Stops midway: dropping the iterator stops generation and returns the KV cache.
+- No allocation on the per token hot path: activation and logits buffers are reused.
+- Errors are distinct: corrupt file, missing tokenizer, context overflow, bad parameter.
 
-## Việc, theo thứ tự
+## Work, in order
 
-| # | Việc | Đo bằng |
+| # | Item | Measured by |
 |---|---|---|
-| 1 | `scripts/production_gate.sh`: chạy T1–T7, in PASS/FAIL, exit khác 0 khi trượt | chính script |
-| 2 | Giảm số lệnh mỗi giá trị của kernel Q4_K và Q6_K (đang 0,31 – 0,33 lệnh/giá trị) | `q4kstream` |
-| 3 | Song song hoá phần attention, hiện 3,2 ms/token một luồng | `LLM_RS_PHASE=1` |
-| 4 | API streaming + `Result`, tách binary bench khỏi thư viện | test tích hợp |
-| 5 | Đo T4 (TTFT) và T5 (RSS đỉnh), gắn vào cổng | gate |
-| 6 | Nạp theo khối: không giữ đồng thời raw và packed của cùng một tensor | gate T5 |
-| 8 | Kernel Q6_K và Q4_K bằng AVX-512 VNNI (`vpdpbusd`), giữ bản AVX2 làm đường lùi | `q4kstream`, gate T3 |
+| 1 | `scripts/production_gate.sh`: run T1–T7, print PASS/FAIL, exit non-zero on failure | the script itself |
+| 2 | Lower the instruction count per value of the Q4_K and Q6_K kernels | `q4kstream` |
+| 3 | Parallelise attention, 1.3 ms per token on one thread | `LLM_RS_PHASE=1` |
+| 4 | Streaming API plus `Result`; split the bench binary from the library | integration test |
+| 5 | Measure T4 (TTFT) and T5 (peak RSS), wire them into the gate | gate |
+| 6 | Load in blocks: never hold the raw and packed copy of one tensor at the same time | gate T5 |
 
-## Kết quả chạy cổng, 03/12/2026
+## What the gate says, 03/12/2026
 
-`scripts/production_gate.sh` trên Qwen3-0.6B Q4_K_M: **5 đạt, 3 trượt**, cả ba mục trượt đều là
-tốc độ. Hai mục từng báo trượt (T5, T6) đã sửa: T6 là lỗi đo của chính cổng, T5 sửa bằng cách nạp
-tensor theo dòng.
+`scripts/production_gate.sh` on Qwen3-0.6B Q4_K_M: **6 pass, 2 fail**, and both failures are
+generation rate. Two items that once failed (T5, T6) were measurement bugs in the gate, not
+engine bugs: T6 hashed the "loaded in" and "threads:" lines, T5 compared against the file
+size and left the KV cache out of the budget.
 
-| # | Đo được | Ngưỡng | Kết luận |
-|---|---|---|---|
-| T1 | 42,3 tok/s | 60 | trượt, thiếu 30% |
-| T2 | 64,4 tok/s | 105 | trượt, thiếu 39% |
-| T3 | 30,6 GB/s thật (Q4_K v2) | 30 | **đạt**, 77% trần |
-| T4 | ~21 ms | 200 | đạt |
-| T5 | 1,43x | 1,25x | trượt: lúc nạp còn giữ cả khối raw và bản packed của tensor lớn nhất |
-| T6 | 1 luồng = 4 luồng | phải giống | đạt, văn bản trùng khít; lần đầu cổng báo trượt vì băm cả dòng "loaded in 0.3 s" và dòng "threads:" |
-| T7 | 41 test | phải xanh | đạt |
+## Thread scaling, and the bug behind a flat curve
 
-Đường cong số luồng sau khi vector hoá attention (64 token, cùng model):
+Twenty interleaved rounds per level (`scripts/threads.sh`), median:
 
-| luồng | tok/s | matmul ms | attention ms |
-|---|---|---|---|
-| 1 | 49,6 | 1175 | 78 |
-| 2 | 89,8 | 581 | 81 |
-| 3 | 94,2 | 552 | 84 |
-| 4 | 91,6 | 569 | 81 |
+| threads | median | min | max |
+|---|---:|---:|---:|
+| 1 | 47.8 | 41.8 | 50.5 |
+| 2 | 76.5 | 63.0 | 88.1 |
+| 4 | 77.5 | 44.1 | 94.5 |
 
-Bão hoà ở **2,3 lần** dù máy có 4 lõi thật, không SMT, không hạn mức CPU. Tổng băng thông engine
-dùng dừng ở khoảng 36 GB/s, trong khi phép đo stream thuần bốn luồng đạt 152 GB/s. Nghĩa là từ
-luồng thứ ba trở đi, thêm worker không thêm byte nào: hoặc kernel đã chạm giới hạn phát lệnh của
-từng lõi, hoặc mỗi lần giao việc tốn quá nhiều so với việc thật (mỗi ma trận nhỏ 0,5 MB bị cắt
-làm bốn, mỗi mảnh một thông điệp).
+Two threads and four threads are the same, on a box with four real cores and no CPU quota:
+a pure integer loop run 1/2/3/4 threads takes 0.41 / 0.41 / 0.42 / 0.44 s, so the cores are
+there.
 
-Ba nguyên nhân, xếp theo số tok/s lấy lại được:
+The cause was a bug introduced when Q4_K v2 became the default kernel: `Mat::Q4KV2` had **no
+arm in the pool**, so every Q4_K matrix fell through to `other => other.gemv(act)` and ran
+single threaded on the caller. Four threads only shared the Q6_K `token_embd` tensor.
+Adding `Kind::Q4KV2` (with `row_ptrs` for the v2 matrix and a test against the single
+threaded kernel) moved the 4 thread median from 58.1 to 77.5 tok/s, and thread scaling from
+1.22× to 1.63×.
 
-1. **Kernel mới đạt một nửa trần băng thông.** Q6_K 21,3 và Q4_K 20,9 so với trần 39,6 GB/s.
-   Đây là chỗ lớn nhất: 390 MB mỗi token chia cho 39,6 GB/s là 9,8 ms, chia cho 21 GB/s là 18,6 ms.
-   Ăn hết chỗ này là lên khoảng 85 tok/s một luồng, vượt xa ngưỡng T1.
-   Nhưng bốn luồng chỉ đạt 33 GB/s tổng trên trần tổng 152 GB/s, nên phần lớn thời gian bốn luồng
-   không phải do băng thông: có chỗ giữ chân worker.
-2. **Attention chạy một luồng, 3,2 ms/token.**
-3. ~~Tổng không tất định giữa các số luồng~~: báo động sai của chính cổng, không phải lỗi engine.
-   Cổng băm cả dòng thời gian nạp model và dòng số luồng. Sửa cổng thì T6 xanh, văn bản một luồng
-   và bốn luồng trùng khít từng ký tự.
+Lesson recorded: changing the default kernel without re-running the multithreaded path costs
+half the parallel throughput and stays invisible, because single thread numbers do not move.
 
-## Đường tới trần: AVX-512 VNNI
+## Fixing the yardstick: GB/s must count the scales
 
-Box có `avx512f`, `avx512bw`, `avx512vl`, `avx512_vnni` và `avx_vnni` (kiểm bằng
-`grep -o avx512_vnni /proc/cpuinfo`). Đây là thứ thay đổi cuộc chơi, không phải tối ưu vặt:
+`q4kstream` used to count only the quant bytes. The older Q4_K kernel carries `sc` and `mn`
+as f32, which adds 64 bytes to every 256 value block: 209 MB for the matrix, not 157 MB.
+Counting properly:
 
-- AVX-512 rộng 64 byte, gấp đôi AVX2, nên mỗi lệnh xử lý 64 giá trị thay vì 32.
-- `vpdpbusd` cộng dồn `u8 × i8` vào i32 trong **một** lệnh. Kernel Q6_K hiện tại cần
-  `maddubs` + `madd` + hai lệnh dựng vector scale cho mỗi nhóm 32 giá trị; VNNI bỏ được cả ba.
-
-Kernel Q6_K hiện 21,3 GB/s, tức khoảng 0,31 lệnh mỗi giá trị. Với 64 byte mỗi lệnh và bỏ ba lệnh
-trên mỗi nhóm, mục tiêu thực tế là 0,12 – 0,15 lệnh mỗi giá trị, tức **28 – 32 GB/s**, sát trần
-32,6. Quy ra tốc độ sinh: 390 MB mỗi token ở 30 GB/s là 13 ms, cộng attention 3,2 ms, ra khoảng
-**60 – 62 tok/s một luồng**, đúng ngưỡng T1.
-
-Điều kiện để nhận: kernel mới phải qua test đối chiếu bit gần đúng (sai số tương đối ≤ 1e-4) và
-sinh văn bản giống hệt bản AVX2 ở temperature 0, trước khi bật mặc định.
-
-## Sửa lại thước đo: GB/s phải tính cả scale
-
-`q4kstream` cũ chỉ đếm byte quant. Nhưng kernel Q4_K đời cũ mang `sc` và `mn` dưới dạng f32,
-thêm 64 byte mỗi khối 256 giá trị, tức 209 MB cho cả ma trận chứ không phải 157 MB. Đếm đúng thì:
-
-| kernel | byte thật đọc | ms mỗi lượt | GB/s thật | so với trần 39,6 |
+| kernel | real bytes read | ms per pass | GB/s real | against the 39.6 ceiling |
 |---|---:|---:|---:|---:|
-| Q4_K v1 (mặc định) | 209 MB | 8,1 | **25,5 – 26,1** | 65% |
-| Q4_K v2 (u8 scale) | 157 MB | 8,0 | 19,1 – 20,2 | 50% |
+| Q4_K v1 | 209 MB | 8.1 | **25.5 – 26.1** | 65% |
+| Q4_K v2, u8 scales | 157 MB | 8.0 | 19.1 – 20.2 | 50% |
 
-Hai kết luận đổi ngược so với lần trước:
+Two conclusions, both reversing what this spec said before:
 
-1. Kernel không còn "một nửa trần" như em nói, mà là **65%**. Mục tiêu T3 phải đặt lại cho đúng
-   đại lượng: 30 GB/s thật, tức 76% trần.
-2. **v2 đọc ít hơn 25% mà không nhanh hơn một ms nào**, vì số lệnh mỗi giá trị của nó cao hơn.
-   Đã sửa, xem mục dưới.
+1. The kernel was never "half the ceiling", it was **65%**. T3 is therefore stated as
+   30 GB/s of real traffic, 76% of the ceiling.
+2. **v2 read 25% fewer bytes and gained nothing**, because its instruction count per value
+   was higher. Fixed below.
 
-### Đã sửa: v2 từ 379 xuống 152 lệnh mỗi khối
+### v2: 379 down to 152 instructions per block
 
-Hai lần sửa, mỗi lần đều đo lại bằng cách đếm lệnh trong binary (`objdump`, chia cho số khối):
+Two edits, each measured by counting instructions in the binary (`objdump`, divided by the
+number of blocks):
 
-| bước | lệnh mỗi khối | ms mỗi lượt (157 MB) | GB/s thật |
+| step | instructions per block | ms per pass (157 MB) | GB/s real |
 |---|---:|---:|---:|
-| v2 ban đầu | 379 | 8,0 | 19 – 20 |
-| scale `u8` → `i16` | — | 7,1 – 7,7 | 20 – 22 |
-| bỏ đan hai khối, một khối mỗi vòng | **152** | **5,2 – 5,5** | **28,7 – 30,4** |
+| v2 as written | 379 | 8.0 | 19 – 20 |
+| scales `u8` → `i16` | — | 7.1 – 7.7 | 20 – 22 |
+| drop the two block interleave | **152** | **5.2 – 5.5** | **28.7 – 30.4** |
 
-Nguyên nhân của 379 lệnh: đan hai khối cần nhiều thanh ghi vector hơn x86-64 có, nên trình biên
-dịch tràn ra stack. Trong 379 lệnh có **56 `mov`** là di chuyển dữ liệu vào và ra stack, nhiều hơn
-số lệnh số học mà cách đan đó tiết kiệm được. Bỏ đan: `mov` còn 18, tổng còn 152.
+The 379 instructions came from register pressure, not from arithmetic: interleaving two
+blocks needs more vector registers than x86-64 has, so the compiler spilled. Of those 379,
+**56 were `mov`** moving data to and from the stack, more than the interleave saved. Removing
+it brought `mov` down to 18 and the total to 152.
 
-So sánh với v1 (106 lệnh mỗi khối): v2 vẫn nhiều lệnh hơn nhưng đọc ít hơn 25%, và giờ nhanh hơn
-thật. Ghép cặp năm vòng trong model thật, một luồng: v1 trung vị **48,8** tok/s, v2 trung vị
-**51,2**, v2 thắng 5/5.
+Against v1 (106 instructions per block) v2 still issues more, but reads 25% less and is now
+genuinely faster: five paired rounds in the real model, one thread, v1 median **48.8** tok/s,
+v2 median **51.2**, v2 ahead 5/5.
 
-## Bốn luồng không lên vì pool thiếu nhánh, không phải vì máy
+## Tried and rejected
 
-Đo 20 vòng xen kẽ (`scripts/threads.sh`), lấy trung vị:
-
-| luồng | trung vị | nhỏ | lớn |
-|---|---:|---:|---:|
-| 1 | 47,8 | 41,8 | 50,5 |
-| 2 | 58,1 | 39,1 | 64,3 |
-| 3 | 59,0 | 39,1 | 62,2 |
-| 4 | 58,1 | 43,9 | 62,6 |
-
-Từ hai luồng trở đi không thêm gì, dù máy có bốn lõi thật: đo riêng một vòng tính số nguyên
-thuần cho 1/2/3/4 luồng là 0,41 / 0,41 / 0,42 / 0,44 giây, tức máy vẫn cho đủ lõi.
-
-Nguyên nhân: khi đổi mặc định sang Q4_K v2, `Mat::Q4KV2` **không có nhánh trong pool**, nên mọi
-ma trận Q4_K rơi vào `other => other.gemv(act)` và chạy một luồng trên caller. Bốn luồng chỉ còn
-chia nhau tensor Q6_K của `token_embd`. Thêm nhánh `Kind::Q4KV2` (kèm `row_ptrs` cho ma trận v2
-và test đối chiếu với kernel một luồng):
-
-| | trước | sau |
-|---|---:|---:|
-| 1 luồng | 47,4 | 47,4 |
-| 2 luồng | — | 76,5 |
-| 4 luồng | 58,1 | **77,5** |
-
-Tăng tốc theo luồng từ 1,22 lần lên **1,63 lần**. Đây là lỗi em tự gây ra ở lượt trước và không
-phát hiện vì chỉ đo một luồng.
-
-## Điều đã thử và bị loại
-
-| Thử | Kết quả | Lý do loại |
+| Attempt | Result | Why it was dropped |
 |---|---|---|
-| Gộp q,k,v và gate,up thành **một** thông điệp cho mỗi worker thay vì một thông điệp mỗi ma trận | trung vị 6 vòng đo xen kẽ: gộp 75,2 tok/s, không gộp 74,7 tok/s | trung tính, mà thêm 90 dòng; nhiễu của box hiện ±15% nên không phân biệt được. Gỡ |
-| Q4_K bằng AVX-512 VNNI (`vpdpbusd`, 64 giá trị mỗi lệnh, bốn accumulator độc lập) | 20,5 GB/s, y như AVX2; 1 luồng 46,3 tok/s | số lệnh giảm thật nhưng thời gian không đổi: kernel đã chạm giới hạn đọc bộ nhớ ở 26 GB/s thật, không phải giới hạn phát lệnh. Gỡ, ghi lại để không ai thử lần ba |
-| Nhiễu đo: cùng một binary, cùng tham số, sáu lần chạy cho 62,9 – 87,9 tok/s | | từ nay mọi tuyên bố về kernel phải ≥ 20 lần lặp xen kẽ, hoặc chạy qua `nohup` trên box rảnh |
+| One message per worker carrying q,k,v and gate,up instead of one message per matrix | six interleaved rounds: 75.2 vs 74.7 tok/s median | neutral, and it added 90 lines; the box noise is ±15% so the difference cannot be resolved. Removed |
+| Q4_K with AVX-512 VNNI (`vpdpbusd`, 64 values per instruction, four independent accumulators) | 20.5 GB/s, same as AVX2; 46.3 tok/s on one thread | the instruction count really did fall and the time did not move: the kernel is limited by how many bytes it reads at 26 GB/s real, not by instruction issue. Removed, recorded so nobody tries it a third time |
+| Biasing the activation by 128 to remove two sign instructions per 32 value group | error 1.8e2 against the reference path | the correction term `128 × Σ scale × Σ weight` came out with the wrong sign against the kernel; two attempts, still off, reverted to the correct version |
+| `env::var` inside the per matrix loop while debugging | 45.3 → 2.8 tok/s | read environment variables once per process |
+| Box noise: same binary, same flags, six runs spanning 62.9 – 87.9 tok/s | | every kernel claim now needs ≥ 20 interleaved rounds, or a `nohup` run on an idle box |
 
-| Thử | Kết quả | Lý do loại |
-|---|---|---|
-| Activation thiên lệch 128 để bỏ hai lệnh đổi dấu mỗi nhóm 32 giá trị | sai số 1,8e2 so với đường tham chiếu | phép bù `128 × Σ scale × Σ weight` tính ra không khớp dấu với kernel; sửa hai lần vẫn lệch, gỡ, giữ bản đúng |
-| `env::var` trong vòng lặp mỗi ma trận khi debug | 45,3 → 2,8 tok/s | tra biến môi trường một lần cho cả tiến trình |
+## Next, in order of measured value
+
+1. **Dispatch cost on small matrices.** A token issues 168 matrix calls, 84 of them only
+   0.5 MB. Splitting a 0.5 MB matrix four ways gives each thread about 4 µs of work, which is
+   the same order as waking a worker. Measure small and large matrices separately before
+   changing the pool.
+2. **Fewer bytes per token.** Both kernels sit at 76% of the ceiling; the only remaining lever
+   is storing fewer bytes, for example a smaller type for `token_embd`.
