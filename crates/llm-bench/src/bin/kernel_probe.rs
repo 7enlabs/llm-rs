@@ -220,8 +220,14 @@ unsafe fn unroll2(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
 }
 
 fn main() {
-    let rows: usize = 65536;
-    let cols: usize = 1024;
+    let rows: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(65536);
+    let cols: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024);
     let blk = cols / QK;
     let mut raw = vec![0u8; rows * blk * 144];
     for (i, byte) in raw.iter_mut().enumerate() {
