@@ -18,8 +18,14 @@ use llm_core::quant::quantize;
 
 fn main() {
     let mut args = env::args().skip(1);
-    let path = args.next().expect("usage: q4kstream <model.gguf> [cols] [repeats]");
-    let cols: usize = args.next().unwrap_or_else(|| "1024".into()).parse().unwrap();
+    let path = args
+        .next()
+        .expect("usage: q4kstream <model.gguf> [cols] [repeats]");
+    let cols: usize = args
+        .next()
+        .unwrap_or_else(|| "1024".into())
+        .parse()
+        .unwrap();
     let repeats: usize = args.next().unwrap_or_else(|| "3".into()).parse().unwrap();
 
     let g = Gguf::open(&path).expect("open gguf");

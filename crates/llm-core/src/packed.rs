@@ -103,7 +103,13 @@ pub fn gemv(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
 /// row instead of once per 32 values.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *const f32, nblk: usize) -> f32 {
+pub(crate) unsafe fn row_avx2(
+    w: *const i8,
+    s: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    nblk: usize,
+) -> f32 {
     use std::arch::x86_64::*;
     let mut acc = 0f32;
     let ones = _mm256_set1_epi16(1);
@@ -124,8 +130,6 @@ pub(crate) unsafe fn row_avx2(w: *const i8, s: *const f32, aq: *const i8, ad: *c
     acc
 }
 
-
-
 /// Whole matmul with AVX2, so the ISA check runs once per call instead of once
 /// per row. The embedding table alone is 151936 rows, and a branch plus an
 /// atomic load on every row costs more than it looks.
@@ -145,7 +149,6 @@ unsafe fn rows_avx2(
         *out.add(r) = row_avx2(q.add(r * cols), s.add(r * bpr), aq, ad, bpr);
     }
 }
-
 
 /// Row dot over raw pointers, dispatching on the detected ISA once.
 pub(crate) unsafe fn row_ptr(
@@ -212,14 +215,17 @@ pub fn gemv_fast(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
             out.as_mut_ptr(),
         );
         if std::is_x86_feature_detected!("avx2") {
-            unsafe { rows_avx2(args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7) };
+            unsafe {
+                rows_avx2(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7,
+                )
+            };
             return out;
         }
     }
 
     gemv(p, act)
 }
-
 
 /// Rows split across threads.
 pub fn gemv_parallel(p: &PackedQ8, act: &ActQ8, threads: usize) -> Vec<f32> {
@@ -276,7 +282,12 @@ mod tests {
         let packed = pack_q8_0(&w, rows, cols);
         let fast = gemv(&packed, &act);
         for r in 0..rows {
-            assert!((raw[r] - fast[r]).abs() < 1e-4, "row {r}: {} vs {}", raw[r], fast[r]);
+            assert!(
+                (raw[r] - fast[r]).abs() < 1e-4,
+                "row {r}: {} vs {}",
+                raw[r],
+                fast[r]
+            );
         }
     }
 

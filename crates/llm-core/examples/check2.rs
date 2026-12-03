@@ -7,7 +7,12 @@ use llm_core::quant::{dequantize, quantize};
 fn main() {
     let p = "/data/workspace/models/Qwen3-0.6B-Q4_K_M.gguf";
     let g = Gguf::open(p).unwrap();
-    for name in ["blk.0.attn_q.weight", "blk.0.attn_v.weight", "blk.0.ffn_down.weight", "token_embd.weight"] {
+    for name in [
+        "blk.0.attn_q.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.ffn_down.weight",
+        "token_embd.weight",
+    ] {
         let t = g.tensor(name).unwrap();
         let raw = g.read_tensor(p, name).unwrap();
         let rows = t.rows() as usize;
@@ -32,7 +37,10 @@ fn main() {
                 let y = gemv_q6k(&pk, &act);
                 (n, (w0, y[0]), "Q6_K")
             }
-            k => { println!("{name} {k}"); continue }
+            k => {
+                println!("{name} {k}");
+                continue;
+            }
         };
         let (want, got) = y;
         let rel = (got - want).abs() / want.abs().max(1e-6);

@@ -57,10 +57,20 @@ pub fn pack_stream<R: std::io::Read>(
             for j in 0..16 {
                 si.push(row[off + 192 + j] as i8);
             }
-            d.push(f16_to_f32(u16::from_le_bytes([row[off + 208], row[off + 209]])));
+            d.push(f16_to_f32(u16::from_le_bytes([
+                row[off + 208],
+                row[off + 209],
+            ])));
         }
     }
-    Ok(PackedQ6KV2 { ql, qh, si, d, rows, cols })
+    Ok(PackedQ6KV2 {
+        ql,
+        qh,
+        si,
+        d,
+        rows,
+        cols,
+    })
 }
 
 pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ6KV2 {
@@ -81,7 +91,14 @@ pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ6KV2 {
         }
         d.push(f16_to_f32(u16::from_le_bytes([w[off + 208], w[off + 209]])));
     }
-    PackedQ6KV2 { ql, qh, si, d, rows, cols }
+    PackedQ6KV2 {
+        ql,
+        qh,
+        si,
+        d,
+        rows,
+        cols,
+    }
 }
 
 pub fn row_scalar(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
@@ -313,8 +330,8 @@ unsafe fn row_avx2(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::q6k::{gemv_q6k, pack_q6_k};
     use crate::q4k_v2::requantize;
+    use crate::q6k::{gemv_q6k, pack_q6_k};
     use crate::quant::quantize;
 
     fn synthetic(rows: usize, cols: usize) -> Vec<u8> {
@@ -340,7 +357,9 @@ mod tests {
         let w = synthetic(rows, cols);
         let old = pack_q6_k(&w, rows, cols);
         let new = pack(&w, rows, cols);
-        let x: Vec<f32> = (0..cols).map(|i| ((i * 11 % 31) as f32 - 15.0) / 8.0).collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 11 % 31) as f32 - 15.0) / 8.0)
+            .collect();
         let act = quantize(&x);
         let wide = requantize(&act);
 
@@ -376,7 +395,10 @@ mod tests {
         let v = gemv(&p, &act);
         for r in 0..rows {
             let s = row_scalar(&p, r, &act);
-            assert!((v[r] - s).abs() / s.abs().max(1.0) < 1e-3, "row {r}: {v:?} vs {s}");
+            assert!(
+                (v[r] - s).abs() / s.abs().max(1.0) < 1e-3,
+                "row {r}: {v:?} vs {s}"
+            );
         }
     }
 }

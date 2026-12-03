@@ -69,8 +69,15 @@ fn main() {
 
     println!("model   {path}");
     println!("tensor  {} [{}]", t.name, t.kind);
-    println!("shape   rows={rows} cols={cols} ({:.2} M elements)", (rows * cols) as f64 / 1e6);
-    println!("bytes   {} ({:.1} MiB)", w.len(), w.len() as f64 / 1048576.0);
+    println!(
+        "shape   rows={rows} cols={cols} ({:.2} M elements)",
+        (rows * cols) as f64 / 1e6
+    );
+    println!(
+        "bytes   {} ({:.1} MiB)",
+        w.len(),
+        w.len() as f64 / 1048576.0
+    );
     println!("repeats {repeats}");
 
     // warm up caches and the AVX2 dispatch
@@ -93,7 +100,11 @@ fn main() {
 
     let gbs = |secs: f64| w.len() as f64 / secs / 1e9;
     println!();
-    println!("1 thread   {:>8.3} ms   {:>6.1} GB/s", single * 1e3, gbs(single));
+    println!(
+        "1 thread   {:>8.3} ms   {:>6.1} GB/s",
+        single * 1e3,
+        gbs(single)
+    );
     println!(
         "{threads} threads   {:>8.3} ms   {:>6.1} GB/s   speedup {:.2}x",
         multi * 1e3,
@@ -123,7 +134,11 @@ fn main() {
     let pm = t0.elapsed().as_secs_f64() / repeats as f64;
 
     println!();
-    println!("packed, 1 thread   {:>8.3} ms   {:>6.1} GB/s", ps * 1e3, gbs(ps));
+    println!(
+        "packed, 1 thread   {:>8.3} ms   {:>6.1} GB/s",
+        ps * 1e3,
+        gbs(ps)
+    );
     println!(
         "packed, {threads} threads   {:>8.3} ms   {:>6.1} GB/s   speedup {:.2}x",
         pm * 1e3,

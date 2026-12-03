@@ -10,11 +10,11 @@ use std::io;
 
 use crate::gguf::{Gguf, Value};
 use crate::packed::{gemv_fast, pack_q8_0, PackedQ8};
+use crate::pool::Pool;
 use crate::q4k::{gemv_q4k, pack_q4_k, PackedQ4K};
 use crate::q4k_v2::PackedQ4KV2;
-use crate::q6k_v2::PackedQ6KV2;
 use crate::q6k::{gemv_q6k, pack_q6_k, PackedQ6K};
-use crate::pool::Pool;
+use crate::q6k_v2::PackedQ6KV2;
 use crate::quant::{quantize, ActQ8};
 
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +42,11 @@ pub enum Mat {
     Q6KV2(PackedQ6KV2),
     Q6K(PackedQ6K),
     /// Plain f32 weights, used for F16 tensors and small matrices.
-    F32 { data: Vec<f32>, rows: usize, cols: usize },
+    F32 {
+        data: Vec<f32>,
+        rows: usize,
+        cols: usize,
+    },
     /// Any other block type: kept as raw bytes and dequantized per row.
     /// Correct for every type ggml defines, just slower than a native kernel.
     Raw {
@@ -58,7 +62,9 @@ impl Mat {
     /// Bytes the kernel actually reads for one pass over this matrix.
     pub fn read_bytes(&self) -> usize {
         match self {
-            Mat::Q4KV2(p) => p.qs.len() + p.sc.len() * 2 + p.mn.len() + (p.d.len() + p.dmin.len()) * 4,
+            Mat::Q4KV2(p) => {
+                p.qs.len() + p.sc.len() * 2 + p.mn.len() + (p.d.len() + p.dmin.len()) * 4
+            }
             Mat::Q6KV2(p) => p.ql.len() + p.qh.len() + p.si.len() + p.d.len() * 4,
             Mat::Q8(p) => p.q.len() + p.scales.len() * 4,
             Mat::Q8x4(p) => p.q.len() + p.scales.len() * 4,
@@ -69,7 +75,6 @@ impl Mat {
         }
     }
 }
-
 
 /// Coarse phase timers, off unless `LLM_RS_PHASE` is set. They exist because the
 /// microbenchmarks kept disagreeing with the model: a kernel can be 30 percent
@@ -101,7 +106,7 @@ pub mod phase {
     pub fn enabled() -> bool {
         match ON.load(Ordering::Relaxed) {
             u64::MAX => {
-                let on = std::env::var("LLM_RS_PHASE").is_ok() as u64;
+                let on = crate::config::get().phase as u64;
                 ON.store(on, Ordering::Relaxed);
                 on == 1
             }
@@ -126,12 +131,25 @@ pub mod phase {
         let bytes = BYTES.load(Ordering::Relaxed) as f64 / 1e6;
         let calls = CALLS.load(Ordering::Relaxed);
         let rate = |ns: u64, b: u64| {
-            if ns == 0 { 0.0 } else { b as f64 / ns as f64 }
+            if ns == 0 {
+                0.0
+            } else {
+                b as f64 / ns as f64
+            }
         };
         let s = (
-            rate(SMALL_NS.load(Ordering::Relaxed), SMALL_B.load(Ordering::Relaxed)),
-            rate(MED_NS.load(Ordering::Relaxed), MED_B.load(Ordering::Relaxed)),
-            rate(LARGE_NS.load(Ordering::Relaxed), LARGE_B.load(Ordering::Relaxed)),
+            rate(
+                SMALL_NS.load(Ordering::Relaxed),
+                SMALL_B.load(Ordering::Relaxed),
+            ),
+            rate(
+                MED_NS.load(Ordering::Relaxed),
+                MED_B.load(Ordering::Relaxed),
+            ),
+            rate(
+                LARGE_NS.load(Ordering::Relaxed),
+                LARGE_B.load(Ordering::Relaxed),
+            ),
         );
         format!(
             "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1}",
@@ -213,8 +231,8 @@ impl Mat {
     }
 
     /// Dequantize a single row to f32. Only the embedding table needs this.
-    
-pub fn row(&self, r: usize) -> Vec<f32> {
+
+    pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
             Mat::Q8x4(p) => crate::packed4::row_x4(p, r),
             Mat::Q8(p) => {
@@ -235,14 +253,22 @@ pub fn row(&self, r: usize) -> Vec<f32> {
                         for l in 0..32usize {
                             let is = l / 16;
                             let q1 = ((ql[qlo + l] & 0x0f) | ((qh[qho + l] & 3) << 4)) as i32 - 32;
-                            let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4)) as i32 - 32;
-                            let q3 = ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
-                            let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
+                            let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4))
+                                as i32
+                                - 32;
+                            let q3 =
+                                ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                            let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4))
+                                as i32
+                                - 32;
                             let b0 = b * 256 + n * 128 + l;
                             out[b0] = p.d[bi] * p.si[bi * 16 + sco + is] as f32 * q1 as f32;
-                            out[b0 + 32] = p.d[bi] * p.si[bi * 16 + sco + is + 2] as f32 * q2 as f32;
-                            out[b0 + 64] = p.d[bi] * p.si[bi * 16 + sco + is + 4] as f32 * q3 as f32;
-                            out[b0 + 96] = p.d[bi] * p.si[bi * 16 + sco + is + 6] as f32 * q4 as f32;
+                            out[b0 + 32] =
+                                p.d[bi] * p.si[bi * 16 + sco + is + 2] as f32 * q2 as f32;
+                            out[b0 + 64] =
+                                p.d[bi] * p.si[bi * 16 + sco + is + 4] as f32 * q3 as f32;
+                            out[b0 + 96] =
+                                p.d[bi] * p.si[bi * 16 + sco + is + 6] as f32 * q4 as f32;
                         }
                     }
                 }
@@ -256,14 +282,12 @@ pub fn row(&self, r: usize) -> Vec<f32> {
                     for c in 0..4 {
                         for i in 0..32 {
                             let byte = p.qs[bi * 128 + c * 32 + i];
-                            out[b * 256 + c * 64 + i] = p.d[bi]
-                                * p.sc[bi * 8 + c * 2] as f32
-                                * (byte & 0x0f) as f32
-                                - p.dmin[bi] * p.mn[bi * 8 + c * 2] as f32;
-                            out[b * 256 + c * 64 + 32 + i] = p.d[bi]
-                                * p.sc[bi * 8 + c * 2 + 1] as f32
-                                * (byte >> 4) as f32
-                                - p.dmin[bi] * p.mn[bi * 8 + c * 2 + 1] as f32;
+                            out[b * 256 + c * 64 + i] =
+                                p.d[bi] * p.sc[bi * 8 + c * 2] as f32 * (byte & 0x0f) as f32
+                                    - p.dmin[bi] * p.mn[bi * 8 + c * 2] as f32;
+                            out[b * 256 + c * 64 + 32 + i] =
+                                p.d[bi] * p.sc[bi * 8 + c * 2 + 1] as f32 * (byte >> 4) as f32
+                                    - p.dmin[bi] * p.mn[bi * 8 + c * 2 + 1] as f32;
                         }
                     }
                 }
@@ -280,8 +304,9 @@ pub fn row(&self, r: usize) -> Vec<f32> {
                             let byte = p.qs[qbase + c * 32 + i];
                             out[b * 256 + c * 64 + i] =
                                 p.sc[sbase + c * 2] * (byte & 0x0f) as f32 - p.mn[sbase + c * 2];
-                            out[b * 256 + c * 64 + 32 + i] =
-                                p.sc[sbase + c * 2 + 1] * (byte >> 4) as f32 - p.mn[sbase + c * 2 + 1];
+                            out[b * 256 + c * 64 + 32 + i] = p.sc[sbase + c * 2 + 1]
+                                * (byte >> 4) as f32
+                                - p.mn[sbase + c * 2 + 1];
                         }
                     }
                 }
@@ -550,7 +575,6 @@ unsafe fn axpy_f16_avx2(out: &mut [f32], w: f32, src: &[u16]) {
     }
 }
 
-
 /// Four heads worth of dot products at once: `q` stays in registers while four positions
 /// stream past, so each position costs a load of its own K vector instead of reloading the
 /// query. Returns the four scores.
@@ -635,7 +659,14 @@ pub fn axpy8_f16(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: u
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn axpy8_f16_avx2(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
+unsafe fn axpy8_f16_avx2(
+    out: &mut [f32],
+    w: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
     use std::arch::x86_64::*;
     let mut wv = [_mm256_setzero_ps(); 8];
     for (lane, v) in wv.iter_mut().enumerate() {
@@ -773,7 +804,10 @@ impl Model {
         let get_u = |k: &str| -> io::Result<u64> {
             match g.kv.get(k) {
                 Some(Value::U(v)) => Ok(*v),
-                _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("missing {k}"))),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing {k}"),
+                )),
             }
         };
         let arch = match g.kv.get("general.architecture") {
@@ -860,19 +894,11 @@ impl Model {
                     // one token reads. `LLM_RS_EMBD_KIND=f32` dequantises it so the quantised
                     // path has a reference to be measured against, instead of the agreement
                     // being claimed in the spec and never checked.
-                    let embd = std::env::var("LLM_RS_EMBD_KIND").unwrap_or_default();
                     let is_embd = t.name == "token_embd.weight";
-                    if is_embd && embd == "f32" {
+                    if is_embd && crate::config::get().embd_f32 {
                         let raw = g.read_tensor(path, &t.name)?;
                         let data = crate::dequant::dequant_q6_k(&raw);
-                        mats.insert(
-                            t.name.clone(),
-                            Mat::F32 {
-                                data,
-                                rows,
-                                cols,
-                            },
-                        );
+                        mats.insert(t.name.clone(), Mat::F32 { data, rows, cols });
                         continue;
                     }
                     // Stream the tensor: `token_embd` alone is 127 MB and holding the raw
@@ -918,8 +944,7 @@ impl Model {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
         };
         let mut take_f32 = |n: &str| -> io::Result<Vec<f32>> {
-            f32s
-                .remove(n)
+            f32s.remove(n)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
         };
 
@@ -1026,7 +1051,11 @@ impl Model {
                     let q = outs.pop().unwrap();
                     (q, k, v)
                 }
-                None => (mm(&layer.wq, &ha, pool), mm(&layer.wk, &ha, pool), mm(&layer.wv, &ha, pool)),
+                None => (
+                    mm(&layer.wq, &ha, pool),
+                    mm(&layer.wk, &ha, pool),
+                    mm(&layer.wv, &ha, pool),
+                ),
             };
 
             let attn_t0 = std::time::Instant::now();
@@ -1137,7 +1166,7 @@ impl Model {
         // something" (page faults, TLB, a cold output buffer).
         let twice = {
             static TWICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *TWICE.get_or_init(|| std::env::var("LLM_RS_LOGITS_TWICE").is_ok())
+            *TWICE.get_or_init(|| crate::config::get().logits_twice)
         };
         if twice {
             let t0 = std::time::Instant::now();

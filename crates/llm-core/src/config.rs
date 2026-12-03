@@ -20,6 +20,18 @@ pub struct Config {
     pub q4k_v2: bool,
     /// Q6_K with integer block scales, against a per 256 activation scale.
     pub q6k_v2: bool,
+    /// `LLM_RS_PHASE`: collect the per-phase timings.
+    pub phase: bool,
+    /// `LLM_RS_EMBD_KIND=f32`: dequantise the output matrix, for the quality reference.
+    pub embd_f32: bool,
+    /// `LLM_RS_LOGITS_TWICE`: run the output matrix twice, to separate cold-start from slow.
+    pub logits_twice: bool,
+    /// `LLM_RS_MEM`: print peak RSS.
+    pub mem: bool,
+    /// `LLM_RS_DUMP_LOGITS`: write the logits of every step to this file.
+    pub dump_logits: Option<&'static str>,
+    /// `LLM_RS_KINDS_VERBOSE`: per tensor detail in the kinds report.
+    pub kinds_verbose: bool,
 }
 
 fn read() -> Config {
@@ -29,10 +41,19 @@ fn read() -> Config {
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
-            // v2 reads 25% fewer bytes (i16 scales instead of f32) and measured faster in
-            // every paired round, so it is the default; `LLM_RS_Q4K_V1` brings the old one back.
-            q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),
-            q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
+        // v2 reads 25% fewer bytes (i16 scales instead of f32) and measured faster in
+        // every paired round, so it is the default; `LLM_RS_Q4K_V1` brings the old one back.
+        q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),
+        q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
+        phase: std::env::var("LLM_RS_PHASE").is_ok(),
+        embd_f32: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("f32"),
+        logits_twice: std::env::var("LLM_RS_LOGITS_TWICE").is_ok(),
+        mem: std::env::var("LLM_RS_MEM").is_ok(),
+        // Leaked once, at startup: Config is Copy and this is the only string it carries.
+        dump_logits: std::env::var("LLM_RS_DUMP_LOGITS")
+            .ok()
+            .map(|s| &*Box::leak(s.into_boxed_str())),
+        kinds_verbose: std::env::var("LLM_RS_KINDS_VERBOSE").is_ok(),
     }
 }
 

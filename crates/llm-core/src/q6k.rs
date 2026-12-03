@@ -48,12 +48,6 @@ pub fn pack_q6_k(w: &[u8], rows: usize, cols: usize) -> PackedQ6K {
     }
 }
 
-
-
-
-
-
-
 /// One full row of the Q6_K product, AVX2, with the unpack inside the loop.
 ///
 /// Four independent accumulators, one per 32 value group: a single `acc` made
@@ -255,7 +249,9 @@ mod tests {
     fn lcg(seed: u64) -> impl FnMut() -> u64 {
         let mut s = seed;
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             s >> 33
         }
     }
@@ -270,7 +266,9 @@ mod tests {
             }
             w[208..210].copy_from_slice(&0x1c00u16.to_le_bytes());
             let deq = dequant_q6_k(&w);
-            let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.017).cos() * 1.5).collect();
+            let x: Vec<f32> = (0..QK_K)
+                .map(|i| ((i as f32) * 0.017).cos() * 1.5)
+                .collect();
             let act = quantize(&x);
             let xq = dequantize(&act);
 

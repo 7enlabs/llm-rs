@@ -70,13 +70,6 @@ pub fn pack_q4_k(w: &[u8], rows: usize, cols: usize) -> PackedQ4K {
     }
 }
 
-
-
-
-
-
-
-
 /// One full row of the Q4_K product, AVX2, unpacking inside the loop so feature
 /// detection happens once per row instead of once per chunk.
 #[cfg(target_arch = "x86_64")]
@@ -136,7 +129,6 @@ pub(crate) unsafe fn row_avx2(
     }
     acc
 }
-
 
 /// Vectorised variant: no horizontal reduction inside the loop and no scalar float
 /// chain. Products stay in f32 lanes until the end of the superblock, so the order of
@@ -294,7 +286,9 @@ mod tests {
     fn lcg(seed: u64) -> impl FnMut() -> u64 {
         let mut s = seed;
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             s >> 33
         }
     }
@@ -316,7 +310,9 @@ mod tests {
         for _ in 0..20 {
             let w = random_block(&mut rnd);
             let deq = dequant_q4_k(&w);
-            let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.031).sin() * 2.0).collect();
+            let x: Vec<f32> = (0..QK_K)
+                .map(|i| ((i as f32) * 0.031).sin() * 2.0)
+                .collect();
             let act = quantize(&x);
             let xq = dequantize(&act);
 

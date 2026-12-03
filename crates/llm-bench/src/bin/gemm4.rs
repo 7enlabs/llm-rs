@@ -7,8 +7,14 @@ use llm_core::quant::quantize;
 use std::time::Instant;
 
 fn main() {
-    let rows: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(3072);
-    let cols: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1024);
+    let rows: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3072);
+    let cols: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024);
     let bpr = cols / 256;
     // A matrix in the file layout: f16 d, f16 dmin, 12 scale bytes, 128 quant bytes per 256.
     let mut raw = vec![0u8; rows * bpr * 144];

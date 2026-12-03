@@ -78,7 +78,10 @@ fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
 fn read_string<R: Read>(r: &mut R) -> io::Result<String> {
     let n = read_u64(r)?;
     if n > 64 << 20 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "string too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "string too long",
+        ));
     }
     let mut b = vec![0u8; n as usize];
     r.read_exact(&mut b)?;
@@ -156,7 +159,10 @@ impl Gguf {
         let mut magic = [0u8; 4];
         f.read_exact(&mut magic)?;
         if &magic != b"GGUF" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GGUF file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a GGUF file",
+            ));
         }
         let version = read_u32(&mut f)?;
         let n_tensors = read_u64(&mut f)?;
@@ -226,7 +232,10 @@ impl Gguf {
             .tensor(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}")))?;
         let n = crate::dequant::nbytes(t.type_id, t.n_elements()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("type {} unsupported", t.type_id))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("type {} unsupported", t.type_id),
+            )
         })?;
         let mut f = File::open(path)?;
         f.seek(SeekFrom::Start(self.data_start + t.offset))?;

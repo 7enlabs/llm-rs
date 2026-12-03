@@ -60,7 +60,12 @@ pub fn pack_q8_0_x4(w: &[u8], rows: usize, cols: usize) -> PackedQ8x4 {
             }
         }
     }
-    PackedQ8x4 { q, scales, rows, cols }
+    PackedQ8x4 {
+        q,
+        scales,
+        rows,
+        cols,
+    }
 }
 
 /// One row, dequantised. Used by the `Mat::row` debug path and by tests.
@@ -119,7 +124,6 @@ unsafe fn rows4_avx2(
         }
     }
 }
-
 
 /// One group of four rows, the unit a worker claims in the pool.
 #[cfg(target_arch = "x86_64")]
@@ -257,7 +261,9 @@ mod tests {
         let mut s = seed;
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (s >> 33) as u8
             })
             .collect()
@@ -324,6 +330,9 @@ mod tests {
     fn x4_rejects_partial_group() {
         let bytes = q8_bytes(6, 64);
         let r = std::panic::catch_unwind(|| pack_q8_0_x4(&bytes, 6, 64));
-        assert!(r.is_err(), "6 rows is not a multiple of 4 and must be rejected");
+        assert!(
+            r.is_err(),
+            "6 rows is not a multiple of 4 and must be rejected"
+        );
     }
 }
