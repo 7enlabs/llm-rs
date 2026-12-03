@@ -176,3 +176,30 @@ writers and readers that must move together, and its only payoff is enabling a z
 independent runs of a (badly built) micro-bench already put at 0.33-0.49x. Doing it properly needs
 a test that pins the layout itself, not three tests that fail as a side effect, and that test does
 not exist yet.
+
+## Attempt 2: the layout change works for Q4_K and breaks Q6_K
+
+With a test pinning the layout **first**, the change was redone. The 16x error of attempt 1 has a
+name now: `requantize` passed **one offset** to `requant_32_avx2` for both the source and the
+destination, so permuting it made the kernel read sub block 4 while writing sub block 1. Separating
+`src` from `dst` fixed it, and every `q4k_v2` test went green, including the new
+`activation_layout_is_pinned`.
+
+Then `q6k_v2::integer_scales_match_the_float_path` failed, 9.5 relative difference, and that is the
+finding worth the two attempts:
+
+> **Q4_K and Q6_K want different activation orders.** Q4_K reads two chunks per step, one low and
+> one high nibble set, so "even subs first, then odd" puts exactly the bytes it needs next to each
+> other. Q6_K reads **four groups per half** at `+0, +32, +64, +96`, and that same permutation
+> scatters them to `0, 128, 32, 160`.
+
+One layout cannot serve both without changing Q6_K's kernel too, and Q6_K carries the output matrix
+and part of the feed forward weights, so that is not a free change.
+
+Reverted again. The pin test **stays**, now holding the current sub-major order, so any future
+change to this layout has to be made on purpose and in one place. 48 tests pass, gate PASS, hash
+`d2f742f7` unchanged, which is the hash doing its job for once: proving that a revert really put
+the tree back.
+
+The zmm avenue now has a concrete blocker instead of a hunch: it needs a layout that serves both
+quantisations, or two layouts, or a Q6_K kernel that pays for the gather instead.

@@ -690,6 +690,37 @@ mod tests {
     }
 
     #[test]
+    /// Pins the order of sub blocks inside one 256 byte super block of requantised activations.
+    /// Readers and writers must agree on this and every other test goes through both of them, so
+    /// a mismatch would show up as one big wrong number per row rather than a clean failure.
+    /// Today the order is sub-major: sub block `s` sits at `s * 32`. A change to it must change
+    /// this test at the same time, on purpose.
+    #[test]
+    fn activation_layout_is_pinned() {
+        let x: Vec<f32> = (0..QK_K)
+            .map(|i| ((i as f32) * 0.37).sin() * (1.0 + (i % 7) as f32 * 0.3))
+            .collect();
+        let act = quantize(&x);
+        let k = requantize(&act);
+        let scale = k.d[0];
+        assert!(scale > 0.0, "the block was not rescaled");
+        for sub in 0..8 {
+            let inv = act.d[sub] / scale;
+            for j in 0..32 {
+                // The vector path rounds half away from zero and clamps at 127.
+                let want = (act.q[sub * 32 + j] as f32 * inv)
+                    .round()
+                    .clamp(-127.0, 127.0) as i8;
+                assert_eq!(
+                    k.q[sub * 32 + j],
+                    want,
+                    "sub {sub} value {j} is not at offset {}",
+                    sub * 32
+                );
+            }
+        }
+    }
+
     fn requantize_keeps_block_sums() {
         let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.021).sin()).collect();
         let act = quantize(&x);
