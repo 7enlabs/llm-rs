@@ -550,6 +550,120 @@ unsafe fn axpy_f16_avx2(out: &mut [f32], w: f32, src: &[u16]) {
     }
 }
 
+
+/// Four heads worth of dot products at once: `q` stays in registers while four positions
+/// stream past, so each position costs a load of its own K vector instead of reloading the
+/// query. Returns the four scores.
+#[inline]
+pub fn dot4_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot4_f16_avx2(q, k, stride, base, n) };
+        }
+    }
+    let mut out = [0f32; 4];
+    for (i, o) in out.iter_mut().enumerate() {
+        let start = (base + i) * stride;
+        *o = q
+            .iter()
+            .take(n)
+            .zip(&k[start..start + n])
+            .map(|(a, b)| a * f16_to_f32_scalar(*b))
+            .sum();
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot4_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    while i + 8 <= n {
+        let qv = _mm256_loadu_ps(q.as_ptr().add(i));
+        for (lane, a) in acc.iter_mut().enumerate() {
+            let src = k.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm256_cvtph_ps(_mm_loadu_si128(src as *const __m128i));
+            *a = _mm256_fmadd_ps(qv, kv, *a);
+        }
+        i += 8;
+    }
+    let mut out = [0f32; 4];
+    for lane in 0..4 {
+        let lo = _mm256_castps256_ps128(acc[lane]);
+        let hi = _mm256_extractf128_ps(acc[lane], 1);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        let mut v = _mm_cvtss_f32(s);
+        let mut j = i;
+        while j < n {
+            v += *q.get_unchecked(j)
+                * f16_to_f32_scalar(*k.get_unchecked((base + lane) * stride + j));
+            j += 1;
+        }
+        out[lane] = v;
+    }
+    out
+}
+
+/// Four weighted adds at once, keeping the accumulator vector in registers across positions.
+#[inline]
+pub fn axpy4_f16(out: &mut [f32], w: [f32; 4], v: &[u16], stride: usize, base: usize, n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { axpy4_f16_avx2(out, w, v, stride, base, n) };
+            return;
+        }
+    }
+    for (lane, wt) in w.iter().enumerate() {
+        let start = (base + lane) * stride;
+        for (o, s) in out.iter_mut().take(n).zip(&v[start..start + n]) {
+            *o += wt * f16_to_f32_scalar(*s);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy4_f16_avx2(out: &mut [f32], w: [f32; 4], v: &[u16], stride: usize, base: usize, n: usize) {
+    use std::arch::x86_64::*;
+    let wv = [
+        _mm256_set1_ps(w[0]),
+        _mm256_set1_ps(w[1]),
+        _mm256_set1_ps(w[2]),
+        _mm256_set1_ps(w[3]),
+    ];
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut acc = _mm256_loadu_ps(out.as_ptr().add(i));
+        for lane in 0..4 {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm256_cvtph_ps(_mm_loadu_si128(src as *const __m128i));
+            acc = _mm256_fmadd_ps(wv[lane], kv, acc);
+        }
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 8;
+    }
+    while i < n {
+        let mut acc = *out.get_unchecked(i);
+        for (lane, wt) in w.iter().enumerate() {
+            acc += wt * f16_to_f32_scalar(*v.get_unchecked((base + lane) * stride + i));
+        }
+        *out.get_unchecked_mut(i) = acc;
+        i += 1;
+    }
+}
+
 pub fn axpy_f32(out: &mut [f32], w: f32, src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -931,16 +1045,36 @@ impl Model {
                 let kvh = hh / group;
                 let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
                 let inv = 1.0 / (c.head_dim as f32).sqrt();
-                for t in 0..=pos {
-                    let kb = li * kv.ctx * kv_dim + t * kv_dim + kvh * c.head_dim;
-                    scores[t] = dot_f16(qh, &kv.k[kb..kb + c.head_dim]) * inv;
+                let hd = c.head_dim;
+                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                // Four positions at a time: the query stays in registers for the dots and the
+                // output vector stays in registers across the weighted adds.
+                let mut t = 0;
+                while t + 4 <= pos + 1 {
+                    let s = dot4_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
+                    scores[t..t + 4].copy_from_slice(&s);
+                    t += 4;
+                }
+                while t <= pos {
+                    let kb = layer_base + t * kv_dim;
+                    scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
+                    t += 1;
+                }
+                for v in scores[..pos + 1].iter_mut() {
+                    *v *= inv;
                 }
                 softmax_inplace(&mut scores[..pos + 1]);
-                let out = &mut attn[hh * c.head_dim..(hh + 1) * c.head_dim];
-                for t in 0..=pos {
-                    let w = scores[t];
-                    let vb = li * kv.ctx * kv_dim + t * kv_dim + kvh * c.head_dim;
-                    axpy_f16(out, w, &kv.v[vb..vb + c.head_dim]);
+                let out = &mut attn[hh * hd..(hh + 1) * hd];
+                let mut t = 0;
+                while t + 4 <= pos + 1 {
+                    let w = [scores[t], scores[t + 1], scores[t + 2], scores[t + 3]];
+                    axpy4_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                    t += 4;
+                }
+                while t <= pos {
+                    let vb = layer_base + t * kv_dim;
+                    axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
+                    t += 1;
                 }
             }
 
