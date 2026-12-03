@@ -318,3 +318,17 @@ from 217.8 ms to somewhere around 150.
 That is not implemented. It is the next unit of work and it is now a specific one: `q6k_v2::row4`,
 a `Kind::Q6KV2x4` job, and `gemm_batch` accepting Q6_K. The test that has to exist first is the
 same shape as the Q4_K one: four activations batched must equal four gemv results to rounding.
+
+## Q6_K batch kernel: written and proven, not yet wired
+
+`q6k_v2::row4` and `gemv4` unpack each 210 byte block once and dot it against up to four
+activations, instead of `gemv` streaming the same weights four times per prefill batch. Q6_K is
+87% of prefill matmul time, so this is the right target.
+
+Proof it agrees with the single path: `the_batched_rows_match_one_at_a_time`, 5 rows, 4
+activations, 512 columns, agreement within 1e-4 relative against `row_scalar`. Suite is 49 tests.
+
+Not wired into `pool::gemm_batch` yet, which still returns `None` for anything that is not
+`Mat::Q4KV2`. That needs a `Kind::Q6KV2x4` job variant and a pointer form of `row4`, because the
+pool hands out raw pointers rather than a `PackedQ6KV2` view. Until that lands, prefill throughput
+is unchanged and no speed number may be quoted from this kernel.
