@@ -204,6 +204,8 @@ which means reading fewer bytes or amortising the activation load across rows.
 | Biasing the activation by 128 to remove two sign instructions per 32 value group | error 1.8e2 against the reference path | the correction term `128 × Σ scale × Σ weight` came out with the wrong sign against the kernel; two attempts, still off, reverted to the correct version |
 | `env::var` inside the per matrix loop while debugging | 45.3 → 2.8 tok/s | read environment variables once per process |
 | Two rows per pass in the Q4_K v2 kernel, to share the activation loads | 95 instructions per row against 105, no spills (`mov` 9), yet the kernel went from 5.2–5.5 ms to 8.0–8.7 ms per pass and one thread fell from 51 to 44 tok/s | fewer instructions and slower: the two row streams cost more in memory than the shared activation saves, and the accumulator chains no longer overlap. Reverted |
+| Software prefetch two blocks ahead in the Q4_K v2 kernel (`_mm_prefetch`, 256 bytes in flight) | 6.0–6.3 ms per pass against 5.2–6.2 before, one thread 50.5 | no gain: the hardware prefetcher already follows a sequential row. Reverted |
+| Huge pages for the packed buffers (`madvise` with `MADV_HUGEPAGE`, then `MADV_COLLAPSE`, raw syscall because the crate has no dependencies) | `AnonHugePages` stayed at 0 kB, dTLB misses went from 10.5M to 12.6M per 96 tokens, one thread 45–47 | the advice never became huge pages on this box, and the extra syscall path cost time. Reverted. The TLB is still worth 10M misses per 96 tokens, but it needs a mechanism that works here, not `madvise` |
 | Box noise: same binary, same flags, six runs spanning 62.9 – 87.9 tok/s | | every kernel claim now needs ≥ 20 interleaved rounds, or a `nohup` run on an idle box |
 
 ## Next, in order of measured value
