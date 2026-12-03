@@ -263,6 +263,7 @@ unsafe fn gemv_group_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn hsum_i32(v: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;

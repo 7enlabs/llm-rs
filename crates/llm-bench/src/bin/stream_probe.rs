@@ -47,6 +47,7 @@ fn make(rows: usize, cols: usize) -> PackedQ4KV2 {
     pack(&raw, rows, cols)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row(
     p: &PackedQ4KV2,
@@ -128,6 +129,7 @@ fn run(mat: &PackedQ4KV2, q: &[i8], d: &[f32], bsum: &[i32], mode: u8) -> f32 {
     s1 + s2
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row_pf(
     p: &PackedQ4KV2,
