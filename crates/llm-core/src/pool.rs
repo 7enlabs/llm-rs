@@ -138,75 +138,8 @@ pub struct Pool {
 /// Runs one item range: a row for the single-row kernels, four rows for the
 /// interleaved layout. Keeping this in one place is what stops the two shapes
 /// from drifting apart, which is how the four-row repack once lost the pool.
-unsafe fn run_items(job: &Job) {
-    match job.kind {
-        Kind::Q8x4 { w, scales } => {
-            let bpr = job.cols / QK8_0;
-            for g in job.start..job.end {
-                let four = crate::packed4::group_raw(w, scales, job.aq, job.ad, bpr, g);
-                for (lane, v) in four.iter().enumerate() {
-                    *job.out.add(g * 4 + lane) = *v;
-                }
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        Kind::Q4KV2x4 {
-            qs,
-            sc,
-            mn,
-            d,
-            dmin,
-        } => {
-            let views = &job.views[..job.n];
-            let mut col = [0f32; 4];
-            for row in job.start..job.end {
-                // SAFETY: row is inside the caller's matrix, views point at its activations.
-                unsafe {
-                    crate::q4k_v2::row4_raw(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col);
-                }
-                for k in 0..job.n {
-                    unsafe { *job.out.add(k * job.stride + row) = col[k] };
-                }
-            }
-        }
-        Kind::Q6KV2x4 { ql, qh, si, d } => {
-            let views = &job.views[..job.n];
-            let mut aq = [std::ptr::null(); 4];
-            let mut ad = [std::ptr::null(); 4];
-            for (k, v) in views.iter().enumerate() {
-                aq[k] = v.q;
-                ad[k] = v.d;
-            }
-            let mut col = [0f32; 4];
-            for row in job.start..job.end {
-                // SAFETY: row is inside the caller's matrix, views point at its activations.
-                unsafe {
-                    crate::q6k_v2::row4_ptrs(
-                        ql,
-                        qh,
-                        si,
-                        d,
-                        job.bpr,
-                        row,
-                        &aq[..job.n],
-                        &ad[..job.n],
-                        &mut col,
-                    );
-                }
-                for (k, v) in col[..job.n].iter().enumerate() {
-                    unsafe { *job.out.add(k * job.stride + row) = *v }
-                }
-            }
-        }
-        _ => {
-            for row in job.start..job.end {
-                *job.out.add(row) = row_of(
-                    job.kind, row, job.cols, job.bpr, job.aq, job.ad, job.wq, job.wd, job.wb,
-                );
-            }
-        }
-    }
-}
+mod kernels;
+use kernels::run_items;
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -443,6 +376,8 @@ impl Pool {
     /// Dispatch a matmul and return before the workers report. Paired with
     /// [`Self::finish`], this lets one layer hand out all of its matmuls and pay the
     /// round trip once instead of once per matmul.
+    // `kind` and the three sizes describe one job; grouping them would add a type used once.
+    #[allow(clippy::too_many_arguments)]
     fn split_begin(
         &self,
         kind: Kind,

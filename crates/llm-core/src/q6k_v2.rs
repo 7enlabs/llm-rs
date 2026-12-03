@@ -184,8 +184,15 @@ pub fn row4(p: &PackedQ6KV2, r: usize, acts: &[&ActQ8K]) -> [f32; 4] {
 /// The scalar batch kernel unpacked a block once but did the arithmetic four times in scalar, which
 /// lost to four AVX2 passes. Here the unpack (`g0..g3`) and the per-group scale vector are computed
 /// once per 32 values and reused for all four activations, so both savings apply at once.
+///
+/// # Safety
+///
+/// `ql0`, `qh0`, `si0` and `d0` must point at a packed matrix with at least `r + 1` rows where
+/// `r` is the row index, each activation pointer must cover `bpr * 256` int8 values, and its
+/// scale pointer `bpr` floats.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn row4_avx2(
     ql0: *const u8,
     qh0: *const u8,
@@ -284,6 +291,12 @@ pub unsafe fn row4_avx2(
 ///
 /// The pool hands out pointers rather than a `PackedQ6KV2` (that type owns its buffers), so the
 /// batch kernel needs this form to take part in the worker split. Same arithmetic as `row4`.
+///
+/// # Safety
+///
+/// The pointers must describe a packed matrix whose row `r` exists, every activation must cover
+/// `bpr * 256` int8 values with `bpr` scales, and `out` must hold four lanes.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn row4_ptrs(
     ql: *const u8,
     qh: *const u8,

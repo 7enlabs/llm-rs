@@ -309,6 +309,8 @@ unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
 /// ranges without owning the matrix.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+// Raw pointers, one per buffer, exactly as the pool hands them out.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn row_ptrs(
     qs: *const u8,
     sc: *const i16,
