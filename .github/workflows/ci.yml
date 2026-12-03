@@ -29,12 +29,20 @@ jobs:
       - name: environment is read once, in config.rs
         run: bash scripts/check-hotpath.sh
 
-      # Portability stops being a claim here: without this job the cfg gates rot, which is exactly
-      # what happened, 17 build errors deep, while the tree still read as portable.
-      - name: it still builds for aarch64
+      # Portability stops being a claim here. It was 17 build errors deep while the tree still read
+      # as portable, and once it compiled, the first aarch64 run found a test that reached an
+      # x86-only branch. So this job builds for aarch64 *and* runs the tests there under qemu:
+      # a target that compiles but never executes is half a port.
+      - name: it builds and runs for aarch64
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           rustup target add aarch64-unknown-linux-gnu
-          cargo check --target aarch64-unknown-linux-gnu --all-targets
+          printf '#!/bin/sh\nQEMU_LD_PREFIX=/usr/aarch64-linux-gnu exec /usr/bin/qemu-aarch64-static "$@"\n' > /tmp/qemu-a64
+          chmod +x /tmp/qemu-a64
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/qemu-a64 \
+          cargo test --release --lib --target aarch64-unknown-linux-gnu
 
       - name: every requirement has a task
         run: bash scripts/check-spec.sh
