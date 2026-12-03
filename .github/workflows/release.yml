@@ -1,11 +1,10 @@
 name: release
 # Tagged builds, x86 64 only for now.
 #
-# Five targets: three operating systems and two architectures. aarch64 joined on 2026-12-03, the
-# day `cargo check --target aarch64-unknown-linux-gnu --all-targets` reached zero errors, and the
-# CI job that keeps it there landed in the same commit. macOS was blocked while this repository was
-# private on a free plan (GitHub refuses macOS runners for that combination); going public on
-# 2026-12-03 removed the block, so both apple targets are back.
+# Two operating systems, two architectures, three artifacts. aarch64 joined on 2026-12-03, the day
+# `cargo check --target aarch64-unknown-linux-gnu --all-targets` reached zero errors, with the CI
+# job that keeps it there in the same commit. macOS cannot be built here: see the note in the
+# matrix.
 # Every `${{ }}` below is a value from this file's own matrix, never from an event payload, and
 # every shell use of the tag name is quoted. Nothing here takes untrusted input.
 on:
@@ -27,12 +26,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-14
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-14
-            archive: tar.gz
+          # macOS is out again, and this time with the corrected reason. On 2026-12-03 the repo went
+          # public on the assumption that private-plus-free-plan was the block. It was not: the job
+          # still dies in one second with "The configuration 'macos-14-arm64-us-default' is not
+          # supported", so this account has no macOS runner at all, public or private. Recorded
+          # rather than retried; the code itself has no barrier, `cargo check --target
+          # x86_64-apple-darwin` is clean.
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
