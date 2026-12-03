@@ -41,8 +41,8 @@ impl PackedQ8x4 {
 
 /// Repack Q8_0 bytes into the four-row interleaved layout. `rows % 4 == 0`.
 pub fn pack_q8_0_x4(w: &[u8], rows: usize, cols: usize) -> PackedQ8x4 {
-    assert!(rows % 4 == 0, "rows must be a multiple of 4");
-    assert!(cols % QK8_0 == 0, "cols must be a multiple of 32");
+    assert!(rows.is_multiple_of(4), "rows must be a multiple of 4");
+    assert!(cols.is_multiple_of(QK8_0), "cols must be a multiple of 32");
     let bpr = cols / QK8_0;
     assert!(w.len() >= rows * bpr * Q8_0_SIZE, "weight buffer too small");
     let groups = rows / 4;

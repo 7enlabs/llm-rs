@@ -84,9 +84,20 @@ if [ "$s1" = "$s3" ]; then pass "T6 same text at 1 and 4 threads" "$s3"; else fa
 # T1 / T2: generation rate
 for t in 1 4; do
   runs=()
+  shares=()
   for _ in $(seq "$repeats"); do
-    runs+=("$(LLM_RS_THREADS=$t "$gen" "$model" "hi" "$tokens" 0 2>/dev/null |
-      grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)")
+    # Calibrate immediately before each engine run, not once at the top of the gate. The
+    # calibration is 11 ms and the engine run is two seconds, so a single early sample answers
+    # "how fast was the box before anything started", which is not the load the engine meets.
+    # Pairing them in time is what makes the ratio mean something.
+    c_now=$(calibrate)
+    got_one=$(LLM_RS_THREADS=$t "$gen" "$model" "hi" "$tokens" 0 2>/dev/null |
+      grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)
+    runs+=("$got_one")
+    if [ -n "$c_now" ] && [ -n "$got_one" ]; then
+      shares+=("$(python3 -c "print(f'{float('$got_one') * 0.418 / float('$c_now'):.4f}')")")
+    fi
+    [ -n "$c_now" ] && ceiling=$c_now
   done
   got=$(best "${runs[@]}")
   if [ "$t" = 1 ]; then target=$t1_target; label="T1 throughput, 1 thread"; else target=$t2_target; label="T2 throughput, 4 threads"; fi
@@ -96,12 +107,12 @@ for t in 1 4; do
   # changing a byte, which is not a gate. One token moves 418 MB, so tok/s times 0.418 is the
   # traffic the engine actually sustains, and the gate now reads that as a fraction of the
   # measured ceiling. The absolute number stays on screen as an OPEN line.
-  if [ "$t" = 1 ] && [ -n "$ceiling" ]; then
-    eff=$(python3 -c "print(f'{float('$got') * 0.418 / float('$ceiling'):.3f}')")
+  if [ "$t" = 1 ] && [ ${#shares[@]} -gt 0 ]; then
+    eff=$(best "${shares[@]}")
     if python3 -c "import sys; raise SystemExit(0 if float('$eff') >= 0.65 else 1)"; then
-      pass "$label, share of ceiling" "$eff of $ceiling GB/s (target 0.65, best of $repeats)"
+      pass "$label, share of ceiling" "$eff (target 0.65, best paired of ${#shares[@]})"
     else
-      fail "$label, share of ceiling" "$eff of $ceiling GB/s (target 0.65, best of $repeats)"
+      fail "$label, share of ceiling" "$eff (target 0.65, best paired of ${#shares[@]})"
     fi
     note "T1 absolute, 1 thread" "$got tok/s (was the target, $target; not gating, the box drifts)"
   else
@@ -165,6 +176,8 @@ fi
 # prompt pass after the loop swap; a threshold read off one sample measures the neighbours.
 prompt=$(python3 -c 'print(" ".join(["the quick brown fox jumps over the lazy dog"] * 16))')
 t4s=""
+c_before=$(calibrate)
+ceiling=${c_before:-$ceiling}
 for _ in 1 2 3 4 5; do
   one=$(LLM_RS_THREADS=4 "$gen" "$model" "$prompt" 1 0 2>/dev/null |
     grep -oE 'prefill [0-9.]+ s' | head -1 | grep -oE '[0-9.]+')
@@ -182,7 +195,12 @@ if [ -n "$t4s" ]; then
   # when a neighbour loads the machine. Measured today at 2.9x; the gate asks for 2.5x.
   if [ -n "$ceiling" ]; then
     reuse=$(python3 -c "print(f'{129 / (float('$ms') / 1000) * 0.418 / float('$ceiling'):.2f}')")
-    if python3 -c "import sys; raise SystemExit(0 if float('$reuse') >= 2.5 else 1)"; then
+    c_after=$(calibrate)
+  if [ -n "$c_after" ]; then
+    ceiling=$(python3 -c "print(f'{max(float('$ceiling'), float('$c_after')):.1f}')")
+    reuse=$(python3 -c "print(f'{129 / (float('$ms') / 1000) * 0.418 / float('$ceiling'):.2f}')")
+  fi
+  if python3 -c "import sys; raise SystemExit(0 if float('$reuse') >= 2.5 else 1)"; then
       pass "T4 first token, reuse over the ceiling" "$ms ms, $reuse x of $ceiling GB/s (target 2.5)"
     else
       fail "T4 first token, reuse over the ceiling" "$ms ms, $reuse x of $ceiling GB/s (target 2.5)"

@@ -135,7 +135,7 @@ pub fn dequant_q6_k(blocks: &[u8]) -> Vec<f32> {
             let (qlo, qho, sco) = (n * 64, n * 32, n * 8);
             for l in 0..32usize {
                 let is = l / 16;
-                let q1 = ((ql[qlo + l] & 0x0f) | (((qh[qho + l] >> 0) & 3) << 4)) as i32 - 32;
+                let q1 = ((ql[qlo + l] & 0x0f) | ((qh[qho + l] & 3) << 4)) as i32 - 32;
                 let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4)) as i32 - 32;
                 let q3 = ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
                 let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;

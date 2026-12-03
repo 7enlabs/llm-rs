@@ -138,7 +138,7 @@ fn main() {
         },
         None => None,
     };
-    let mut dump_step = |v: &[f32], f: &mut Option<std::fs::File>| {
+    let dump_step = |v: &[f32], f: &mut Option<std::fs::File>| {
         use std::io::Write;
         if let Some(fh) = f {
             let mut bytes = Vec::with_capacity(v.len() * 4);

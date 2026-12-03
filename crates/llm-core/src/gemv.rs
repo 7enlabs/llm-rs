@@ -61,7 +61,7 @@ fn dot_block(w: &[i8], a: &[i8]) -> i32 {
 ///
 /// `w` holds `rows * cols / 32` blocks, row-major. `act` must cover `cols`.
 pub fn gemv_q8_0(w: &[u8], act: &ActQ8, rows: usize, cols: usize) -> Vec<f32> {
-    assert!(cols % BLOCK == 0, "cols must be a multiple of 32");
+    assert!(cols.is_multiple_of(BLOCK), "cols must be a multiple of 32");
     let blocks_per_row = cols / BLOCK;
     assert!(
         w.len() >= rows * blocks_per_row * Q8_0_SIZE,

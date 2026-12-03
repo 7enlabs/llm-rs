@@ -147,7 +147,7 @@ fn main() {
     );
     println!("pack time {pack_ms:.1} ms (one off at load)");
     // Four row interleaved layout: one activation load shared by four rows.
-    if rows % 4 == 0 && rows >= 8 {
+    if rows.is_multiple_of(4) && rows >= 8 {
         let p4 = pack_q8_0_x4(&w, rows, cols);
         let _ = gemv_x4(&p4, &act);
         let t0 = Instant::now();

@@ -851,7 +851,7 @@ impl Model {
                 "F32" if !is_matrix => {
                     let raw = g.read_tensor(path, &t.name)?;
                     let mut v = Vec::with_capacity(raw.len() / 4);
-                    for c in raw.chunks_exact(4) {
+                    for c in raw.as_chunks::<4>().0 {
                         v.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                     }
                     f32s.insert(t.name.clone(), v);
@@ -872,7 +872,7 @@ impl Model {
                 }
                 "Q8_0" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;
-                    let m = if crate::config::get().repack && rows % 4 == 0 && rows >= 8 {
+                    let m = if crate::config::get().repack && rows.is_multiple_of(4) && rows >= 8 {
                         Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols))
                     } else {
                         Mat::Q8(pack_q8_0(&raw, rows, cols))
