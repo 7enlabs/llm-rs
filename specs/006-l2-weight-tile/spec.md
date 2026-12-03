@@ -382,3 +382,26 @@ x86_64, 47 on aarch64 under qemu (two are x86-only).
 
 The general lesson, which cost two reverted wirings: measure the thing you changed, not the counter
 that made you change it. `matmul` going down is not the engine going faster.
+
+### AVX-512 body, and where prefill now stands
+
+The work box reports `avx512f, avx512bw, avx512vl, avx512_vnni`, so `row4` got a 512-bit body. A block
+is 256 values, and the ql layout already stores contiguous nibbles for two 32 value groups per 64
+bytes, so one 512-bit load feeds two scale groups at once; the same load's high nibbles feed the
+next two groups, and four slices cover a block.
+
+One trap worth recording: 512-bit intrinsics have no `sign_epi8`, which the AVX2 trick relies on.
+The equivalent is `abs_epi8` for the weights plus a masked negation of the activation wherever the
+weight was negative, which costs one mask compare per group.
+
+Seven runs each, median, same prompt at four threads:
+
+| path | mm_batch | prefill | tok/s |
+|---|---|---|---|
+| four `row_avx2` passes, per token | 60.8 ms | 86.2 ms | 289.9 |
+| `row4_avx2` | 56.7 ms | 82.5 ms | 303.1 |
+| `row4_avx512` | 48.9 ms | 73.0 ms | **342.6** |
+
+Against llama.cpp's 809.9 tok/s on this model the engine is at 42%. The parity test
+`the_batched_rows_match_one_at_a_time` covers the new body, so a wrong lane order fails the suite
+rather than the benchmark.

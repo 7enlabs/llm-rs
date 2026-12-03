@@ -287,6 +287,95 @@ pub unsafe fn row4_avx2(
     }
 }
 
+/// The same four-activation row at 64 values per register.
+///
+/// A block is 256 values, and the ql layout already holds contiguous nibbles for two 32 value
+/// groups per 64 bytes, so one 512-bit load feeds two scale groups at once. The high nibbles of the
+/// same load feed the next two groups, which is why four slices cover a block.
+///
+/// # Safety
+///
+/// The pointers must describe a packed matrix with row `r` present, each activation must cover
+/// `bpr * 256` int8 values with `bpr` f32 scales, and `out` must hold four lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn row4_avx512(
+    ql0: *const u8,
+    qh0: *const u8,
+    si0: *const i8,
+    d0: *const f32,
+    bpr: usize,
+    r: usize,
+    aq: &[*const i8],
+    ad: &[*const f32],
+    out: &mut [f32; 4],
+) {
+    use std::arch::x86_64::*;
+    let n = aq.len().min(4);
+    let m0f = _mm512_set1_epi8(0x0f);
+    let m03 = _mm256_set1_epi8(0x03);
+    let c32 = _mm512_set1_epi8(32);
+    let mut acc = [_mm512_setzero_ps(); 4];
+
+    let row = r * bpr;
+    for b in 0..bpr {
+        let lp = ql0.add((row + b) * 128);
+        let hp = qh0.add((row + b) * 64);
+        let sp = si0.add((row + b) * 16);
+        let db = *d0.add(row + b);
+        let mut iacc = [_mm512_setzero_si512(); 4];
+
+        for s in 0..4usize {
+            let (qoff, hoff, sh) = ((s % 2) * 64, (s / 2) * 32, (s % 2) * 4);
+            let qv = _mm512_loadu_si512(lp.add(qoff) as *const __m512i);
+            let nib = if s % 2 == 0 {
+                _mm512_and_si512(qv, m0f)
+            } else {
+                _mm512_and_si512(_mm512_srli_epi16::<4>(qv), m0f)
+            };
+            let h32 = _mm256_loadu_si256(hp.add(hoff) as *const __m256i);
+            // The shift amount is a const generic, so the two slices pick their own instantiation.
+            let (h0, h1) = if sh == 0 {
+                (_mm256_srli_epi16::<0>(h32), _mm256_srli_epi16::<2>(h32))
+            } else {
+                (_mm256_srli_epi16::<4>(h32), _mm256_srli_epi16::<6>(h32))
+            };
+            let h_lo = _mm256_slli_epi16(_mm256_and_si256(h0, m03), 4);
+            let h_hi = _mm256_slli_epi16(_mm256_and_si256(h1, m03), 4);
+            let hc = _mm512_inserti64x4(_mm512_castsi256_si512(h_lo), h_hi, 1);
+            let g = _mm512_sub_epi8(_mm512_or_si512(nib, hc), c32);
+
+            // 64 values cover four scale groups of 16, four int32 lanes each.
+            let gb = s * 4;
+            let mut sv = [0i32; 16];
+            for lane in 0..16usize {
+                sv[lane] = *sp.add(gb + lane / 4) as i32;
+            }
+            let svv = _mm512_loadu_si512(sv.as_ptr() as *const __m512i);
+            // 512-bit has no `sign_epi8`: take the absolute value of the weights and flip the sign
+            // of the activation wherever the weight was negative, which is the same product.
+            let qs = _mm512_abs_epi8(g);
+            let neg = _mm512_cmpgt_epi8_mask(_mm512_setzero_si512(), g);
+            for j in 0..n {
+                let av0 = _mm512_loadu_si512(aq[j].add(b * 256 + s * 64) as *const __m512i);
+                let av = _mm512_mask_sub_epi8(av0, neg, _mm512_setzero_si512(), av0);
+                let sums = _mm512_maddubs_epi16(qs, av);
+                iacc[j] = _mm512_add_epi32(iacc[j], _mm512_madd_epi16(sums, svv));
+            }
+        }
+
+        for j in 0..n {
+            let factor = _mm512_set1_ps(db * *ad[j].add(b));
+            acc[j] = _mm512_fmadd_ps(factor, _mm512_cvtepi32_ps(iacc[j]), acc[j]);
+        }
+    }
+
+    for j in 0..n {
+        out[j] = _mm512_reduce_add_ps(acc[j]);
+    }
+}
+
 /// One row for up to four activations, from raw pointers.
 ///
 /// The pool hands out pointers rather than a `PackedQ6KV2` (that type owns its buffers), so the
@@ -310,6 +399,13 @@ pub unsafe fn row4_ptrs(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+        {
+            row4_avx512(ql, qh, si, d, bpr, r, aq, ad, out);
+            return;
+        }
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             row4_avx2(ql, qh, si, d, bpr, r, aq, ad, out);
             return;
