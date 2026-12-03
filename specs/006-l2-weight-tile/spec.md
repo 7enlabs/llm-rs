@@ -332,3 +332,23 @@ Not wired into `pool::gemm_batch` yet, which still returns `None` for anything t
 `Mat::Q4KV2`. That needs a `Kind::Q6KV2x4` job variant and a pointer form of `row4`, because the
 pool hands out raw pointers rather than a `PackedQ6KV2` view. Until that lands, prefill throughput
 is unchanged and no speed number may be quoted from this kernel.
+
+### The wiring, measured, and reverted
+
+First attempt routed `Mat::Q6KV2` through `pool::gemm_batch` by calling `gemv4` on the calling
+thread: no new job kind, ten lines. It is correct (all 49 tests pass, logits unchanged) and it is
+**ten times slower**:
+
+| build | prefill, 25 token prompt, 4 threads |
+|---|---|
+| before wiring | 214 / 272 / 277 tok/s |
+| gemv4 on the calling thread | 24.4 / 26.5 / 27.1 tok/s |
+
+The cause is visible in the phase dump: matmul fell to 11.9 ms while `mm_batch` rose to 893 ms.
+The work did not disappear, it stopped being spread: the vocabulary projection is 151936 rows, and
+under the old path the pool split those rows across three workers. Serialising them costs far more
+than reading the weights four times ever did.
+
+Reverted. The lesson is not "the kernel is wrong", it is that a batched kernel without a job kind
+buys nothing on the matrix that dominates: `Kind::Q6KV2x4` plus a pointer form of `row4` is the
+prerequisite, not an optimisation.
