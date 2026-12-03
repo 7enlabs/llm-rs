@@ -1,0 +1,64 @@
+// Does batching activations through one pass of the weights actually pay?
+// Packs a matrix in the engine's own Q4_K v2 layout, then compares B activations one at a
+// time against the batched kernel. Prints wall time and the speedup, so the prefill rewrite
+// is justified by a number rather than by the idea being attractive.
+use llm_core::q4k_v2::{gemm, gemv, pack, requantize};
+use llm_core::quant::quantize;
+use std::time::Instant;
+
+fn main() {
+    let rows: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(3072);
+    let cols: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1024);
+    let bpr = cols / 256;
+    // A matrix in the file layout: f16 d, f16 dmin, 12 scale bytes, 128 quant bytes per 256.
+    let mut raw = vec![0u8; rows * bpr * 144];
+    for (i, byte) in raw.iter_mut().enumerate() {
+        *byte = ((i * 37 + 11) % 251) as u8;
+    }
+    for b in 0..rows * bpr {
+        let off = b * 144;
+        let d = 0.0173f32.to_bits() as u16;
+        raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+        raw[off + 2..off + 4].copy_from_slice(&d.to_le_bytes());
+        for j in 4..16 {
+            raw[off + j] = ((j * 13 + 5) % 64) as u8;
+        }
+    }
+    let p = pack(&raw, rows, cols);
+    let mb = (rows as f64 * cols as f64) * 4.5 / 8.0 / 1e6; // 4.5 bits per weight
+
+    let acts: Vec<_> = (0..4)
+        .map(|k| {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i * 7 + k * 13) % 41) as f32 * 0.03 - 0.6)
+                .collect();
+            requantize(&quantize(&x))
+        })
+        .collect();
+
+    for b in 1..=4usize {
+        let sel = &acts[..b];
+        let mut best_one = f64::INFINITY;
+        let mut best_batch = f64::INFINITY;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for a in sel {
+                std::hint::black_box(gemv(&p, a));
+            }
+            best_one = best_one.min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            std::hint::black_box(gemm(&p, sel));
+            best_batch = best_batch.min(t.elapsed().as_secs_f64());
+        }
+        let per = b as f64;
+        println!(
+            "B={b}  one at a time {:6.2} ms ({:5.1} GB/s effective)  batched {:6.2} ms ({:5.1} GB/s)  speedup {:.2}x",
+            best_one * 1e3,
+            mb * per / (best_one * 1e3),
+            best_batch * 1e3,
+            mb * per / (best_batch * 1e3),
+            best_one / best_batch
+        );
+    }
+    println!("matrix {rows}x{cols}, {mb:.1} MB at 4.5 bits");
+}

@@ -96,6 +96,19 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
         d[b] = scale;
         for sub in 0..8 {
             let inv = act.d[b * 8 + sub] / scale;
+            #[cfg(target_arch = "x86_64")]
+            let fast = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+            #[cfg(not(target_arch = "x86_64"))]
+            let fast = false;
+            if fast {
+                let off = b * QK_K + sub * 32;
+                // SAFETY: off..off+32 is one 32-value group inside both buffers.
+                let s = unsafe {
+                    requant_32_avx2(act.q.as_ptr().add(off), q.as_mut_ptr().add(off), inv)
+                };
+                bsum[b * 8 + sub] = s;
+                continue;
+            }
             let mut s = 0i32;
             for j in 0..32 {
                 let v = (act.q[b * QK_K + sub * 32 + j] as f32 * inv).round().clamp(-127.0, 127.0) as i32;
@@ -313,6 +326,104 @@ pub(crate) unsafe fn row_ptrs(
     _mm_cvtss_f32(q)
 }
 
+
+/// Four activations through one row of weights, for prompt processing.
+///
+/// A token at a time reads the whole matrix per token: 418 MB per token whatever the batch
+/// size. Here the packed weights are unpacked once and multiplied against four activations,
+/// so the same bytes produce four outputs and the prefill cost per token falls towards the
+/// compute limit instead of the memory limit. Each activation keeps its own accumulator, so
+/// the arithmetic per output is identical to `gemv`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let bpr = p.blocks_per_row();
+    let m4 = _mm256_set1_epi8(0x0f);
+    let mut q = p.qs.as_ptr().add(r * bpr * 128);
+    let mut s = p.sc.as_ptr().add(r * bpr * 8);
+    let mut mn = p.mn.as_ptr().add(r * bpr * 8);
+    let mut d = p.d.as_ptr().add(r * bpr);
+    let mut dmin = p.dmin.as_ptr().add(r * bpr);
+    let n = acts.len();
+    let mut acc = [_mm256_setzero_ps(); 4];
+
+    for b in 0..bpr {
+        let mut iacc = [_mm256_setzero_si256(); 4];
+        for c in 0..4 {
+            let raw = _mm256_loadu_si256(q.add(c * 32) as *const __m256i);
+            let lo = _mm256_and_si256(raw, m4);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
+            let slo = _mm256_set1_epi16(*s.add(c * 2));
+            let shi = _mm256_set1_epi16(*s.add(c * 2 + 1));
+            for k in 0..n {
+                let a = acts[k].q.as_ptr().add(b * 256);
+                let alo = _mm256_loadu_si256(a.add(c * 64) as *const __m256i);
+                let ahi = _mm256_loadu_si256(a.add(c * 64 + 32) as *const __m256i);
+                let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), slo);
+                let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), shi);
+                iacc[k] = _mm256_add_epi32(iacc[k], _mm256_add_epi32(plo, phi));
+            }
+        }
+        let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+            mn as *const __m128i,
+        )));
+        let dv = *d;
+        let dminv = *dmin;
+        for k in 0..n {
+            let act = &acts[k];
+            let factor = _mm256_set1_ps(dv * act.d[b]);
+            acc[k] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
+            let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                act.bsum.as_ptr().add(b * 8) as *const __m256i,
+            ));
+            acc[k] = _mm256_fnmadd_ps(
+                _mm256_set1_ps(dminv * act.d[b]),
+                _mm256_mul_ps(mnv, sumv),
+                acc[k],
+            );
+        }
+        q = q.add(128);
+        s = s.add(8);
+        mn = mn.add(8);
+        d = d.add(1);
+        dmin = dmin.add(1);
+    }
+
+    for k in 0..n {
+        let lo = _mm256_castps256_ps128(acc[k]);
+        let hi = _mm256_extractf128_ps(acc[k], 1);
+        let v = _mm_add_ps(lo, hi);
+        let v = _mm_hadd_ps(v, v);
+        let v = _mm_hadd_ps(v, v);
+        out[k] = _mm_cvtss_f32(v);
+    }
+}
+
+/// Batched matvec: `acts.len()` outputs of the whole matrix, weights read once.
+/// Falls back to repeated [`gemv`] on machines without AVX2 and for batches over four.
+pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
+    if acts.len() > 4 || acts.is_empty() {
+        return acts.iter().map(|a| gemv(p, a)).collect();
+    }
+    let mut out = vec![vec![0f32; p.rows]; acts.len()];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let mut col = [0f32; 4];
+            for r in 0..p.rows {
+                // SAFETY: row r is inside the packed buffers, each activation covers cols.
+                unsafe { row4_avx2(p, r, acts, &mut col) };
+                for k in 0..acts.len() {
+                    out[k][r] = col[k];
+                }
+            }
+            return out;
+        }
+    }
+    acts.iter().map(|a| gemv(p, a)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +446,26 @@ mod tests {
             }
         }
         w
+    }
+
+    #[test]
+    fn batched_gemm_matches_one_at_a_time() {
+        let (rows, cols) = (24usize, 512usize);
+        let raw = synthetic(rows, cols);
+        let p = pack(&raw, rows, cols);
+        let acts: Vec<ActQ8K> = (0..4)
+            .map(|k| {
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| ((i * 7 + k * 13) % 41) as f32 * 0.03 - 0.6)
+                    .collect();
+                requantize(&quantize(&x))
+            })
+            .collect();
+        let batch = gemm(&p, &acts);
+        for k in 0..acts.len() {
+            let one = gemv(&p, &acts[k]);
+            assert_eq!(batch[k], one, "activation {k} differs");
+        }
     }
 
     #[test]
