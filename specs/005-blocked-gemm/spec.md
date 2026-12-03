@@ -51,3 +51,14 @@ as the fallback for formats it does not cover. Nothing that works today may stop
 T4 for the 129 token prompt at four threads, best of five, with the same box state as 004. The
 target is 260 ms, which is 2.0x over the current 530 and half of llama.cpp's gap rather than all
 of it: a target that needs every optimisation at once is the mistake 004 made with 200.
+
+## Amendment, after task 1 was measured
+
+The four-row premise is falsified by `gemm4`: the batched kernel already streams a 37.7 MB matrix
+at 37.5 GB/s against a measured machine ceiling of 31-35 GB/s. More row blocking cannot help.
+
+What the numbers say the gap is: the engine moves 400 MB of weights per **four** tokens, and
+llama.cpp's 162 ms is arithmetically impossible at that traffic. llama.cpp must hold a weight
+tile in L2 and push sixteen to thirty-two activations through it. The requirement below stays as
+written because it is what was asked for, but the honest target for this spec is "no further gain
+from row blocking", and the GEMM tile work belongs in a new spec.
