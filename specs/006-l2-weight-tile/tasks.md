@@ -1,0 +1,29 @@
+# Tasks for 006
+
+| # | Task | Requirement | State |
+|---|---|---|---|
+| 1 | Teach `gemm4` to sweep M over 4, 8, 16, 32 and print bytes of weight traffic per prompt token plus multiply-adds per instruction | FR-001 | open |
+| 2 | Write the tiled kernel: weight tile in registers, M loop inside it, four row fallback for the tail | FR-002 | open |
+| 3 | Prove the tiled kernel bit-identical to the single-activation path with `cmp` on dumped logits | FR-003 | open |
+| 4 | Wire the tiled path into prefill for matrices above a measured size, keeping the row path as fallback | FR-002 | open |
+| 5 | Measure prefill of 129 tokens, best of five, ceiling calibrated next to each run | FR-004 | open |
+| 6 | Record the traffic actually issued per token of prompt, so the win is attributed to weight reuse and not to luck | FR-001 | open |
+| 7 | Keep the OPEN line against llama.cpp's 162 ms honest: the spec is not done while that line says 1.6x or worse | FR-005 | open |
+
+## The ordering constraint, written down because it is easy to get wrong
+
+`gemm()` refuses more than four activations and quietly falls back to four separate `gemv` passes
+for anything above. So sweeping M = 8 or 16 **before** task 2 measures the fallback, not a wider
+kernel: it would show throughput flat or falling and prove nothing either way. The sweep comes
+after the kernel, not before.
+
+What can be measured first, with today's code, is the traffic itself. The plan was to read it from
+`perf stat -e LLC-load-misses,LLC-loads`. **That failed on the first attempt**: this box reports
+`<not supported>` for both counters, so the traffic has to be counted inside the kernel (a counter
+per matrix tile) rather than asked of the hardware. Recorded here so the next session does not
+spend the same command.
+
+The last-resort number from the same run, for what it is worth: 2.73 G instructions at 2.83
+instructions per cycle for the whole sweep. It cannot be attributed per pass, because the bench
+allocates and zeroes an output vector per call, and that bookkeeping is most of the instruction
+count. It is not evidence for or against the traffic model.

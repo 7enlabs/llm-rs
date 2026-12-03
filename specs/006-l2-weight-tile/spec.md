@@ -1,0 +1,51 @@
+# Spec 006: weight tile held in L2 across many activations
+
+## Why this exists
+
+Spec 005 assumed the gap to llama.cpp was row blocking. Task 1 measured that assumption and killed
+it: the four-activation kernel already streams a 37.7 MB matrix at **37.5 GB/s** against a machine
+ceiling of **31-35 GB/s**. There is no bandwidth left to win from blocking more rows.
+
+What the numbers do say: the engine reads the whole weight file once per **four** tokens. llama.cpp
+finishes the same prompt in 162 ms, which at that traffic would need 79 GB/s on a box that cannot
+do 35. So llama.cpp is not reading the weights once per four tokens. It holds a tile in L2 and
+pushes many activations through it.
+
+## The arithmetic that sets the target
+
+418 MB of weights, 33 GB/s of single-thread bandwidth, 129 token prompt:
+
+| activations per weight pass | weight traffic | time if bandwidth were the only cost |
+|---|---|---|
+| 4 (today) | 12.9 GB | 391 ms |
+| 8 | 6.45 GB | 195 ms |
+| 16 | 3.23 GB | 98 ms |
+
+Add the measured overhead (T4 is 500 ms against 391 ms of pure traffic, so ~28% is attention,
+activation quantisation and the matrix over the 152k vocabulary): **M = 8 lands near 250 ms**, and
+M = 16 near 125 ms. The 260 ms target from spec 005 is reachable at M = 8, and only if the weight
+bytes of a tile are read once and reused by all eight activations.
+
+## Requirements
+
+FR-001. A bench measures, for M in 4, 8, 16, 32, the weight traffic actually issued (bytes per
+token of prompt) and the multiply-adds per instruction, on a matrix that does not fit in L2. The
+number to beat is 12.9 GB of traffic for a 129 token prompt.
+
+FR-002. The kernel shape that allows it: the K loop stays outermost at the tile level, and inside
+a tile of weights the M loop runs eight to sixteen activations against the same registers. The
+four-activation kernel stays as the fallback for the tail of a prompt that is not a multiple of M.
+
+FR-003. Outputs stay bit-identical to the single-activation path. The check is `cmp` on the dumped
+logits, the same one spec 004 uses, not a tolerance.
+
+FR-004. Prefill of a 129 token prompt on the work box drops below 260 ms, best of five, with the
+machine calibrated next to each run as the gate now does.
+
+FR-005. The gate reports the number against llama.cpp's 162 ms as an OPEN line until the gap is
+closed, and the spec is not "done" while that line says 1.6x.
+
+## What is explicitly not in scope
+
+Writing a general GEMM library. Eight or sixteen activations, one tile size measured, one kernel
+per quantisation whose matrices dominate traffic (Q4_K). Everything else stays on the row path.
