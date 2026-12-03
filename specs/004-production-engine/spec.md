@@ -49,6 +49,7 @@ Engine production phải dùng được như thư viện, không chỉ như bina
 | 5 | Đo T4 (TTFT) và T5 (RSS đỉnh), gắn vào cổng | gate |
 | 6 | Nạp theo khối: không giữ đồng thời raw và packed của cùng một tensor | gate T5 |
 | 7 | Tất định theo số luồng: mỗi hàng một worker trọn vẹn, hoặc cộng theo thứ tự cố định | gate T6 |
+| 8 | Kernel Q6_K và Q4_K bằng AVX-512 VNNI (`vpdpbusd`), giữ bản AVX2 làm đường lùi | `q4kstream`, gate T3 |
 
 ## Kết quả lần chạy cổng đầu tiên, 03/12/2026
 
@@ -74,6 +75,23 @@ Ba nguyên nhân, xếp theo số tok/s lấy lại được:
 3. **Tổng không tất định giữa các số luồng**: cùng một hàng, cùng kernel, nhưng thứ tự cộng khác
    nhau ở đường gộp. Muốn tất định thì mỗi hàng phải do đúng một worker tính trọn, hoặc cộng theo
    thứ tự cố định.
+
+## Đường tới trần: AVX-512 VNNI
+
+Box có `avx512f`, `avx512bw`, `avx512vl`, `avx512_vnni` và `avx_vnni` (kiểm bằng
+`grep -o avx512_vnni /proc/cpuinfo`). Đây là thứ thay đổi cuộc chơi, không phải tối ưu vặt:
+
+- AVX-512 rộng 64 byte, gấp đôi AVX2, nên mỗi lệnh xử lý 64 giá trị thay vì 32.
+- `vpdpbusd` cộng dồn `u8 × i8` vào i32 trong **một** lệnh. Kernel Q6_K hiện tại cần
+  `maddubs` + `madd` + hai lệnh dựng vector scale cho mỗi nhóm 32 giá trị; VNNI bỏ được cả ba.
+
+Kernel Q6_K hiện 21,3 GB/s, tức khoảng 0,31 lệnh mỗi giá trị. Với 64 byte mỗi lệnh và bỏ ba lệnh
+trên mỗi nhóm, mục tiêu thực tế là 0,12 – 0,15 lệnh mỗi giá trị, tức **28 – 32 GB/s**, sát trần
+32,6. Quy ra tốc độ sinh: 390 MB mỗi token ở 30 GB/s là 13 ms, cộng attention 3,2 ms, ra khoảng
+**60 – 62 tok/s một luồng**, đúng ngưỡng T1.
+
+Điều kiện để nhận: kernel mới phải qua test đối chiếu bit gần đúng (sai số tương đối ≤ 1e-4) và
+sinh văn bản giống hệt bản AVX2 ở temperature 0, trước khi bật mặc định.
 
 ## Điều đã thử và bị loại
 
