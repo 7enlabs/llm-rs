@@ -238,3 +238,30 @@ wraps the matmul call, the wait is attributed to nothing.
 **Next measurement, in this order, no more kernels until it is done.** Time the batch loop as a
 whole, then subtract the four phases, so the 85 percent gets a name. Then, and only then, Q6_K:
 9.4 GB/s against 35.4 is the one number that would move prefill by 3x if closed.
+
+## The 85 percent has a name: 105 ms of the prefill is inside the batch path but not in matmul
+
+Two counters, on the same 61 token pass at four threads:
+
+    prefill 217.8 ms, of which mm_batch 150.9 ms
+    matmul, as counted inside mm_batch      45.7 ms   [q4k 5.3, q6k 40.4]
+    therefore inside mm_batch, not matmul  105.2 ms
+    outside mm_batch                        66.9 ms   (attention, norms, quantise, allocation)
+
+So the missing time was never in an uninstrumented phase of the model. **It is inside the pooled
+batch call**: `mm_batch` takes 150.9 ms and the matmul timers inside it account for 45.7. The
+remaining 105 ms is the part of the batch path that is not the kernel.
+
+The arithmetic names it. `mm_batch` splits a group of up to four activations and hands each to the
+pool; for a 61 token prompt at batch eight that is 8.5 passes times 28 layers times eight matmuls
+times four activations, **7616 jobs per pass**. 105 ms over 7616 jobs is **13.8 microseconds per
+job**, which is exactly the shape of a dispatch that costs more than the work it carries: a 1.84 MB
+matmul at 35 GB/s is 52 microseconds of kernel, and the queue around it eats a quarter of that
+again, per activation instead of per matmul.
+
+That is one number to attack, and it is not a kernel change: it is one job per matmul instead of
+one per activation, or a cheaper dispatch. It is also the reason prefill never scaled from two
+workers to four: the workers are not the bottleneck, the queue in front of them is.
+
+The other 66.9 ms outside `mm_batch` is the second target: attention is only 1.3 ms of instrumented
+time, so most of it is rmsnorm, quantise, requantise and the per layer `Vec` allocation churn.
