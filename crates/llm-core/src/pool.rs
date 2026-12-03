@@ -14,12 +14,15 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 use crate::model::Mat;
 use crate::packed::PackedQ8;
+use crate::dequant::QK8_0;
 use crate::quant::ActQ8;
 
 /// Which kernel a worker runs, with the pointers it needs.
 #[derive(Clone, Copy)]
 enum Kind {
     Q8 { w: *const i8, scales: *const f32 },
+    /// Four interleaved rows per item: one claim writes four outputs.
+    Q8x4 { w: *const i8, scales: *const f32 },
     Q4K { w: *const u8, sc: *const f32, mn: *const f32, asum: *const i32 },
     Q6K { ql: *const u8, qh: *const u8, sc: *const f32 },
 }
@@ -45,6 +48,32 @@ pub struct Pool {
     done_tx: Sender<usize>,
     n: usize,
     rr: AtomicUsize,
+    /// Jobs handed to workers since the pool was made. A layout that quietly falls
+    /// back to the single-threaded path leaves this at zero, which is how the
+    /// four-row repack lost the pool without any test noticing.
+    sent: AtomicUsize,
+}
+
+/// Runs one item range: a row for the single-row kernels, four rows for the
+/// interleaved layout. Keeping this in one place is what stops the two shapes
+/// from drifting apart, which is how the four-row repack once lost the pool.
+unsafe fn run_items(job: &Job) {
+    match job.kind {
+        Kind::Q8x4 { w, scales } => {
+            let bpr = job.cols / QK8_0;
+            for g in job.start..job.end {
+                let four = crate::packed4::group_raw(w, scales, job.aq, job.ad, bpr, g);
+                for lane in 0..4 {
+                    *job.out.add(g * 4 + lane) = four[lane];
+                }
+            }
+        }
+        _ => {
+            for row in job.start..job.end {
+                *job.out.add(row) = row_of(job.kind, row, job.cols, job.bpr, job.aq, job.ad);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -57,6 +86,7 @@ unsafe fn row_of(
     ad: *const f32,
 ) -> f32 {
     match kind {
+        Kind::Q8x4 { .. } => unreachable!("handled by run_items"),
         Kind::Q8 { w, scales } => {
             crate::packed::row_ptr(w.add(row * cols), scales.add(row * bpr), aq, ad, bpr)
         }
@@ -156,30 +186,47 @@ impl Pool {
                 while let Ok(job) = r.recv() {
                     // SAFETY: see the note on the `Send` impl above.
                     unsafe {
-                        for row in job.start..job.end {
-                            let acc = row_of(job.kind, row, job.cols, job.bpr, job.aq, job.ad);
-                            *job.out.add(row) = acc;
-                        }
+                        run_items(&job);
                     }
                     let _ = d.send(id);
                 }
             });
         }
-        Pool { tx, done, done_tx, n, rr: AtomicUsize::new(0) }
+        Pool { tx, done, done_tx, n, rr: AtomicUsize::new(0), sent: AtomicUsize::new(0) }
     }
 
     pub fn size(&self) -> usize {
         self.n
     }
 
-    fn split(&self, kind: Kind, rows: usize, cols: usize, bpr: usize, act: &ActQ8) -> Vec<f32> {
-        let mut out = vec![0f32; rows];
-        if rows < 64 {
-            for row in 0..rows {
-                // SAFETY: the buffers cover every row.
-                out[row] = unsafe { row_of(kind, row, cols, bpr, act.q.as_ptr(), act.d.as_ptr()) };
-            }
-            return out;
+    /// Dispatch a matmul and return before the workers report. Paired with
+    /// [`Self::finish`], this lets one layer hand out all of its matmuls and pay the
+    /// round trip once instead of once per matmul.
+    fn split_begin(
+        &self,
+        kind: Kind,
+        items: usize,
+        per_item: usize,
+        cols: usize,
+        bpr: usize,
+        act: &ActQ8,
+    ) -> (Vec<f32>, usize) {
+        let rows = items;
+        let mut out = vec![0f32; items * per_item];
+        if items < 64 {
+            let job = Job {
+                kind,
+                aq: act.q.as_ptr(),
+                ad: act.d.as_ptr(),
+                cols,
+                bpr,
+                start: 0,
+                end: items,
+                out: out.as_mut_ptr(),
+            };
+            // SAFETY: the buffers cover every item.
+            unsafe { run_items(&job) };
+            return (out, 0);
         }
         let parts = self.n + 1;
         let chunk = rows.div_ceil(parts);
@@ -211,17 +258,42 @@ impl Pool {
                 }
             }
             // the caller computes its own range
-            for row in start..end {
-                // SAFETY: ranges are disjoint and inside `out`.
-                unsafe {
-                    *out_ptr.add(row) = row_of(kind, row, cols, bpr, act.q.as_ptr(), act.d.as_ptr());
-                }
-            }
+            let job = Job {
+                kind,
+                aq: act.q.as_ptr(),
+                ad: act.d.as_ptr(),
+                cols,
+                bpr,
+                start,
+                end,
+                out: out_ptr,
+            };
+            // SAFETY: ranges are disjoint and inside `out`.
+            unsafe { run_items(&job) };
         }
 
+        self.sent.fetch_add(sent, Ordering::Relaxed);
+        (out, sent)
+    }
+
+    /// Wait for `sent` worker jobs. The caller's own share was done in `split_begin`.
+    fn finish(&self, sent: usize) {
         for _ in 0..sent {
             let _ = self.done.recv();
         }
+    }
+
+    fn split(
+        &self,
+        kind: Kind,
+        items: usize,
+        per_item: usize,
+        cols: usize,
+        bpr: usize,
+        act: &ActQ8,
+    ) -> Vec<f32> {
+        let (out, sent) = self.split_begin(kind, items, per_item, cols, bpr, act);
+        self.finish(sent);
         out
     }
 
@@ -232,6 +304,7 @@ impl Pool {
         self.split(
             Kind::Q8 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
             p.rows,
+            1,
             p.cols,
             bpr,
             act,
@@ -240,10 +313,43 @@ impl Pool {
 
     /// Any matrix with a native kernel. Types that only have the generic path
     /// fall back to [`Mat::gemv`].
+    /// Jobs actually dispatched to workers. Used by the guard test, and by anyone
+    /// asking whether a given layout is really parallel.
+    pub fn dispatched(&self) -> usize {
+        self.sent.load(Ordering::Relaxed)
+    }
+
     pub fn gemv_mat(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
+        let (out, sent) = self.dispatch_mat(m, act);
+        self.finish(sent);
+        out
+    }
+
+    /// Several matmuls in one round trip. `wq`, `wk` and `wv` share an activation,
+    /// so handing them out together removes two waits per layer.
+    pub fn gemv_group(&self, group: &[&Mat], act: &ActQ8) -> Vec<Vec<f32>> {
+        let mut outs = Vec::with_capacity(group.len());
+        let mut sent = 0usize;
+        for m in group {
+            let (out, s) = self.dispatch_mat(m, act);
+            outs.push(out);
+            sent += s;
+        }
+        self.finish(sent);
+        outs
+    }
+
+    fn dispatch_mat(&self, m: &Mat, act: &ActQ8) -> (Vec<f32>, usize) {
         match m {
-            Mat::Q8(p) => self.gemv(p, act),
-            Mat::Q4K(p) => self.split(
+            Mat::Q8(p) => self.split_begin(
+                Kind::Q8 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
+                p.rows,
+                1,
+                p.cols,
+                p.blocks_per_row(),
+                act,
+            ),
+            Mat::Q4K(p) => self.split_begin(
                 Kind::Q4K {
                     w: p.qs.as_ptr(),
                     sc: p.sc.as_ptr(),
@@ -251,18 +357,28 @@ impl Pool {
                     asum: act.sum.as_ptr(),
                 },
                 p.rows,
+                1,
                 p.cols,
                 p.cols / 256,
                 act,
             ),
-            Mat::Q6K(p) => self.split(
+            Mat::Q8x4(p) => self.split_begin(
+                Kind::Q8x4 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
+                p.groups(),
+                4,
+                p.cols,
+                p.blocks_per_row(),
+                act,
+            ),
+            Mat::Q6K(p) => self.split_begin(
                 Kind::Q6K { ql: p.ql.as_ptr(), qh: p.qh.as_ptr(), sc: p.sc.as_ptr() },
                 p.rows,
+                1,
                 p.cols,
                 p.cols / 256,
                 act,
             ),
-            other => other.gemv(act),
+            other => (other.gemv(act), 0),
         }
     }
 }
@@ -361,5 +477,36 @@ mod tests_workers {
         assert_eq!(auto_workers_for(4), 1);
         assert_eq!(auto_workers_for(24), 8);
         assert_eq!(workers_for(4, Some(64)), 3);
+    }
+
+    #[test]
+    fn pooled_matches_single_thread_for_every_layout() {
+        // The four-row repack once fell out of `gemv_mat`, so Q8_0 silently ran on one
+        // thread. This pins the contract for each layout the model can produce.
+        let (rows, cols) = (400usize, 64usize); // 100 groups, above the pool threshold
+        let bpr = cols / 32;
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            for b in 0..bpr {
+                raw.extend_from_slice(&[0x00, 0x3c]); // f16 1.0
+                for j in 0..32 {
+                    raw.push((((r * 7 + b * 13 + j) % 61) as i32 - 30) as i8 as u8);
+                }
+            }
+        }
+        let p4 = crate::packed4::pack_q8_0_x4(&raw, rows, cols);
+        let mat = Mat::Q8x4(p4);
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.031).cos()).collect();
+        let act = crate::quant::quantize(&x);
+
+        let one = mat.gemv(&act);
+        let pool = Pool::new(3);
+        let pooled = pool.gemv_mat(&mat, &act);
+        assert!(pool.dispatched() > 0, "the four-row layout never reached the workers");
+        assert_eq!(pooled.len(), rows);
+        for r in 0..rows {
+            let tol = one[r].abs().max(1.0) * 1e-5;
+            assert!((one[r] - pooled[r]).abs() <= tol, "row {r}: {} vs {}", one[r], pooled[r]);
+        }
     }
 }

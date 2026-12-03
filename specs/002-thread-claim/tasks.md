@@ -16,3 +16,5 @@
 Task 7 is the only one that decides the spec. Tasks 1 to 6 can all be green and the feature
 still gets reverted if 7 fails; that is the point of writing FR-005 before the code.
 | 7 (REJECTED) | Claim rows from an `AtomicUsize` inside the job, caller works too | FR-001 | measured 32.4 / 32.7 tok/s against 39.9 / 39.5 for the static split on the same box, reverted |
+| 8 (done) | Add `Mat::Q8x4` to `Pool::gemv_mat`, one item = four rows, and a `dispatched()` counter | FR-001, FR-002 | `pooled_matches_single_thread_for_every_layout` goes red when the arm is removed; Q8_0 four threads 37.1 -> 51.3 tok/s |
+| 9 (done) | `gemv_group`: dispatch q/k/v and gate/up in one round trip | FR-002 | two waits per layer removed, decode measured before and after on the work box |

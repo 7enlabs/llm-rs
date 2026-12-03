@@ -120,6 +120,89 @@ unsafe fn rows4_avx2(
     }
 }
 
+
+/// One group of four rows, the unit a worker claims in the pool.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn group_avx2(
+    q: *const i8,
+    s: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    bpr: usize,
+    g: usize,
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [0f32; 4];
+    for b in 0..bpr {
+        let av = _mm256_loadu_si256(aq.add(b * QK8_0) as *const __m256i);
+        let adb = *ad.add(b);
+        let qb = q.add((g * bpr + b) * 4 * QK8_0);
+        let sb = s.add((g * bpr + b) * 4);
+        for lane in 0..4 {
+            let wv = _mm256_loadu_si256(qb.add(lane * QK8_0) as *const __m256i);
+            let signed_a = _mm256_sign_epi8(av, wv);
+            let abs_w = _mm256_sign_epi8(wv, wv);
+            let prod = _mm256_maddubs_epi16(abs_w, signed_a);
+            let sum16 = _mm256_madd_epi16(prod, ones);
+            let lo = _mm256_castsi256_si128(sum16);
+            let hi = _mm256_extracti128_si256(sum16, 1);
+            let s32 = _mm_add_epi32(lo, hi);
+            let s32 = _mm_hadd_epi32(s32, s32);
+            let s32 = _mm_hadd_epi32(s32, s32);
+            acc[lane] += *sb.add(lane) * adb * _mm_cvtsi128_si32(s32) as f32;
+        }
+    }
+    acc
+}
+
+/// Four outputs for group `g` from raw pointers, so the pool can call it without
+/// rebuilding a `PackedQ8x4` (and copying the activation) on every claim.
+pub unsafe fn group_raw(
+    q: *const i8,
+    s: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    bpr: usize,
+    g: usize,
+) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return group_avx2(q, s, aq, ad, bpr, g);
+        }
+    }
+    let mut out = [0f32; 4];
+    for lane in 0..4 {
+        let mut acc = 0f32;
+        for b in 0..bpr {
+            let base = ((g * bpr + b) * 4 + lane) * QK8_0;
+            let mut sum = 0i32;
+            for j in 0..QK8_0 {
+                sum += *q.add(base + j) as i32 * *aq.add(b * QK8_0 + j) as i32;
+            }
+            acc += *s.add((g * bpr + b) * 4 + lane) * *ad.add(b) * sum as f32;
+        }
+        out[lane] = acc;
+    }
+    out
+}
+
+/// Safe wrapper over [`group_raw`] for callers that already hold the matrix.
+pub fn group(p: &PackedQ8x4, act: &ActQ8, g: usize) -> [f32; 4] {
+    unsafe {
+        group_raw(
+            p.q.as_ptr(),
+            p.scales.as_ptr(),
+            act.q.as_ptr(),
+            act.d.as_ptr(),
+            p.blocks_per_row(),
+            g,
+        )
+    }
+}
+
 fn rows4_scalar(p: &PackedQ8x4, act: &ActQ8) -> Vec<f32> {
     let bpr = p.blocks_per_row();
     let mut out = vec![0f32; p.rows];
