@@ -263,11 +263,16 @@ where llama.cpp reaches 29 on the same box.
 | Two rows per pass in the Q4_K v2 kernel, to share the activation loads | 95 instructions per row against 105, no spills (`mov` 9), yet the kernel went from 5.2–5.5 ms to 8.0–8.7 ms per pass and one thread fell from 51 to 44 tok/s | fewer instructions and slower: the two row streams cost more in memory than the shared activation saves, and the accumulator chains no longer overlap. Reverted |
 | Software prefetch two blocks ahead in the Q4_K v2 kernel (`_mm_prefetch`, 256 bytes in flight) | 6.0–6.3 ms per pass against 5.2–6.2 before, one thread 50.5 | no gain: the hardware prefetcher already follows a sequential row. Reverted |
 | Huge pages for the packed buffers (`madvise` with `MADV_HUGEPAGE`, then `MADV_COLLAPSE`, raw syscall because the crate has no dependencies) | `AnonHugePages` stayed at 0 kB, dTLB misses went from 10.5M to 12.6M per 96 tokens, one thread 45–47 | the advice never became huge pages on this box, and the extra syscall path cost time. Reverted. The TLB is still worth 10M misses per 96 tokens, but it needs a mechanism that works here, not `madvise` |
+| Eight rows per pass sharing one activation load (the shape llama.cpp uses) | not a small regression: 26.9 down to **8.9 GB/s**, one thread 51 → 33 | eight float accumulators plus eight integer accumulators is sixteen vector registers before a single temporary, so everything spilled. Third time in this project that interleaving more work hit the register wall: two blocks, two rows, now eight rows. The reason llama.cpp can do this is not the loop, it is that they **repack** the weights so eight rows share one register; without the repack the loop cannot exist |
 | Box noise: same binary, same flags, six runs spanning 62.9 – 87.9 tok/s | | every kernel claim now needs ≥ 20 interleaved rounds, or a `nohup` run on an idle box |
 
 ## Next, in order of measured value
 
-1. **Find the stall, do not guess at it.** Three kernel rewrites this session (VNNI, two
+1. **Repack Q4_K with eight rows interleaved, then the eight row loop becomes possible.**
+   Measured: the loop alone spills (8.9 GB/s). Repacking is the loader-level change that makes
+   it fit, and `packed4.rs` in this repo already does exactly that shape for int8 weights, so
+   the pattern exists here. This is the only remaining path to the 15% T1 needs.
+2. **Find the stall, do not guess at it.** Three kernel rewrites this session (VNNI, two
    blocks interleaved, two rows interleaved) all ended neutral or worse, and instruction
    counts did not predict the outcome either way. The next step is `perf stat` on one thread
    for IPC, L1 misses, DRAM stalls and stalled cycles per instruction, then pick the change
