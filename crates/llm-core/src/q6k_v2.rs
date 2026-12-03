@@ -179,6 +179,64 @@ pub fn row4(p: &PackedQ6KV2, r: usize, acts: &[&ActQ8K]) -> [f32; 4] {
     acc
 }
 
+/// One row for up to four activations, from raw pointers.
+///
+/// The pool hands out pointers rather than a `PackedQ6KV2` (that type owns its buffers), so the
+/// batch kernel needs this form to take part in the worker split. Same arithmetic as `row4`.
+pub unsafe fn row4_ptrs(
+    ql: *const u8,
+    qh: *const u8,
+    si: *const i8,
+    d: *const f32,
+    bpr: usize,
+    r: usize,
+    aq: &[*const i8],
+    ad: &[*const f32],
+    out: &mut [f32; 4],
+) {
+    let n = aq.len().min(4);
+    let mut acc = [0f32; 4];
+    for b in 0..bpr {
+        let bi = r * bpr + b;
+        let qlb = ql.add(bi * 128);
+        let qhb = qh.add(bi * 64);
+        let sib = si.add(bi * 16);
+        let mut dot = [0i32; 4];
+        for half in 0..2usize {
+            let (qlo, qho, sco) = (half * 64, half * 32, half * 8);
+            for l in 0..32usize {
+                let is = l / 16;
+                let a0 = b * 256 + half * 128 + l;
+                let q1 = ((*qlb.add(qlo + l) & 0x0f) | ((*qhb.add(qho + l) & 3) << 4)) as i32 - 32;
+                let q2 = ((*qlb.add(qlo + l + 32) & 0x0f) | (((*qhb.add(qho + l) >> 2) & 3) << 4))
+                    as i32
+                    - 32;
+                let q3 =
+                    ((*qlb.add(qlo + l) >> 4) | (((*qhb.add(qho + l) >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((*qlb.add(qlo + l + 32) >> 4) | (((*qhb.add(qho + l) >> 6) & 3) << 4))
+                    as i32
+                    - 32;
+                let w0 = q1 * *sib.add(sco + is) as i32;
+                let w1 = q2 * *sib.add(sco + is + 2) as i32;
+                let w2 = q3 * *sib.add(sco + is + 4) as i32;
+                let w3 = q4 * *sib.add(sco + is + 6) as i32;
+                for j in 0..n {
+                    let a = aq[j];
+                    dot[j] += w0 * *a.add(a0) as i32
+                        + w1 * *a.add(a0 + 32) as i32
+                        + w2 * *a.add(a0 + 64) as i32
+                        + w3 * *a.add(a0 + 96) as i32;
+                }
+            }
+        }
+        let db = *d.add(bi);
+        for j in 0..n {
+            acc[j] += db * *ad[j].add(b) * dot[j] as f32;
+        }
+    }
+    out.copy_from_slice(&acc);
+}
+
 /// Every row, four activations at a time.
 pub fn gemv4(p: &PackedQ6KV2, acts: &[&ActQ8K]) -> Vec<[f32; 4]> {
     let mut out = vec![[0f32; 4]; p.rows];
