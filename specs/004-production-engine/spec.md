@@ -279,13 +279,30 @@ What has already been measured and rejected on this machine, so nobody repeats i
 | huge pages via `MADV_HUGEPAGE` | 16 MB of 400 MB became huge (THP is `madvise`, defrag does not keep up) |
 | two rows per pass sharing the activation | 95 instructions per row, no spill, yet 5.2 ms to 8.0 ms: slower |
 | eight rows per pass | 8.9 GB/s, four times slower |
+| two **adjacent** rows per pass | 5.2 ms to 8.0 ms; adjacent rows are one stream, so nothing was shared |
 | KV cache laid out per head for contiguous reads | paired test, 4 of 6 rounds slower |
 
-So T1 sits at **53.7 against 54**, 0.5% short, and that 0.5% is the last of the format's headroom
-rather than a defect. Closing it needs either the repack (unproven here, two failed attempts at
-the same idea) or trading quality on the output matrix: `token_embd` is Q6_K at 6.56 bits and
-127 MB, and repacking it as Q4_K would remove 40 MB per token, about 10% of the traffic. That
-trade changes what the model says, so it is a product decision, not an engineering one.
+So T1 sat at **53.7 against 54**, 0.5% short, and every lever above was either measured
+slower or unavailable. The piece that was missing is not in the kernel but in the loop order:
+one row at a time is a single memory stream, and this box does 32 GB/s for one stream and
+44 GB/s for two. The row loop now walks the two halves of the matrix together, so a thread
+keeps two streams in flight. Same kernel, same values, hash unchanged:
+
+| bucket | one row per pass | two halves per pass |
+|---|---:|---:|
+| small matrices | 22.8-23.3 GB/s | **25.1-25.3 GB/s** |
+| medium | 24.1-25.0 | 24.2 |
+| large | 23.6-23.7 | 23.4-23.8 |
+
+The large matrices did not move, so this helps the 1024-wide projections and not the 152k-row
+logits. Median over 20 interleaved rounds went 52.7 to 53.4, best 55.5 to 56.0, and the gate's
+best of seven reads **55.0 against a target of 54**.
+
+This also explains the older failure of two rows per pass: rows r and r+1 are one kilobyte apart,
+so they are one stream, and the extra bookkeeping bought nothing. Distance was the whole point.
+
+The last headroom left is the same 25% between the kernel and the streaming ceiling, and it still
+needs the column repack. T1 now passes without it.
 
 ## The in-model gap was not fragmentation
 
