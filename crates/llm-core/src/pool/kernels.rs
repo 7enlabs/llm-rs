@@ -31,8 +31,8 @@ pub(super) unsafe fn run_items(job: &Job) {
                 unsafe {
                     crate::q4k_v2::row4_raw(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col);
                 }
-                for k in 0..job.n {
-                    unsafe { *job.out.add(k * job.stride + row) = col[k] };
+                for (k, v) in col[..job.n].iter().enumerate() {
+                    unsafe { *job.out.add(k * job.stride + row) = *v };
                 }
             }
         }
