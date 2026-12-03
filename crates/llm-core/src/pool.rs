@@ -26,6 +26,7 @@ enum Kind {
     Q4K { w: *const u8, sc: *const f32, mn: *const f32, asum: *const i32 },
     Q6K { ql: *const u8, qh: *const u8, sc: *const f32 },
     Q6KV2 { ql: *const u8, qh: *const u8, si: *const i8, d: *const f32 },
+    Q4KV2 { qs: *const u8, sc: *const i16, mn: *const u8, d: *const f32, dmin: *const f32 },
 }
 
 struct Job {
@@ -35,6 +36,8 @@ struct Job {
     /// Activation carrying one scale per 256 values, for the integer scale kernels.
     wq: *const i8,
     wd: *const f32,
+    /// Partial sums of the quantised activation, per 32 values.
+    wb: *const i32,
     cols: usize,
     bpr: usize,
     start: usize,
@@ -74,7 +77,17 @@ unsafe fn run_items(job: &Job) {
         }
         _ => {
             for row in job.start..job.end {
-                *job.out.add(row) = row_of(job.kind, row, job.cols, job.bpr, job.aq, job.ad, job.wq, job.wd);
+                *job.out.add(row) = row_of(
+                    job.kind,
+                    row,
+                    job.cols,
+                    job.bpr,
+                    job.aq,
+                    job.ad,
+                    job.wq,
+                    job.wd,
+                    job.wb,
+                );
             }
         }
     }
@@ -91,6 +104,7 @@ unsafe fn row_of(
     ad: *const f32,
     wq: *const i8,
     wd: *const f32,
+    wb: *const i32,
 ) -> f32 {
     match kind {
         Kind::Q8x4 { .. } => unreachable!("handled by run_items"),
@@ -104,6 +118,17 @@ unsafe fn row_of(
             aq,
             ad,
             asum,
+            bpr,
+        ),
+        Kind::Q4KV2 { qs, sc, mn, d, dmin } => crate::q4k_v2::row_ptrs(
+            qs.add(row * bpr * 128),
+            sc.add(row * bpr * 8),
+            mn.add(row * bpr * 8),
+            d.add(row * bpr),
+            dmin.add(row * bpr),
+            wq,
+            wd,
+            wb,
             bpr,
         ),
         Kind::Q6KV2 { ql, qh, si, d } => crate::q6k_v2::row_ptrs(
@@ -228,9 +253,9 @@ impl Pool {
         act: &ActQ8,
         wide: Option<&crate::q4k_v2::ActQ8K>,
     ) -> (Vec<f32>, usize) {
-        let (wq, wd) = match wide {
-            Some(w) => (w.q.as_ptr(), w.d.as_ptr()),
-            None => (std::ptr::null(), std::ptr::null()),
+        let (wq, wd, wb) = match wide {
+            Some(w) => (w.q.as_ptr(), w.d.as_ptr(), w.bsum.as_ptr()),
+            None => (std::ptr::null(), std::ptr::null(), std::ptr::null()),
         };
         let rows = items;
         let mut out = vec![0f32; items * per_item];
@@ -241,6 +266,7 @@ impl Pool {
                 ad: act.d.as_ptr(),
                 wq,
                 wd,
+                wb,
                 cols,
                 bpr,
                 start: 0,
@@ -269,6 +295,7 @@ impl Pool {
                     ad: act.d.as_ptr(),
                     wq,
                     wd,
+                    wb,
                     cols,
                     bpr,
                     start,
@@ -289,6 +316,7 @@ impl Pool {
                 ad: act.d.as_ptr(),
                 wq,
                 wd,
+                wb,
                 cols,
                 bpr,
                 start,
@@ -409,6 +437,21 @@ impl Pool {
                 act,
                 None,
             ),
+            Mat::Q4KV2(p) => self.split_begin(
+                Kind::Q4KV2 {
+                    qs: p.qs.as_ptr(),
+                    sc: p.sc.as_ptr(),
+                    mn: p.mn.as_ptr(),
+                    d: p.d.as_ptr(),
+                    dmin: p.dmin.as_ptr(),
+                },
+                p.rows,
+                1,
+                p.cols,
+                p.cols / 256,
+                act,
+                Some(act.wide()),
+            ),
             Mat::Q6KV2(p) => self.split_begin(
                 Kind::Q6KV2 {
                     ql: p.ql.as_ptr(),
@@ -467,6 +510,34 @@ mod tests {
         let pool = Pool::new(2);
         let two = pool.gemv(&p, &act);
         assert_eq!(one.len(), two.len());
+        for i in 0..rows {
+            assert!((one[i] - two[i]).abs() < 1e-4, "row {i}: {} vs {}", one[i], two[i]);
+        }
+    }
+
+    /// The parallel path is the default one now, so it has to be checked against the
+    /// single threaded kernel, not only against itself.
+    #[test]
+    fn pool_matches_single_thread_q4k_v2() {
+        let rows = 200;
+        let cols = 512;
+        let bpr = cols / 256;
+        let mut raw = Vec::with_capacity(rows * bpr * Q4_K_SIZE);
+        for i in 0..rows * bpr {
+            let mut b = vec![0u8; Q4_K_SIZE];
+            b[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+            b[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+            for (j, slot) in b.iter_mut().enumerate().skip(4) {
+                *slot = ((i * 23 + j * 11) % 256) as u8;
+            }
+            raw.extend(b);
+        }
+        let p = crate::q4k_v2::pack(&raw, rows, cols);
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).cos()).collect();
+        let act = quantize(&x);
+        let one = crate::q4k_v2::gemv(&p, act.wide());
+        let pool = Pool::new(2);
+        let two = pool.gemv_mat(&Mat::Q4KV2(p), &act);
         for i in 0..rows {
             assert!((one[i] - two[i]).abs() < 1e-4, "row {i}: {} vs {}", one[i], two[i]);
         }
