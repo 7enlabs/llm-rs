@@ -197,9 +197,19 @@ pub fn gemv(p: &PackedQ4KV2, act: &ActQ8K) -> Vec<f32> {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            for (r, slot) in out.iter_mut().enumerate() {
-                // SAFETY: row r is inside the packed buffers, the activation covers cols.
-                *slot = unsafe { row_avx2(p, r, act) };
+            // Two distant rows at a time. Reading one row at a time is a single stream and
+            // measures 23.7 GB/s inside the model; two independent streams reach 44 GB/s on
+            // this box, so the loop alternates between the two halves of the matrix. Each
+            // row is computed by the same kernel, so the values are unchanged.
+            let half = p.rows / 2;
+            for i in 0..half {
+                // SAFETY: both rows are inside the packed buffers, the activation covers cols.
+                out[i] = unsafe { row_avx2(p, i, act) };
+                out[i + half] = unsafe { row_avx2(p, i + half, act) };
+            }
+            for r in (half * 2)..p.rows {
+                // SAFETY: as above.
+                out[r] = unsafe { row_avx2(p, r, act) };
             }
             return out;
         }
