@@ -1,0 +1,75 @@
+name: release
+# Tagged builds, x86 64 only for now.
+#
+# Three targets, all `x86_64`, because those are the ones this tree actually compiles for:
+# `cargo check --target x86_64-pc-windows-msvc` and `--target x86_64-apple-darwin` both come back
+# with zero errors, while `aarch64-unknown-linux-gnu` still has 17. When that reaches zero, add
+# `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` here in the same change as the fix, not
+# before: shipping a target that does not compile is worse than shipping none.
+# Every `${{ }}` below is a value from this file's own matrix, never from an event payload, and
+# every shell use of the tag name is quoted. Nothing here takes untrusted input.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-13
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin llm-gen --bin kinds
+
+      - name: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="llm-rs-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "$stage"
+          ext=""
+          case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
+          cp "target/${{ matrix.target }}/release/llm-gen$ext" "$stage/"
+          cp "target/${{ matrix.target }}/release/kinds$ext" "$stage/"
+          cp README.md "$stage/" 2>/dev/null || true
+          cp specs/004-production-engine/review-2026-12-03.md "$stage/ENGINE-NOTES.md" 2>/dev/null || true
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "$stage.zip" "$stage" >/dev/null
+            echo "asset=$stage.zip" >> "$GITHUB_ENV"
+          else
+            tar czf "$stage.tar.gz" "$stage"
+            echo "asset=$stage.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - name: attach to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "x86_64 builds: linux, macOS, windows. These need a CPU with AVX2, which every x86_64 machine from the last decade has. aarch64 is not built yet: the tree does not compile for it."
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
