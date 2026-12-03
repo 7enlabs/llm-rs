@@ -219,6 +219,60 @@ unsafe fn unroll2(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     _mm_cvtss_f32(v)
 }
 
+/// The same walk with 512 bit registers. This kernel is deliberately not correct: it applies
+/// one scale to the whole 64 byte load, which Q4_K never does because one load spans two sub
+/// blocks. It is here to answer one question with a number: does the 512 bit form of our
+/// instruction mix, three operations per 64 values, go faster on this chip than the 256 bit
+/// form? If it does not, a full AVX-512 kernel cannot help and does not get written.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
+unsafe fn zmm_probe(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let bpr = p.blocks_per_row();
+    let m4 = _mm512_set1_epi8(0x0f);
+    let mut q = p.qs.as_ptr().add(r * bpr * 128);
+    let mut s = p.sc.as_ptr().add(r * bpr * 8);
+    let mut mn = p.mn.as_ptr().add(r * bpr * 8);
+    let mut d = p.d.as_ptr().add(r * bpr);
+    let mut dmin = p.dmin.as_ptr().add(r * bpr);
+    let mut acc = _mm512_setzero_ps();
+
+    for b in 0..bpr.min(blk) {
+        let mut iacc = _mm512_setzero_si512();
+        for c in 0..2 {
+            let raw = _mm512_loadu_si512(q.add(c * 64) as *const std::arch::x86_64::__m512i);
+            let lo = _mm512_and_si512(raw, m4);
+            let hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), m4);
+            let a = act.q.as_ptr().add(b * 256 + c * 64);
+            let alo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(a as *const __m256i));
+            let ahi = _mm512_cvtepi8_epi16(_mm256_loadu_si256(a.add(32) as *const __m256i));
+            let p1 = _mm512_madd_epi16(
+                _mm512_maddubs_epi16(lo, alo),
+                _mm512_set1_epi16(*s.add(c * 2)),
+            );
+            let p2 = _mm512_madd_epi16(
+                _mm512_maddubs_epi16(hi, ahi),
+                _mm512_set1_epi16(*s.add(c * 2 + 1)),
+            );
+            iacc = _mm512_add_epi32(_mm512_add_epi32(iacc, p1), p2);
+        }
+        let dv = *d;
+        let dminv = *dmin;
+        let mnv = _mm512_set1_ps(*mn as f32);
+        let sum = _mm512_cvtepi32_ps(iacc);
+        let factor = _mm512_set1_ps(dv * act.d[b]);
+        acc = _mm512_fmadd_ps(factor, sum, acc);
+        acc = _mm512_fnmadd_ps(_mm512_set1_ps(dminv * act.d[b]), mnv, acc);
+        q = q.add(128);
+        s = s.add(8);
+        mn = mn.add(8);
+        d = d.add(1);
+        dmin = dmin.add(1);
+    }
+    let mut out = [0f32; 16];
+    _mm512_storeu_ps(out.as_mut_ptr(), acc);
+    out.iter().sum()
+}
+
 fn main() {
     let rows: usize = std::env::args()
         .nth(1)
@@ -249,9 +303,16 @@ fn main() {
     let act = requantize(&quantize(&x));
     let mb = (rows * cols) as f64 * 4.5 / 8.0 / 1e6;
 
-    let names = ["base", "nounpack", "unroll2"];
-    let fns: [unsafe fn(&PackedQ4KV2, usize, &ActQ8K, usize) -> f32; 3] = [base, nounpack, unroll2];
+    let has512 = is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512vl");
+    println!("avx512f bw vl: {has512}");
+    let names = ["base", "nounpack", "unroll2", "zmm(wrong math)"];
+    let fns: [unsafe fn(&PackedQ4KV2, usize, &ActQ8K, usize) -> f32; 4] =
+        [base, nounpack, unroll2, zmm_probe];
 
+    // zmm_probe is not checked: its arithmetic is wrong on purpose, only its instruction mix
+    // matches a real kernel.
     // Correctness of unroll2 against the shipping kernel, so a timing win is believable.
     let ship = gemv(&p, &act);
     for r in [0usize, 1, 977, rows - 1] {
@@ -270,6 +331,10 @@ fn main() {
     }
 
     for (i, f) in fns.iter().enumerate() {
+        if i == 3 && !has512 {
+            println!("zmm        skipped, this machine has no AVX-512");
+            continue;
+        }
         let mut best = f64::INFINITY;
         let mut sink = 0f32;
         for _ in 0..20 {
