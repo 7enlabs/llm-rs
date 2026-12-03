@@ -27,12 +27,10 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-14
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-14
-            archive: tar.gz
+          # macOS is absent on purpose: this repository is private on a free plan and GitHub
+          # refuses macOS runners for it, the job fails in one second with "The configuration
+          # 'macos-14-arm64-us-xl' is not supported". It is a plan limit, like branch protection.
+          # Add both apple targets back the day the plan changes; nothing in the code blocks them.
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
