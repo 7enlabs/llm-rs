@@ -80,6 +80,9 @@ pub fn pack_q4_k(w: &[u8], rows: usize, cols: usize) -> PackedQ4K {
 /// One full row of the Q4_K product, AVX2, unpacking inside the loop so feature
 /// detection happens once per row instead of once per chunk.
 #[cfg(target_arch = "x86_64")]
+/// Reference implementation: float scales per sub-block, used by tests to bound the
+/// distance between the vectorised path and the arithmetic it replaced.
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn row_avx2(
     qs: *const u8,
