@@ -109,6 +109,9 @@ fn main() {
 
     let text = tok.decode(&out_ids);
     println!("\n--- output ({:.2} s, {:.1} tok/s) ---", gen_s, out_ids.len() as f64 / gen_s.max(1e-9));
+    if std::env::var("LLM_RS_PHASE").is_ok() {
+        println!("{}", llm_core::model::phase::dump());
+    }
     println!("{text}");
     println!(
         "\nprefill {:.2} s for {} tokens ({:.1} tok/s), decode {} tokens",

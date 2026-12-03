@@ -147,3 +147,15 @@ values. The three ways to remove them were all measured and all lost: vector fma
 scale vector (7.2 GB/s), four rows sharing loads (5.2 GB/s), and integer scale baking (rejected
 earlier at 35.1 versus 35.4 tok/s). That is the structural floor of this design, not a missing
 trick.
+
+### Where the time actually goes (phase timers, one thread, 96 tokens)
+
+| phase | ms per token |
+|---|---:|
+| Q4_K, 168 tensors | 11.9 |
+| Q6_K, 29 tensors (`token_embd` is 78 of its 78.5 MB) | 12.4 -> **8.2** |
+| attention | 3.2 |
+
+The logits matmul, not the Q4_K side, was the wall. Rewriting Q6_K with integer block scales took
+decode from 34.2 to 41.5 tok/s with identical output.
+

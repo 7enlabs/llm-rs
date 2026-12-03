@@ -18,6 +18,8 @@ pub struct Config {
     pub repack: bool,
     /// Q4_K with integer scales and one activation scale per 256 values.
     pub q4k_v2: bool,
+    /// Q6_K with integer block scales, against a per 256 activation scale.
+    pub q6k_v2: bool,
 }
 
 fn read() -> Config {
@@ -28,6 +30,7 @@ fn read() -> Config {
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
             q4k_v2: std::env::var("LLM_RS_Q4K_V2").is_ok(),
+            q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
     }
 }
 
