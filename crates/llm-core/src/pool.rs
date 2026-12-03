@@ -830,6 +830,53 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_that_refused_once_keeps_refusing() {
+        // The batch that panicked had jobs after the one that panicked, and those never ran while
+        // `pending` still counted them. So the pool may not serve the next caller as if nothing
+        // happened: it fails stop, and it has to say so promptly rather than hang.
+        let rows = 300;
+        let cols = 128;
+        let w = weights(rows, cols);
+        let p = std::sync::Arc::new(pack_q8_0(&w, rows, cols));
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let act = quantize(&x);
+        let pool = std::sync::Arc::new(Pool::new(2));
+        pool.panic_on_next_job();
+
+        let call = |pool: std::sync::Arc<Pool>,
+                    p: std::sync::Arc<crate::packed::PackedQ8>,
+                    act: crate::quant::ActQ8| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.gemv(&p, &act)));
+                let _ = tx.send(r.is_err());
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(v) => v,
+                Err(_) => panic!("the caller hung instead of being told the pool had stopped"),
+            }
+        };
+
+        assert!(
+            call(
+                std::sync::Arc::clone(&pool),
+                std::sync::Arc::clone(&p),
+                act.clone()
+            ),
+            "the injected panic must reach the caller"
+        );
+        assert!(
+            call(
+                std::sync::Arc::clone(&pool),
+                std::sync::Arc::clone(&p),
+                act.clone()
+            ),
+            "a later call must be refused too, not served from a batch that half ran"
+        );
+    }
+
+    #[test]
     fn pool_matches_single_thread() {
         let rows = 300;
         let cols = 128;
