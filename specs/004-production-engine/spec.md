@@ -124,5 +124,10 @@ sinh văn bản giống hệt bản AVX2 ở temperature 0, trước khi bật m
 
 | Thử | Kết quả | Lý do loại |
 |---|---|---|
+| Gộp q,k,v và gate,up thành **một** thông điệp cho mỗi worker thay vì một thông điệp mỗi ma trận | trung vị 6 vòng đo xen kẽ: gộp 75,2 tok/s, không gộp 74,7 tok/s | trung tính, mà thêm 90 dòng; nhiễu của box hiện ±15% nên không phân biệt được. Gỡ |
+| Nhiễu đo: cùng một binary, cùng tham số, sáu lần chạy cho 62,9 – 87,9 tok/s | | từ nay mọi tuyên bố về kernel phải ≥ 20 lần lặp xen kẽ, hoặc chạy qua `nohup` trên box rảnh |
+
+| Thử | Kết quả | Lý do loại |
+|---|---|---|
 | Activation thiên lệch 128 để bỏ hai lệnh đổi dấu mỗi nhóm 32 giá trị | sai số 1,8e2 so với đường tham chiếu | phép bù `128 × Σ scale × Σ weight` tính ra không khớp dấu với kernel; sửa hai lần vẫn lệch, gỡ, giữ bản đúng |
 | `env::var` trong vòng lặp mỗi ma trận khi debug | 45,3 → 2,8 tok/s | tra biến môi trường một lần cho cả tiến trình |
