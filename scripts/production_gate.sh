@@ -135,20 +135,22 @@ else
   fail "T3 stream bandwidth" "no q4kstream binary"
 fi
 
-# T4: first token with a 128 token prompt, 4 threads
+# T4: first token with a 129 token prompt, 4 threads.
+# This used to divide 1000 by the tok/s of a one token run, which measured the decode loop
+# and reported 8 ms for a prompt that actually takes 1.5 s. The engine prints the prefill
+# time itself, so read that.
 prompt=$(python3 -c 'print(" ".join(["the quick brown fox jumps over the lazy dog"] * 16))')
-t4=$(LLM_RS_THREADS=4 "$gen" "$model" "$prompt" 1 0 2>/dev/null |
-  grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)
-if [ -n "$t4" ]; then
-  # tok/s for a single token run is close to the inverse of time to first token
-  ms=$(python3 -c "print(f'{1000.0/float(\"$t4\"):.0f}')" 2>/dev/null || echo 0)
+t4s=$(LLM_RS_THREADS=4 "$gen" "$model" "$prompt" 1 0 2>/dev/null |
+  grep -oE 'prefill [0-9.]+ s' | head -1 | grep -oE '[0-9.]+')
+if [ -n "$t4s" ]; then
+  ms=$(python3 -c "print(f'{float('$t4s')*1000:.0f}')")
   if python3 -c "import sys; raise SystemExit(0 if float('$ms') <= float('$t4_target') else 1)"; then
-    pass "T4 first token, 128 token prompt" "~$ms ms (target $t4_target)"
+    pass "T4 first token, 129 token prompt" "$ms ms (target $t4_target)"
   else
-    fail "T4 first token, 128 token prompt" "~$ms ms (target $t4_target)"
+    fail "T4 first token, 129 token prompt" "$ms ms (target $t4_target)"
   fi
 else
-  fail "T4 first token, 128 token prompt" "no reading"
+  fail "T4 first token, 129 token prompt" "no reading"
 fi
 
 # T5: peak memory against the model size
