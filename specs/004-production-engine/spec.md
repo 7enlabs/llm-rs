@@ -380,3 +380,29 @@ where llama.cpp reaches 29 on the same box.
    the counters point at.
 2. **Fewer bytes per token.** `token_embd` is 127 MB of Q6_K, 31% of everything a token reads,
    purely to produce logits. A smaller type there buys the most per byte given up.
+
+### Prefill batching, and why it is not the fix
+
+The obvious repair for T4 is to stop running the prompt one token at a time: unpack the weights
+once and multiply them against four activations. That kernel exists now, is bit-exact against the
+single-activation path (one test), and buys **1.30x on a 37.7 MB matrix**, from 29.1 to 37.8 GB/s
+effective. Not 4x. Reading the weights once per four tokens removes the memory traffic and the
+kernel becomes **instruction bound**, which is the same wall the single-token decode hits.
+
+So the three deficits are one deficit:
+
+| Measurement | llm-rs | llama.cpp | Gap | Cause |
+|---|---|---|---|---|
+| instructions, 96 tokens, 4 threads | 32.70 G | 27.86 G | +17% | unpack cost per byte |
+| decode, 1 thread | 54.2 | 70.1 | 1.29x | same |
+| prefill 129 tokens | 1230 ms | 162 ms | 7.6x | same, plus no int8 GEMM |
+
+Nothing in the prefill rewrite, the thread pool or the memory layout moves these numbers by more
+than a few percent, and four attempts have now confirmed it. The repack, which divides the unpack
+cost by four, is the only change that touches all three at once.
+
+The determinism hash moved from `ec9f07f58a4880ed7500d93670028a21` to
+`d2f742f7054cae5e25938c281a22e61b` when the activation requantisation started rounding in AVX2
+instead of one value at a time. The first 24 generated tokens are identical, so this is one bit
+of rounding in a value that never reaches the argmax, not a change in behaviour; the two builds
+are each internally deterministic across 1 and 4 threads.
