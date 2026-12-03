@@ -15,7 +15,7 @@
 //! and `dmin`.
 
 use crate::dequant::{f16_to_f32, Q4_K_SIZE, QK_K};
-use crate::quant::{ActQ8, QK};
+use crate::quant::ActQ8;
 
 /// Activation for this kernel: int8 values, one scale per 256 values, and the sum
 /// of the int8 values per 32 value block (the min term needs those).
