@@ -120,11 +120,30 @@ trên mỗi nhóm, mục tiêu thực tế là 0,12 – 0,15 lệnh mỗi giá t
 Điều kiện để nhận: kernel mới phải qua test đối chiếu bit gần đúng (sai số tương đối ≤ 1e-4) và
 sinh văn bản giống hệt bản AVX2 ở temperature 0, trước khi bật mặc định.
 
+## Sửa lại thước đo: GB/s phải tính cả scale
+
+`q4kstream` cũ chỉ đếm byte quant. Nhưng kernel Q4_K đời cũ mang `sc` và `mn` dưới dạng f32,
+thêm 64 byte mỗi khối 256 giá trị, tức 209 MB cho cả ma trận chứ không phải 157 MB. Đếm đúng thì:
+
+| kernel | byte thật đọc | ms mỗi lượt | GB/s thật | so với trần 39,6 |
+|---|---:|---:|---:|---:|
+| Q4_K v1 (mặc định) | 209 MB | 8,1 | **25,5 – 26,1** | 65% |
+| Q4_K v2 (u8 scale) | 157 MB | 8,0 | 19,1 – 20,2 | 50% |
+
+Hai kết luận đổi ngược so với lần trước:
+
+1. Kernel không còn "một nửa trần" như em nói, mà là **65%**. Mục tiêu T3 phải đặt lại cho đúng
+   đại lượng: 30 GB/s thật, tức 76% trần.
+2. **v2 đọc ít hơn 25% mà không nhanh hơn một ms nào**, vì số lệnh mỗi giá trị của nó cao hơn.
+   Đây là chỗ đáng làm: kéo chi phí lệnh của v2 xuống bằng v1 thì 8,1 ms thành 6,1 ms, tức +25%
+   cho toàn bộ tensor Q4_K, không cần thêm byte nào.
+
 ## Điều đã thử và bị loại
 
 | Thử | Kết quả | Lý do loại |
 |---|---|---|
 | Gộp q,k,v và gate,up thành **một** thông điệp cho mỗi worker thay vì một thông điệp mỗi ma trận | trung vị 6 vòng đo xen kẽ: gộp 75,2 tok/s, không gộp 74,7 tok/s | trung tính, mà thêm 90 dòng; nhiễu của box hiện ±15% nên không phân biệt được. Gỡ |
+| Q4_K bằng AVX-512 VNNI (`vpdpbusd`, 64 giá trị mỗi lệnh, bốn accumulator độc lập) | 20,5 GB/s, y như AVX2; 1 luồng 46,3 tok/s | số lệnh giảm thật nhưng thời gian không đổi: kernel đã chạm giới hạn đọc bộ nhớ ở 26 GB/s thật, không phải giới hạn phát lệnh. Gỡ, ghi lại để không ai thử lần ba |
 | Nhiễu đo: cùng một binary, cùng tham số, sáu lần chạy cho 62,9 – 87,9 tok/s | | từ nay mọi tuyên bố về kernel phải ≥ 20 lần lặp xen kẽ, hoặc chạy qua `nohup` trên box rảnh |
 
 | Thử | Kết quả | Lý do loại |
