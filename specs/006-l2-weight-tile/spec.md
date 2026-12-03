@@ -265,3 +265,28 @@ workers to four: the workers are not the bottleneck, the queue in front of them 
 
 The other 66.9 ms outside `mm_batch` is the second target: attention is only 1.3 ms of instrumented
 time, so most of it is rmsnorm, quantise, requantise and the per layer `Vec` allocation churn.
+
+## Correction, same session: the 105 ms is the kernel, not the queue
+
+I wrote above that 105 ms over 7616 jobs is 13.8 microseconds of dispatch per job. **That arithmetic
+was wrong** and the conclusion that followed from it was wrong with it. Read the pool code: a job
+already carries all four activations for one row chunk (`Kind::Q4KV2x4`), so the 7616 jobs are
+1904 matmuls times four row chunks, not one job per activation. And 105 ms is exactly what the
+kernel costs:
+
+    3563 MB in 150.9 ms = 23.6 GB/s through mm_batch
+
+with the two kernels measuring 35.4 GB/s (Q4_K v2) and 9.4 GB/s (Q6_K) on their own. A mix that is
+mostly Q4_K in bytes but mostly Q6_K in time lands on 23.6 GB/s. There is no queue in there. The
+`MATMUL` counter simply does not cover the worker threads, so the kernel time shows up as the gap
+between `mm_batch` and `matmul` instead of inside it.
+
+The lesson to keep: **a gap between a wrapper and its counters is not automatically overhead.** I
+had a story that fit the arithmetic and published it before checking whether the job granularity
+matched the claim. The four lines of `gemm_batch` would have shown it.
+
+So the target list goes back to what the numbers said before I invented the queue:
+
+1. **Q6_K at 9.4 GB/s against 35.4 for Q4_K v2.** About a fifth of the bytes and well over half the
+   matmul time. This is the one kernel that would move prefill by a factor.
+2. **67 ms outside `mm_batch`**, per layer norms, quantise, requantise and allocation churn.
