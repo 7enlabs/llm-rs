@@ -15,3 +15,4 @@
 
 Task 7 is the only one that decides the spec. Tasks 1 to 6 can all be green and the feature
 still gets reverted if 7 fails; that is the point of writing FR-005 before the code.
+| 7 (REJECTED) | Claim rows from an `AtomicUsize` inside the job, caller works too | FR-001 | measured 32.4 / 32.7 tok/s against 39.9 / 39.5 for the static split on the same box, reverted |
