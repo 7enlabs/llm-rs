@@ -179,6 +179,107 @@ pub fn row4(p: &PackedQ6KV2, r: usize, acts: &[&ActQ8K]) -> [f32; 4] {
     acc
 }
 
+/// Four activations over one row, vectorised.
+///
+/// The scalar batch kernel unpacked a block once but did the arithmetic four times in scalar, which
+/// lost to four AVX2 passes. Here the unpack (`g0..g3`) and the per-group scale vector are computed
+/// once per 32 values and reused for all four activations, so both savings apply at once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn row4_avx2(
+    ql0: *const u8,
+    qh0: *const u8,
+    si0: *const i8,
+    d0: *const f32,
+    bpr: usize,
+    r: usize,
+    aq: &[*const i8],
+    ad: &[*const f32],
+    out: &mut [f32; 4],
+) {
+    use std::arch::x86_64::*;
+    let n = aq.len().min(4);
+    let m0f = _mm256_set1_epi8(0x0f);
+    let m03 = _mm256_set1_epi8(0x03);
+    let c32 = _mm256_set1_epi8(32);
+    let mut acc = [_mm256_setzero_ps(); 4];
+
+    let row = r * bpr;
+    for b in 0..bpr {
+        let lp = ql0.add((row + b) * 128);
+        let hp = qh0.add((row + b) * 64);
+        let sp = si0.add((row + b) * 16);
+        let db = *d0.add(row + b);
+        let mut iacc = [_mm256_setzero_si256(); 4];
+
+        for chunk in 0..2 {
+            let qa = _mm256_loadu_si256(lp.add(chunk * 64) as *const __m256i);
+            let qb = _mm256_loadu_si256(lp.add(chunk * 64 + 32) as *const __m256i);
+            let h = _mm256_loadu_si256(hp.add(chunk * 32) as *const __m256i);
+
+            let lo_a = _mm256_and_si256(qa, m0f);
+            let lo_b = _mm256_and_si256(qb, m0f);
+            let hi_a = _mm256_and_si256(_mm256_srli_epi16(qa, 4), m0f);
+            let hi_b = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m0f);
+
+            let g0 = _mm256_sub_epi8(
+                _mm256_or_si256(lo_a, _mm256_slli_epi16(_mm256_and_si256(h, m03), 4)),
+                c32,
+            );
+            let g1 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    lo_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), m03), 4),
+                ),
+                c32,
+            );
+            let g2 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_a,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), m03), 4),
+                ),
+                c32,
+            );
+            let g3 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m03), 4),
+                ),
+                c32,
+            );
+
+            let sb = chunk * 8;
+            for (gi, gv) in [g0, g1, g2, g3].into_iter().enumerate() {
+                let qv = _mm256_sign_epi8(gv, gv);
+                let s0 = _mm256_set1_epi16(*sp.add(sb + gi * 2) as i16);
+                let s1 = _mm256_set1_epi16(*sp.add(sb + gi * 2 + 1) as i16);
+                let sv = _mm256_blend_epi32(s0, s1, 0b1111_0000);
+                let off = chunk * 128 + gi * 32;
+                for j in 0..n {
+                    let av = _mm256_loadu_si256(aq[j].add(b * 256 + off) as *const __m256i);
+                    let av = _mm256_sign_epi8(av, gv);
+                    let sums = _mm256_maddubs_epi16(qv, av);
+                    iacc[j] = _mm256_add_epi32(iacc[j], _mm256_madd_epi16(sums, sv));
+                }
+            }
+        }
+
+        for j in 0..n {
+            let factor = _mm256_set1_ps(db * *ad[j].add(b));
+            acc[j] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc[j]), acc[j]);
+        }
+    }
+
+    for j in 0..n {
+        let lo = _mm256_castps256_ps128(acc[j]);
+        let hi = _mm256_extractf128_ps(acc[j], 1);
+        let q = _mm_add_ps(lo, hi);
+        let q = _mm_hadd_ps(q, q);
+        let q = _mm_hadd_ps(q, q);
+        out[j] = _mm_cvtss_f32(q);
+    }
+}
+
 /// One row for up to four activations, from raw pointers.
 ///
 /// The pool hands out pointers rather than a `PackedQ6KV2` (that type owns its buffers), so the
@@ -194,6 +295,13 @@ pub unsafe fn row4_ptrs(
     ad: &[*const f32],
     out: &mut [f32; 4],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            row4_avx2(ql, qh, si, d, bpr, r, aq, ad, out);
+            return;
+        }
+    }
     let n = aq.len().min(4);
     let mut acc = [0f32; 4];
     for b in 0..bpr {

@@ -368,9 +368,17 @@ and then does the arithmetic in **scalar**, so four activations cost four scalar
 the path it replaced ran one `row_avx2` per activation, which finishes each row in a fraction of
 that. Reading the weights four times was cheaper than computing with them slowly.
 
-The code stays, behind `q6-batch`, off by default, because the plumbing is right and the missing
-piece is one function: an AVX2 body for `row4`. With the flag off, prefill is back to 289-304 tok/s
-and the 49 tests pass.
+Then the AVX2 body landed (`row4_avx2`): the block unpack and the per-group scale vector are built
+once per 32 values and reused by all four activations, so the save on unpacking and the save on
+compute stack instead of cancelling. Seven runs each, median:
+
+| | mm_batch | prefill | tok/s |
+|---|---|---|---|
+| four `row_avx2` passes | 60.8 ms | 86.2 ms | 289.9 |
+| `row4_avx2` | 56.7 ms | 82.5 ms | **303.1** |
+
+Small and consistent, so the path is on by default and the feature flag is gone. Tests: 49 on
+x86_64, 47 on aarch64 under qemu (two are x86-only).
 
 The general lesson, which cost two reverted wirings: measure the thing you changed, not the counter
 that made you change it. `matmul` going down is not the engine going faster.
