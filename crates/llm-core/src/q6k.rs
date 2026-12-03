@@ -55,6 +55,10 @@ pub fn pack_q6_k(w: &[u8], rows: usize, cols: usize) -> PackedQ6K {
 
 
 /// One full row of the Q6_K product, AVX2, with the unpack inside the loop.
+///
+/// Four independent accumulators, one per 32 value group: a single `acc` made
+/// every group wait for the previous ones, and that chain cost more than the
+/// unpacking.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn row_avx2(
@@ -70,11 +74,16 @@ pub(crate) unsafe fn row_avx2(
     let m03 = _mm256_set1_epi8(0x03);
     let c32 = _mm256_set1_epi8(32);
     let ones = _mm256_set1_epi16(1);
-    let mut acc = 0f32;
+    let mut a0 = 0f32;
+    let mut a1 = 0f32;
+    let mut a2 = 0f32;
+    let mut a3 = 0f32;
+
     for b in 0..nblk {
         let lp = ql.add(b * 128);
         let hp = qh.add(b * 64);
         let sp = sc.add(b * 16);
+        let ap = aq.add(b * 256);
         for chunk in 0..2 {
             let qa = _mm256_loadu_si256(lp.add(chunk * 64) as *const __m256i);
             let qb = _mm256_loadu_si256(lp.add(chunk * 64 + 32) as *const __m256i);
@@ -110,27 +119,46 @@ pub(crate) unsafe fn row_avx2(
                 ),
                 c32,
             );
-            let groups = [g0, g1, g2, g3];
-            for g in 0..4 {
-                let av = _mm256_loadu_si256(aq.add(b * 256 + chunk * 128 + g * 32) as *const __m256i);
-                let qv = groups[g];
-                let signed_a = _mm256_sign_epi8(av, qv);
-                let abs_q = _mm256_sign_epi8(qv, qv);
-                let sums = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_q, signed_a), ones);
-                let lo128 = _mm256_castsi256_si128(sums);
-                let hi128 = _mm256_extracti128_si256(sums, 1);
-                let s0 = _mm_add_epi32(lo128, _mm_srli_si128(lo128, 8));
-                let s1 = _mm_add_epi32(hi128, _mm_srli_si128(hi128, 8));
-                let s0 = _mm_cvtsi128_si32(_mm_hadd_epi32(s0, s0));
-                let s1 = _mm_cvtsi128_si32(_mm_hadd_epi32(s1, s1));
-                let d = *ad.add(b * 8 + chunk * 4 + g);
-                acc += d
-                    * (*sp.add(chunk * 8 + g * 2) * s0 as f32
-                        + *sp.add(chunk * 8 + g * 2 + 1) * s1 as f32);
-            }
+
+            let base = ap.add(chunk * 128);
+            let sb = chunk * 8;
+            let dp = ad.add(b * 8 + chunk * 4);
+            let (x0, y0) = dot32(g0, base, ones);
+            let (x1, y1) = dot32(g1, base.add(32), ones);
+            let (x2, y2) = dot32(g2, base.add(64), ones);
+            let (x3, y3) = dot32(g3, base.add(96), ones);
+
+            a0 += *dp * (*sp.add(sb) * x0 + *sp.add(sb + 1) * y0);
+            a1 += *dp.add(1) * (*sp.add(sb + 2) * x1 + *sp.add(sb + 3) * y1);
+            a2 += *dp.add(2) * (*sp.add(sb + 4) * x2 + *sp.add(sb + 5) * y2);
+            a3 += *dp.add(3) * (*sp.add(sb + 6) * x3 + *sp.add(sb + 7) * y3);
         }
     }
-    acc
+    (a0 + a1) + (a2 + a3)
+}
+
+/// Dot of one 32 value group; returns the two 16 value halves separately
+/// because each half carries its own scale.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dot32(
+    qv: std::arch::x86_64::__m256i,
+    a: *const i8,
+    ones: std::arch::x86_64::__m256i,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let av = _mm256_loadu_si256(a as *const __m256i);
+    let signed_a = _mm256_sign_epi8(av, qv);
+    let abs_q = _mm256_sign_epi8(qv, qv);
+    let sums = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_q, signed_a), ones);
+    let lo = _mm256_castsi256_si128(sums);
+    let hi = _mm256_extracti128_si256(sums, 1);
+    let s0 = _mm_add_epi32(lo, _mm_srli_si128(lo, 8));
+    let s1 = _mm_add_epi32(hi, _mm_srli_si128(hi, 8));
+    let s0 = _mm_cvtsi128_si32(_mm_hadd_epi32(s0, s0));
+    let s1 = _mm_cvtsi128_si32(_mm_hadd_epi32(s1, s1));
+    (s0 as f32, s1 as f32)
 }
 
 /// Portable version of the same row product.

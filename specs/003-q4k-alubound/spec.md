@@ -127,4 +127,7 @@ Per layout, measured with `cargo run --release --bin kinds` on the real tensors:
 | Q6_K | 8.6 |
 
 Q6_K is 3.4x worse per weight than Q4_K and carries roughly a quarter of decode time on
-about a sixth of the bytes. That is the first place to spend instructions.
+about a sixth of the bytes. That is the first place to spend instructions. Done so far: four
+independent accumulators took it from 8.5 to 9.3 GB/s and decode from 35.9 to 37.1 tok/s; the
+rest needs 16 value granularity handled in one pass, the way ggml does, not a 16 value
+horizontal reduce per group.
