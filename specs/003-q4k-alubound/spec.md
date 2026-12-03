@@ -103,3 +103,28 @@ that decision, not a substitute for it.
 ## Out of scope
 
 Quantisation changes that alter weights, speculative decoding, batching.
+
+## Where the instructions actually go
+
+`perf stat` on 400 tokens, one thread, same box, same model:
+
+| | llm-rs | llama.cpp | ratio |
+|---|---:|---:|---:|
+| cycles | 58.67e9 | 30.44e9 | 1.93x |
+| instructions | 256.6e9 | 111.0e9 | 2.31x |
+| IPC | 4.37 | 3.65 | 0.84x |
+
+So the engine is not starved for parallelism, it simply executes **2.3x more instructions
+per token**: about 1.07 instructions per weight against 0.46. Cache misses per token are
+close (528k against 361k), so this is an instruction count problem, not a memory one.
+
+Per layout, measured with `cargo run --release --bin kinds` on the real tensors:
+
+| layout | GB/s |
+|---|---:|
+| Q4_K | 20.2 |
+| Q8_0 four rows | 17.0 |
+| Q6_K | 8.6 |
+
+Q6_K is 3.4x worse per weight than Q4_K and carries roughly a quarter of decode time on
+about a sixth of the bytes. That is the first place to spend instructions.
