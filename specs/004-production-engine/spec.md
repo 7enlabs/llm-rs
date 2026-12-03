@@ -7,9 +7,19 @@ bằng một script, không phải ý kiến.
 ## Vì sao phải đặt trần cao
 
 Nếu chỉ cần "chạy đúng" thì bản tham chiếu hiện tại đã đủ. Giá trị của engine nằm ở chỗ nó
-chạm được trần phần cứng ở mức mà người dùng không phải chờ. Trần đo được trên box này là
-**32,6 GB/s** một luồng (`scripts/stream_bw.c`, 400 MB). Mọi mục tiêu hiệu năng bên dưới suy ra
-từ con số đó, không phải từ cảm giác.
+chạm được trần phần cứng ở mức mà người dùng không phải chờ.
+
+Trần thật, đo bằng `scripts/stream_bw_mt.c` (mỗi luồng quét 400 MB, bước 64 byte):
+
+| số luồng | tổng |
+|---|---|
+| 1 | **39,6 GB/s** |
+| 2 | 80,2 GB/s |
+| 4 | **152,5 GB/s** |
+
+Con số 32,6 GB/s ghi ở spec 003 là của phép đo cũ, bước nhảy 16 float, đọc chưa tối ưu. Trần đúng
+là 39,6 một luồng. Nghĩa là kernel đang ở 20,5 GB/s mới là **52% trần**, và bốn luồng đang chạy
+33 GB/s tổng, tức **22% trần tổng**: chỗ để tăng còn nhiều, không phải máy hết sức.
 
 ## Mục tiêu, đo trên Qwen3-0.6B Q4_K_M, box zhermes-work
 
@@ -17,7 +27,7 @@ từ con số đó, không phải từ cảm giác.
 |---|---|---|---|
 | T1 | Tốc độ sinh, 1 luồng | ≥ **60** tok/s | 45,3 |
 | T2 | Tốc độ sinh, 4 luồng | ≥ **105** tok/s | 73,9 |
-| T3 | Băng thông stream của kernel | ≥ **26 GB/s** (80% trần) | 19,7 – 21,9 |
+| T3 | Băng thông stream của kernel | ≥ **30 GB/s** (76% trần 39,6) | 19,5 – 21,3 |
 | T4 | Token đầu tiên, prompt 128 token, 4 luồng | ≤ **200** ms | chưa đo |
 | T5 | Bộ nhớ đỉnh | ≤ (model packed + KV cho ctx đang dùng) × 1,25 | đạt 0,41× |
 | T6 | Tất định | 5 lần chạy temp 0 ra cùng một chuỗi, và 1 luồng = 4 luồng | đạt |
@@ -60,7 +70,7 @@ tensor theo dòng.
 |---|---|---|---|
 | T1 | 42,3 tok/s | 60 | trượt, thiếu 30% |
 | T2 | 64,4 tok/s | 105 | trượt, thiếu 39% |
-| T3 | 20,9 – 21,3 GB/s | 26 | trượt, kernel còn 2/3 trần |
+| T3 | 19,5 – 21,3 GB/s | 30 | trượt, kernel mới đạt 52% trần |
 | T4 | ~21 ms | 200 | đạt |
 | T5 | 1,43x | 1,25x | trượt: lúc nạp còn giữ cả khối raw và bản packed của tensor lớn nhất |
 | T6 | 1 luồng = 4 luồng | phải giống | đạt, văn bản trùng khít; lần đầu cổng báo trượt vì băm cả dòng "loaded in 0.3 s" và dòng "threads:" |
@@ -68,9 +78,11 @@ tensor theo dòng.
 
 Ba nguyên nhân, xếp theo số tok/s lấy lại được:
 
-1. **Kernel còn 2/3 trần băng thông.** Q6_K 21,3 và Q4_K 20,9 so với trần 32,6 GB/s. Đây là chỗ
-   lớn nhất: 390 MB mỗi token chia cho 32,6 GB/s là 12 ms, chia cho 21 GB/s là 18,6 ms. Ăn hết
-   chỗ này là lên khoảng 66 tok/s một luồng.
+1. **Kernel mới đạt một nửa trần băng thông.** Q6_K 21,3 và Q4_K 20,9 so với trần 39,6 GB/s.
+   Đây là chỗ lớn nhất: 390 MB mỗi token chia cho 39,6 GB/s là 9,8 ms, chia cho 21 GB/s là 18,6 ms.
+   Ăn hết chỗ này là lên khoảng 85 tok/s một luồng, vượt xa ngưỡng T1.
+   Nhưng bốn luồng chỉ đạt 33 GB/s tổng trên trần tổng 152 GB/s, nên phần lớn thời gian bốn luồng
+   không phải do băng thông: có chỗ giữ chân worker.
 2. **Attention chạy một luồng, 3,2 ms/token.**
 3. ~~Tổng không tất định giữa các số luồng~~: báo động sai của chính cổng, không phải lỗi engine.
    Cổng băm cả dòng thời gian nạp model và dòng số luồng. Sửa cổng thì T6 xanh, văn bản một luồng

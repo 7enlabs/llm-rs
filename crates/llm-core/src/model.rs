@@ -326,6 +326,92 @@ pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(w).map(|(a, b)| a * scale * b).collect()
 }
 
+/// Dot product of two f32 slices, vectorised. Attention spends most of its time here:
+/// 16 heads times positions times 128 values, in scalar loops.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot_avx2(a, b) };
+        }
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(x, y, acc);
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(acc);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    let mut sum = _mm_cvtss_f32(q);
+    while i < n {
+        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
+
+/// `out += w * src`, vectorised; the second half of the attention inner loop.
+#[inline]
+pub fn axpy_f32(out: &mut [f32], w: f32, src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy_avx2(out, w, src) };
+            return;
+        }
+    }
+    for (o, s) in out.iter_mut().zip(src) {
+        *o += w * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2(out: &mut [f32], w: f32, src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(src.len());
+    let wv = _mm256_set1_ps(w);
+    let mut i = 0;
+    while i + 8 <= n {
+        let o = _mm256_loadu_ps(out.as_ptr().add(i));
+        let s = _mm256_loadu_ps(src.as_ptr().add(i));
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_fmadd_ps(wv, s, o));
+        i += 8;
+    }
+    while i < n {
+        *out.get_unchecked_mut(i) += w * *src.get_unchecked(i);
+        i += 1;
+    }
+}
+
+/// Same as [`rmsnorm`] but writes into `out`, so the per token path can reuse one
+/// buffer instead of allocating per head per layer.
+pub fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let mut sum = 0f32;
+    for v in x {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    for (o, (a, b)) in out.iter_mut().zip(x.iter().zip(w)) {
+        *o = a * scale * b;
+    }
+}
+
 #[inline]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
@@ -586,6 +672,10 @@ impl Model {
             out
         }
         let mut x = self.tok_embd.row(token as usize);
+        // Reused across heads and layers: the per token path should not allocate.
+        let mut head_buf = vec![0f32; c.head_dim];
+        let mut attn = vec![0f32; q_dim];
+        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
 
         for (li, layer) in self.layers.iter().enumerate() {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
@@ -607,15 +697,15 @@ impl Model {
             for hh in 0..c.n_head {
                 let s = hh * c.head_dim;
                 let head = &mut q[s..s + c.head_dim];
-                let normed = rmsnorm(head, &layer.q_norm, c.eps);
-                head.copy_from_slice(&normed);
+                rmsnorm_into(head, &layer.q_norm, c.eps, &mut head_buf);
+                head.copy_from_slice(&head_buf);
                 rope(head, pos, c.rope_base);
             }
             for hh in 0..c.n_head_kv {
                 let s = hh * c.head_dim;
                 let head = &mut k[s..s + c.head_dim];
-                let normed = rmsnorm(head, &layer.k_norm, c.eps);
-                head.copy_from_slice(&normed);
+                rmsnorm_into(head, &layer.k_norm, c.eps, &mut head_buf);
+                head.copy_from_slice(&head_buf);
                 rope(head, pos, c.rope_base);
             }
 
@@ -628,26 +718,24 @@ impl Model {
             }
 
             let group = c.n_head / c.n_head_kv;
-            let mut attn = vec![0f32; q_dim];
-            let mut scores = vec![0f32; pos + 1];
+            attn.iter_mut().for_each(|v| *v = 0.0);
+            if scores.len() < pos + 1 {
+                scores.resize(pos + 1, 0.0);
+            }
             for hh in 0..c.n_head {
                 let kvh = hh / group;
+                let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
+                let inv = 1.0 / (c.head_dim as f32).sqrt();
                 for t in 0..=pos {
                     let kb = li * kv.ctx * kv_dim + t * kv_dim + kvh * c.head_dim;
-                    let mut s = 0f32;
-                    for d in 0..c.head_dim {
-                        s += q[hh * c.head_dim + d] * kv.k[kb + d];
-                    }
-                    scores[t] = s / (c.head_dim as f32).sqrt();
+                    scores[t] = dot_f32(qh, &kv.k[kb..kb + c.head_dim]) * inv;
                 }
-                softmax_inplace(&mut scores);
+                softmax_inplace(&mut scores[..pos + 1]);
                 let out = &mut attn[hh * c.head_dim..(hh + 1) * c.head_dim];
                 for t in 0..=pos {
                     let w = scores[t];
                     let vb = li * kv.ctx * kv_dim + t * kv_dim + kvh * c.head_dim;
-                    for d in 0..c.head_dim {
-                        out[d] += w * kv.v[vb + d];
-                    }
+                    axpy_f32(out, w, &kv.v[vb..vb + c.head_dim]);
                 }
             }
 
