@@ -13,9 +13,6 @@ use std::time::Instant;
 
 const QK: usize = 256;
 
-/// Layout the packer produces: per 256 values, d(2) dmin(2) sc(8 x i16 = 16) codes(128) = 148.
-const BLK: usize = 148;
-
 #[target_feature(enable = "avx2,fma")]
 unsafe fn base(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     let m4 = _mm256_set1_epi8(0x0f);

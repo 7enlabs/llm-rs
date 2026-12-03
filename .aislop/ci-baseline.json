@@ -9,13 +9,6 @@
       "count": 1
     },
     {
-      "rule": "clippy/dead_code",
-      "engine": "lint",
-      "file": "crates/llm-bench/src/bin/kernel_probe.rs",
-      "fingerprint": "9d126308131f38ec",
-      "count": 1
-    },
-    {
       "rule": "complexity/function-too-long",
       "engine": "code-quality",
       "file": "crates/llm-bench/src/bin/llm-gen.rs",
