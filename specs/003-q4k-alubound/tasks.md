@@ -21,3 +21,5 @@ the next spec.
 | 11 | Measure bandwidth and decode on the work box | FR-001, FR-002 | at least 23 GB/s and at least 43 tok/s, spreads under 20% |
 | 12 (done) | Vectorise the float application: keep partial products in f32 lanes, apply the min term once after the reduction | FR-001, FR-003 | `cargo test vec_path_close_to_scalar_path` (within 1e-4) and Q4_K_M 35.4 vs 33.1 tok/s on the work box |
 | 10 (REJECTED) | Lane kernel: eight accumulators alive for the whole row, one horizontal reduction per row, integer scales with a q8_K activation | FR-001 | 1.74x faster in isolation (16.7 -> 29.0 GB/s on `blk.0.ffn_gate`, warm) but 36.1 vs 36.3 tok/s in the model and 50.8 vs 70.4 at four workers; removed |
+| 11 (REJECTED) | Eight row interleaved repack, llama.cpp's `block_q4_Kx8` shape: contiguous aligned nibble groups, scales in their own f32 arrays, one activation load feeding eight rows | FR-001 | 30.3 / 30.8 / 30.6 tok/s against 35.8 / 35.6 / 35.9 for the plain layout, same build, same session; removed after two runs of the same gap |
+

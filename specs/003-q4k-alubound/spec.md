@@ -2,7 +2,7 @@
 
 **Feature branch**: `003-q4k-alubound`
 **Created**: 2026-12-03
-**Status**: Not met, three attempts measured and rejected: four-row grouping (33.3 vs 33.1, noise), integer scales with a q8_K activation (35.1 vs 35.4, no gain), and a lane kernel that reduces once per row (1.74x on a warm 1.8 MB tensor, zero in the model, because decode is memory bound). What shipped is the vectorised float path: 35.8 tok/s single thread, 71.9 at four workers. Gates: FR-002 wants 43 tok/s, and llama.cpp on the same box reaches 69.3 and 114.3. The remaining lever is the block layout (repack four rows into aligned chunks, the way llama.cpp does), not the arithmetic.
+**Status**: Not met, four attempts measured and rejected (the fourth is the eight row repack: 30.5 tok/s against 35.8, so the block layout is not the lever either): four-row grouping (33.3 vs 33.1, noise), integer scales with a q8_K activation (35.1 vs 35.4, no gain), and a lane kernel that reduces once per row (1.74x on a warm 1.8 MB tensor, zero in the model, because decode is memory bound). What shipped is the vectorised float path: 35.8 tok/s single thread, 71.9 at four workers. Gates: FR-002 wants 43 tok/s, and llama.cpp on the same box reaches 69.3 and 114.3. The remaining lever is the block layout (repack four rows into aligned chunks, the way llama.cpp does), not the arithmetic.
 
 ## The measurement that motivates this
 
