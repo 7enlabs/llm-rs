@@ -32,7 +32,9 @@ int main(int argc, char** argv) {
   int threads = argc > 1 ? atoi(argv[1]) : 1;
   pthread_t th[16];
   Arg ar[16];
-  for (int i = 0; i < threads; i++) { ar[i].id = i; pthread_create(&th[i], NULL, run, &ar[i]); }
+  // gbs is written by the thread, so an older cppcheck calls the join below a read of an
+  // uninitialised value. It also protects the total if a thread ever fails to start.
+  for (int i = 0; i < threads; i++) { ar[i].id = i; ar[i].gbs = 0; pthread_create(&th[i], NULL, run, &ar[i]); }
   double total = 0;
   for (int i = 0; i < threads; i++) { pthread_join(th[i], NULL); total += ar[i].gbs; }
   printf("%d threads: %.1f GB/s total (%.1f GB/s each)\n", threads, total, total / threads);
