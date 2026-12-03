@@ -124,10 +124,16 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
     let mut q = vec![0i8; nb * QK];
     let mut d = vec![0f32; nb];
     let mut sum = vec![0i32; nb];
-    #[cfg(target_arch = "x86_64")]
-    let avx = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-    #[cfg(not(target_arch = "x86_64"))]
-    let avx = false;
+    let avx = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
 
     for b in 0..nb {
         let start = b * QK;

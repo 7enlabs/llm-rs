@@ -129,11 +129,16 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
         d[b] = scale;
         for sub in 0..8 {
             let inv = act.d[b * 8 + sub] / scale;
-            #[cfg(target_arch = "x86_64")]
-            let fast =
-                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-            #[cfg(not(target_arch = "x86_64"))]
-            let fast = false;
+            let fast = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            };
             // The vector requantiser only exists on x86, so the branch has to be compiled out
             // rather than merely never taken: otherwise the call is still resolved.
             #[cfg(target_arch = "x86_64")]
