@@ -236,6 +236,22 @@ So T1's 60 tok/s is not reachable by removing overhead alone: 60 tok/s is 16.7 m
 and the kernels already need 14.3 ms of that. Reaching 60 needs the kernels above 34 GB/s,
 which means reading fewer bytes or amortising the activation load across rows.
 
+## The in-model gap was not fragmentation
+
+The kernels run 20% below their standalone rate inside the model, and the obvious suspect was
+that 168 separate allocations defeat the prefetcher compared with one contiguous tensor.
+`cargo run --release --bin frag` builds the same bytes both ways and times a pass over each:
+
+| shape | one tensor | 168 allocations | ratio |
+|---|---:|---:|---:|
+| 148 MB, 168 × 1536×1024 | 21.9 GB/s | **24.9 GB/s** | 0.88 |
+| 99 MB, 168 × 1024×1024 | 23.2 GB/s | **24.2 GB/s** | 0.96 |
+
+Separate allocations are not slower. So the model is already running at the kernel's own rate,
+and the earlier "20% in-model overhead" was the box changing phase between runs, not the code.
+That closes the last structural hypothesis: what is left is the kernel itself, at 22–27 GB/s
+where llama.cpp reaches 29 on the same box.
+
 ## Tried and rejected
 
 | Attempt | Result | Why it was dropped |
