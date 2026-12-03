@@ -2,7 +2,7 @@
 
 **Feature branch**: `003-q4k-alubound`
 **Created**: 2026-12-03
-**Status**: Two attempts measured and rejected: four row grouping (33.3 vs 33.1, noise) and the integer-scale kernel with a q8_K activation (35.1 vs 35.4, no gain). What shipped is the vectorised float path: 35.4 tok/s, +7% over 33.1. The 43 tok/s gate is not met; the remaining lever is a table lookup kernel (option 2).
+**Status**: Three attempts measured and rejected: four row grouping, integer scales with a q8_K activation, and a lane kernel that reduces once per row (1.74x on a warm 1.8 MB tensor, zero in the model, so the model path is not ALU bound). What shipped is the vectorised float path: 35.4 tok/s single thread, 71.9 at four workers. The gate is not met; the next lever is the block layout, not the arithmetic.: four row grouping (33.3 vs 33.1, noise) and the integer-scale kernel with a q8_K activation (35.1 vs 35.4, no gain). What shipped is the vectorised float path: 35.4 tok/s, +7% over 33.1. The 43 tok/s gate is not met; the remaining lever is a table lookup kernel (option 2).
 
 ## The measurement that motivates this
 
