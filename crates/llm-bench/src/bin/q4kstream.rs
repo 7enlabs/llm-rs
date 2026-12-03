@@ -63,12 +63,20 @@ fn main() {
         }
         let dt2 = t1.elapsed().as_secs_f64();
 
+        // What the kernel actually reads: weights plus the per block scales it needs.
+        // Counting only the quant bytes overstates the headroom: v1 carries sc and mn as
+        // f32 (64 B per block on top of 128 B of quants), v2 as u8 (16 B).
+        let blocks = (rows_total * cols / 256) as f64;
+        let bytes1 = blocks * (128.0 + 32.0 + 32.0);
+        let bytes2 = blocks * (128.0 + 8.0 + 8.0);
         println!(
-            "round {round}: v1 {:6.1} GB/s   v2 {:6.1} GB/s   ({:.1} ms vs {:.1} ms per pass)",
-            mb * 1e-3 * repeats as f64 / dt1,
-            mb * 1e-3 * repeats as f64 / dt2,
+            "round {round}: v1 {:6.1} GB/s real   v2 {:6.1} GB/s real   ({:.1} ms vs {:.1} ms per pass, {:.0} MB vs {:.0} MB read)",
+            bytes1 * 1e-9 * repeats as f64 / dt1,
+            bytes2 * 1e-9 * repeats as f64 / dt2,
             dt1 * 1000.0 / repeats as f64,
-            dt2 * 1000.0 / repeats as f64
+            dt2 * 1000.0 / repeats as f64,
+            bytes1 / 1e6,
+            bytes2 / 1e6
         );
         std::hint::black_box(sink);
     }
