@@ -181,7 +181,7 @@ dependency free, with `vcvtph2ps`/`vcvtps2ph` on the read path when the CPU has 
 
 | one token, 192 positions | f32 cache | f16 cache |
 |---|---:|---:|
-| attention | 2.70 ms | **1.75 ms** |
+| attention | 2.70 ms | **1.69 ms** |
 | KV bytes | 44 MB | 22 MB |
 
 Output text changes with the cache format (it is a different rounding, not a different model),
@@ -198,7 +198,7 @@ earlier was the file on disk, not the read traffic), and the split is:
 |---|---:|---:|
 | Q4_K v2 matrices | 9.34 | 51% |
 | Q6_K v2 matrices (127 MB of it is `token_embd` for logits) | 7.41 | 40% |
-| attention (f16 cache, four positions per pass) | 1.75 | 9% |
+| attention (f16 cache, eight positions per pass) | 1.69 | 9% |
 
 That is 420 MB in 18.4 ms, or **22.8 GB/s end to end** against 26–29 GB/s for the same
 kernels run standalone. The logits matrix alone measures 5.2 ms (24.4 GB/s), and running it
@@ -238,6 +238,16 @@ row loop.
 So T1's 60 tok/s is not reachable by removing overhead alone: 60 tok/s is 16.7 ms per token,
 and the kernels already need 14.3 ms of that. Reaching 60 needs the kernels above 34 GB/s,
 which means reading fewer bytes or amortising the activation load across rows.
+
+## Quantisation was 2% of a single thread, and it was scalar
+
+`perf` put `roundf` at 1.4% of the run on its own, with `quantize` at 1.6% and `requantize` at
+1.2%: 168 matrices a token, each quantising a 1024-value activation with a scalar loop calling
+`round()`. Both loops are now AVX2, rounding by adding the signed half and truncating, which is
+the same result without the call. They had to keep dividing rather than multiplying by a
+reciprocal: one unit in the last bit flips a quantised value, and the generated text changed
+when the first version did that. The determinism hash `ec9f07f5…` is identical before and after,
+so this is speed with no change in output.
 
 ## The in-model gap was not fragmentation
 
