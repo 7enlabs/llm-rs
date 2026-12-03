@@ -36,9 +36,9 @@ jobs:
       - name: it builds and runs for aarch64
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           rustup target add aarch64-unknown-linux-gnu
-          printf '#!/bin/sh\nQEMU_LD_PREFIX=/usr/aarch64-linux-gnu exec /usr/bin/qemu-aarch64-static "$@"\n' > /tmp/qemu-a64
+          printf '#!/bin/sh\nQEMU_LD_PREFIX=/usr/aarch64-linux-gnu exec /usr/bin/qemu-aarch64 "$@"\n' > /tmp/qemu-a64
           chmod +x /tmp/qemu-a64
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/qemu-a64 \
