@@ -33,6 +33,36 @@ impl PackedQ6KV2 {
     }
 }
 
+/// Same as [`pack`] but pulls the tensor one row at a time, so a 127 MB tensor
+/// costs 127 MB of packed data and one row of scratch instead of two copies.
+pub fn pack_stream<R: std::io::Read>(
+    r: &mut R,
+    rows: usize,
+    cols: usize,
+) -> std::io::Result<PackedQ6KV2> {
+    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    let bpr = cols / QK_K;
+    let n = rows * bpr;
+    let mut ql = Vec::with_capacity(n * 128);
+    let mut qh = Vec::with_capacity(n * 64);
+    let mut si = Vec::with_capacity(n * 16);
+    let mut d = Vec::with_capacity(n);
+    let mut row = vec![0u8; bpr * Q6_K_SIZE];
+    for _ in 0..rows {
+        r.read_exact(&mut row)?;
+        for b in 0..bpr {
+            let off = b * Q6_K_SIZE;
+            ql.extend_from_slice(&row[off..off + 128]);
+            qh.extend_from_slice(&row[off + 128..off + 192]);
+            for j in 0..16 {
+                si.push(row[off + 192 + j] as i8);
+            }
+            d.push(f16_to_f32(u16::from_le_bytes([row[off + 208], row[off + 209]])));
+        }
+    }
+    Ok(PackedQ6KV2 { ql, qh, si, d, rows, cols })
+}
+
 pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ6KV2 {
     assert!(cols % QK_K == 0, "cols must be a multiple of 256");
     let bpr = cols / QK_K;
@@ -321,6 +351,19 @@ mod tests {
             worst = worst.max((u - v).abs() / u.abs().max(1.0));
         }
         assert!(worst < 5e-3, "worst relative difference: {worst:e}");
+    }
+
+    #[test]
+    fn streaming_pack_equals_the_slice_pack() {
+        let (rows, cols) = (3usize, 512usize);
+        let w = synthetic(rows, cols);
+        let a = pack(&w, rows, cols);
+        let mut cursor = std::io::Cursor::new(w);
+        let b = pack_stream(&mut cursor, rows, cols).expect("stream");
+        assert_eq!(a.ql, b.ql);
+        assert_eq!(a.qh, b.qh);
+        assert_eq!(a.si, b.si);
+        assert_eq!(a.d, b.d);
     }
 
     #[test]

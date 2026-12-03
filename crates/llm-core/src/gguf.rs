@@ -210,6 +210,17 @@ impl Gguf {
     }
 
     /// Read raw bytes of one tensor into memory.
+    /// Reader positioned at the first byte of a tensor, buffered, for callers that
+    /// convert row by row instead of holding the whole tensor twice.
+    pub fn tensor_reader(&self, path: &str, name: &str) -> io::Result<io::BufReader<File>> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}")))?;
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::Start(self.data_start + t.offset))?;
+        Ok(io::BufReader::with_capacity(1 << 20, f))
+    }
+
     pub fn read_tensor(&self, path: &str, name: &str) -> io::Result<Vec<u8>> {
         let t = self
             .tensor(name)
