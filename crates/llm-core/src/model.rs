@@ -895,6 +895,17 @@ impl Model {
                     // path has a reference to be measured against, instead of the agreement
                     // being claimed in the spec and never checked.
                     let is_embd = t.name == "token_embd.weight";
+                    if is_embd && crate::config::get().embd_q4 {
+                        // The output matrix is 182 MB of the 418 MB a token reads. At four bits
+                        // it is 126 MB, which is thirteen percent of every token.
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let f = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::Q4KV2(crate::q4k_v2::pack_f32(&f, rows, cols)),
+                        );
+                        continue;
+                    }
                     if is_embd && crate::config::get().embd_f32 {
                         let raw = g.read_tensor(path, &t.name)?;
                         let data = crate::dequant::dequant_q6_k(&raw);

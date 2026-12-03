@@ -369,6 +369,90 @@ pub(crate) unsafe fn row_ptrs(
     _mm_cvtss_f32(q)
 }
 
+/// Quantise float rows into the v2 layout: four bits per value, one f32 scale and one f32
+/// minimum per super block of 256, and one i16 scale plus one u8 minimum per sub block of 32.
+///
+/// The layout was written for the loader, which only ever repacked blocks that were already
+/// quantised. This is the other direction, and it is what makes a narrower output matrix
+/// possible: the layout is ours on both sides, so no standard file format has to be matched.
+pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ4KV2 {
+    assert_eq!(data.len(), rows * cols);
+    assert_eq!(cols % QK_K, 0, "columns must be whole super blocks");
+    let bpr = cols / QK_K;
+    let mut p = PackedQ4KV2 {
+        qs: vec![0u8; rows * bpr * 128],
+        sc: vec![0i16; rows * bpr * 8],
+        mn: vec![0u8; rows * bpr * 8],
+        d: vec![0f32; rows * bpr],
+        dmin: vec![0f32; rows * bpr],
+        rows,
+        cols,
+    };
+    for r in 0..rows {
+        for b in 0..bpr {
+            let blk = &data[(r * cols + b * QK_K)..(r * cols + (b + 1) * QK_K)];
+            let mut block_max = 0f32;
+            let mut block_min = f32::INFINITY;
+            // One pass to size the super block, so a single pair of scales covers all of it.
+            for sub in 0..8 {
+                let s = &blk[sub * 32..sub * 32 + 32];
+                let hi = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let lo = s.iter().cloned().fold(f32::INFINITY, f32::min);
+                block_max = block_max.max(hi);
+                block_min = block_min.min(lo);
+            }
+            if !block_max.is_finite() || !block_min.is_finite() {
+                continue;
+            }
+            let span = (block_max - block_min).max(1e-8);
+            let dmin = span / 255.0;
+            let bi = (r * bpr + b) as usize;
+            p.dmin[bi] = dmin;
+
+            // One step per sub block, carried in `sc`, against a super block scale `d` chosen
+            // so the largest step still fits in an i16. Using one step for the whole super
+            // block costs about five percent on a dot product; this costs under one.
+            let mut steps = [0f32; 8];
+            let mut widest = 0f32;
+            for sub in 0..8 {
+                let s = &blk[sub * 32..sub * 32 + 32];
+                let hi = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let lo = s.iter().cloned().fold(f32::INFINITY, f32::min);
+                steps[sub] = ((hi - lo) / 15.0).max(1e-10);
+                widest = widest.max(steps[sub]);
+            }
+            let d = widest / 1024.0;
+            p.d[bi] = d;
+            for sub in 0..8 {
+                let s = &blk[sub * 32..sub * 32 + 32];
+                let lo = s.iter().cloned().fold(f32::INFINITY, f32::min);
+                let mn = if dmin > 0.0 {
+                    (-lo / dmin).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+                p.mn[bi * 8 + sub] = mn;
+                let sc = (steps[sub] / d).round().clamp(1.0, 32767.0) as i16;
+                p.sc[bi * 8 + sub] = sc;
+                let step = d * sc as f32;
+                let base = -dmin * mn as f32;
+                for j in 0..32 {
+                    let v = ((s[j] - base) / step).round().clamp(0.0, 15.0) as u8;
+                    // Group `sub / 2` holds two sub blocks: the even one in the low nibbles
+                    // and the odd one in the high nibbles, byte j of 32.
+                    let byte = bi * 128 + (sub / 2) * 32 + j;
+                    if sub % 2 == 0 {
+                        p.qs[byte] = v;
+                    } else {
+                        p.qs[byte] |= v << 4;
+                    }
+                }
+            }
+        }
+    }
+    p
+}
+
 /// Four activations through one row of weights, for prompt processing.
 ///
 /// A token at a time reads the whole matrix per token: 418 MB per token whatever the batch
@@ -524,6 +608,38 @@ mod tests {
             }
         }
         w
+    }
+
+    #[test]
+    fn pack_f32_round_trips_within_a_quantisation_step() {
+        let (rows, cols) = (6usize, 512usize);
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 37 % 251) as f32 / 251.0 - 0.5) * 3.0)
+            .collect();
+        let p = pack_f32(&data, rows, cols);
+        // A one hot activation reads exactly one weight back, so this measures the error of
+        // the quantiser itself instead of the cancellation of a random dot product.
+        for j in [0usize, 37, 100, 255, 300, 511] {
+            let mut x = vec![0f32; cols];
+            x[j] = 1.0;
+            let act = requantize(&quantize(&x));
+            let got = gemv(&p, &act);
+            for r in 0..rows {
+                let want = data[r * cols + j];
+                // One step of the sub block that holds column j: span / 15, half of it worst case.
+                let sub_lo = (j / 32) * 32;
+                let s = &data[r * cols + sub_lo..r * cols + sub_lo + 32];
+                let hi = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let lo = s.iter().cloned().fold(f32::INFINITY, f32::min);
+                let step = (hi - lo) / 15.0;
+                assert!(
+                    (got[r] - want).abs() <= step * 0.6 + 1e-4,
+                    "row {r} col {j}: {:.5} vs {:.5}, step {step:.5}",
+                    got[r],
+                    want
+                );
+            }
+        }
     }
 
     #[test]

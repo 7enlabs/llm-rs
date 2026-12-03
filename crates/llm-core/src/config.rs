@@ -24,6 +24,8 @@ pub struct Config {
     pub phase: bool,
     /// `LLM_RS_EMBD_KIND=f32`: dequantise the output matrix, for the quality reference.
     pub embd_f32: bool,
+    /// `LLM_RS_EMBD_KIND=q4`: requantise the output matrix to four bits per value.
+    pub embd_q4: bool,
     /// `LLM_RS_LOGITS_TWICE`: run the output matrix twice, to separate cold-start from slow.
     pub logits_twice: bool,
     /// `LLM_RS_MEM`: print peak RSS.
@@ -49,6 +51,7 @@ fn read() -> Config {
         q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
         phase: std::env::var("LLM_RS_PHASE").is_ok(),
         embd_f32: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("f32"),
+        embd_q4: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("q4"),
         logits_twice: std::env::var("LLM_RS_LOGITS_TWICE").is_ok(),
         mem: std::env::var("LLM_RS_MEM").is_ok(),
         // Leaked once, at startup: Config is Copy and this is the only string it carries.
