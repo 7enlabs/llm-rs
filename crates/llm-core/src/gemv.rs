@@ -74,8 +74,7 @@ pub fn gemv_q8_0(w: &[u8], act: &ActQ8, rows: usize, cols: usize) -> Vec<f32> {
             let d_w = f16_to_f32(u16::from_le_bytes([w[off], w[off + 1]]));
             let qs = &w[off + 2..off + 2 + BLOCK];
             // SAFETY view of the byte slice as i8: identical layout.
-            let qs: &[i8] =
-                unsafe { std::slice::from_raw_parts(qs.as_ptr() as *const i8, BLOCK) };
+            let qs: &[i8] = unsafe { std::slice::from_raw_parts(qs.as_ptr() as *const i8, BLOCK) };
             let a = &act.q[b * BLOCK..b * BLOCK + BLOCK];
             let sum = dot_block(qs, a);
             acc += d_w * act.d[b] * sum as f32;
@@ -136,7 +135,9 @@ mod tests {
     fn lcg(seed: u64) -> impl FnMut() -> u64 {
         let mut s = seed;
         move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             s >> 33
         }
     }
@@ -180,7 +181,12 @@ mod tests {
         let want = gemv_q8_0_parallel(&w, &act, rows, cols, 4);
         assert_eq!(got.len(), rows);
         for r in 0..rows {
-            assert!((got[r] - want[r]).abs() < 1e-4, "row {r}: {} vs {}", got[r], want[r]);
+            assert!(
+                (got[r] - want[r]).abs() < 1e-4,
+                "row {r}: {} vs {}",
+                got[r],
+                want[r]
+            );
         }
     }
 

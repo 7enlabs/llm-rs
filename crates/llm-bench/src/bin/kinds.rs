@@ -9,18 +9,18 @@ use std::time::Instant;
 
 use llm_core::gguf::Gguf;
 use llm_core::model::Mat;
+use llm_core::packed::pack_q8_0;
+use llm_core::packed4::pack_q8_0_x4;
 use llm_core::q4k::pack_q4_k;
 use llm_core::q4k_v2;
 use llm_core::q6k::pack_q6_k;
 use llm_core::quant::{quantize, ActQ8};
-use llm_core::packed::pack_q8_0;
-use llm_core::packed4::pack_q8_0_x4;
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: kinds <model.gguf> [repeats]");
     let repeats: usize = args.next().unwrap_or_else(|| "16".into()).parse().unwrap();
-    let repack = std::env::var("LLM_RS_NO_REPACK").is_err();
+    let repack = llm_core::config::get().repack;
 
     let g = Gguf::open(&path).expect("open gguf");
     let mut total: BTreeMap<&'static str, (f64, f64, usize)> = BTreeMap::new();
@@ -67,7 +67,7 @@ fn main() {
             sink += out[0];
         }
         let dt = t0.elapsed().as_secs_f64();
-        if std::env::var("LLM_RS_KINDS_VERBOSE").is_ok() {
+        if llm_core::config::get().kinds_verbose {
             let gbs = bytes * repeats as f64 / dt / 1e9;
             println!(
                 "  {:<28} {:<5} {:>10.1} GB/s  {:>8.2} MB  rows={} cols={}",
@@ -91,7 +91,7 @@ fn main() {
                 sink2 += out[0];
             }
             let d2 = t1.elapsed().as_secs_f64();
-            if std::env::var("LLM_RS_KINDS_VERBOSE").is_ok() {
+            if llm_core::config::get().kinds_verbose {
                 println!(
                     "  {:<28} {:<5} {:>10.1} GB/s  (integer scales)",
                     t.name,

@@ -17,8 +17,14 @@ fn main() {
     }
     let path = &args[1];
     let prompt = &args[2];
-    let n_predict: usize = args.get(3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(32);
-    let temp: f32 = args.get(4).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let n_predict: usize = args
+        .get(3)
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(32);
+    let temp: f32 = args
+        .get(4)
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
 
     let g = match Gguf::open(path) {
         Ok(g) => g,
@@ -53,7 +59,9 @@ fn main() {
     );
     println!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
 
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     // Unset means "leave the machine usable"; LLM_RS_THREADS=0 means single thread.
     let threads = llm_core::pool::workers_for(cores, llm_core::config::get().threads);
     let pool = if threads > 1 {
@@ -73,14 +81,21 @@ fn main() {
         println!("threads: 1 of {cores} logical cores");
     }
     let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
-    if std::env::var("LLM_RS_MEM").is_ok() {
+    if llm_core::config::get().mem {
         // Budget the engine itself accounts for, so a gate can judge peak RSS against it.
-        let model_mb = std::fs::metadata(path).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+        let model_mb = std::fs::metadata(path)
+            .map(|m| m.len() as f64 / 1e6)
+            .unwrap_or(0.0);
         let kv_mb = (kv.k.len() + kv.v.len()) as f64 * 4.0 / 1e6;
         println!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
     }
     let ids = tok.encode(prompt);
-    println!("prompt: {} chars -> {} tokens: {:?}", prompt.chars().count(), ids.len(), ids);
+    println!(
+        "prompt: {} chars -> {} tokens: {:?}",
+        prompt.chars().count(),
+        ids.len(),
+        ids
+    );
 
     let mut logits = Vec::new();
     let t1 = Instant::now();
@@ -91,8 +106,8 @@ fn main() {
 
     // `LLM_RS_DUMP_LOGITS=path` appends the f32 logits of every decoding step, so two builds
     // can be compared token by token instead of by eyeballing the text.
-    let dump = std::env::var("LLM_RS_DUMP_LOGITS").ok();
-    let mut dump_file = dump.as_ref().and_then(|p| std::fs::File::create(p).ok());
+    let dump = llm_core::config::get().dump_logits;
+    let mut dump_file = dump.and_then(|p| std::fs::File::create(p).ok());
     let mut dump_step = |v: &[f32], f: &mut Option<std::fs::File>| {
         use std::io::Write;
         if let Some(fh) = f {
@@ -130,8 +145,12 @@ fn main() {
     let gen_s = t2.elapsed().as_secs_f64();
 
     let text = tok.decode(&out_ids);
-    println!("\n--- output ({:.2} s, {:.1} tok/s) ---", gen_s, out_ids.len() as f64 / gen_s.max(1e-9));
-    if std::env::var("LLM_RS_PHASE").is_ok() {
+    println!(
+        "\n--- output ({:.2} s, {:.1} tok/s) ---",
+        gen_s,
+        out_ids.len() as f64 / gen_s.max(1e-9)
+    );
+    if llm_core::config::get().phase {
         println!("{}", llm_core::model::phase::dump());
     }
     println!("{text}");

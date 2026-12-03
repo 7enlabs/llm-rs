@@ -282,6 +282,23 @@ reciprocal: one unit in the last bit flips a quantised value, and the generated 
 when the first version did that. The determinism hash `ec9f07f5…` is identical before and after,
 so this is speed with no change in output.
 
+## Requirements
+
+Each requirement is one row of the table above, numbered so that a task can cite it. A
+requirement with no task is unfinished work, and `scripts/check-spec.sh` refuses the tree in
+that state.
+
+- **FR-001** decode rate, one thread: at least 54 tok/s on the reference model and box.
+- **FR-002** decode rate, four threads: at least 95 tok/s, which is where a small model on
+  four cores has to land to be usable behind a queue.
+- **FR-003** kernel streaming bandwidth: at least 60% of the read ceiling measured in the same
+  run, so the number cannot be met by a quiet machine.
+- **FR-004** first token from a 129 token prompt: at most 200 ms.
+- **FR-005** peak memory: at most 1.25x the packed model plus the KV cache in use.
+- **FR-006** determinism: one string at temperature 0, identical between one and four threads.
+- **FR-007** correctness: the test suite plus the logit error against an f32 output matrix,
+  measured rather than asserted.
+
 ## Where T1 stands, and why the floor is the floor
 
 At 96 tokens the phase counters account for 99% of the wall clock, so there is no hidden cost

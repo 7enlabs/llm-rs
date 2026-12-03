@@ -7,7 +7,10 @@ fn main() {
     let cols = 256;
     let mut w = vec![0u8; rows * (cols / 32) * Q8_0_SIZE];
     let mut s: u64 = 7;
-    let mut rnd = move || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1); s >> 33 };
+    let mut rnd = move || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        s >> 33
+    };
     for blk in 0..rows * (cols / 32) {
         let off = blk * Q8_0_SIZE;
         w[off..off + 2].copy_from_slice(&0x2c00u16.to_le_bytes());
@@ -22,6 +25,9 @@ fn main() {
     let b = llm_core::packed::gemv_fast(&p, &act);
     for i in 0..rows {
         let d = (a[i] - b[i]).abs();
-        println!("row {i}: scalar={:.9} fast={:.9} diff={:.3e}", a[i], b[i], d);
+        println!(
+            "row {i}: scalar={:.9} fast={:.9} diff={:.3e}",
+            a[i], b[i], d
+        );
     }
 }

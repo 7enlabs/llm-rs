@@ -51,7 +51,10 @@ unsafe fn requant_32_avx2(src: *const i8, dst: *mut i8, inv: f32) -> i32 {
         let bytes = _mm_loadl_epi64(src.add(k * 8) as *const __m128i);
         let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
         let v = _mm256_mul_ps(v, iv);
-        let r = _mm256_add_ps(v, _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)));
+        let r = _mm256_add_ps(
+            v,
+            _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)),
+        );
         let r = _mm256_max_ps(_mm256_min_ps(r, vmax), vmin);
         let iv32 = _mm256_cvttps_epi32(r);
         sum = _mm256_add_epi32(sum, iv32);
@@ -74,7 +77,10 @@ unsafe fn requant_32_avx2(src: *const i8, dst: *mut i8, inv: f32) -> i32 {
 
 pub fn requantize(act: &ActQ8) -> ActQ8K {
     let n = act.q.len();
-    assert!(n % QK_K == 0, "activation must be a whole number of super blocks");
+    assert!(
+        n % QK_K == 0,
+        "activation must be a whole number of super blocks"
+    );
     let nb = n / QK_K;
     let mut q = vec![0i8; n];
     let mut d = vec![0f32; nb];
@@ -85,7 +91,11 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
             let i = b * QK_K + sub * 32;
             // Absolute value: taking the max over signed bytes would report zero
             // for a block whose values all happen to be negative.
-            let peak = act.q[i..i + 32].iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+            let peak = act.q[i..i + 32]
+                .iter()
+                .map(|v| v.unsigned_abs())
+                .max()
+                .unwrap_or(0);
             let m = peak as f32 * act.d[b * 8 + sub];
             amax = amax.max(m);
         }
@@ -97,7 +107,8 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
         for sub in 0..8 {
             let inv = act.d[b * 8 + sub] / scale;
             #[cfg(target_arch = "x86_64")]
-            let fast = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+            let fast =
+                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
             #[cfg(not(target_arch = "x86_64"))]
             let fast = false;
             if fast {
@@ -111,7 +122,9 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
             }
             let mut s = 0i32;
             for j in 0..32 {
-                let v = (act.q[b * QK_K + sub * 32 + j] as f32 * inv).round().clamp(-127.0, 127.0) as i32;
+                let v = (act.q[b * QK_K + sub * 32 + j] as f32 * inv)
+                    .round()
+                    .clamp(-127.0, 127.0) as i32;
                 q[b * QK_K + sub * 32 + j] = v as i8;
                 s += v;
             }
@@ -174,7 +187,15 @@ pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ4KV2 {
         }
         qs.extend_from_slice(&w[off + 16..off + Q4_K_SIZE]);
     }
-    PackedQ4KV2 { qs, sc, mn, d, dmin, rows, cols }
+    PackedQ4KV2 {
+        qs,
+        sc,
+        mn,
+        d,
+        dmin,
+        rows,
+        cols,
+    }
 }
 
 /// Portable path, used by tests and by machines without AVX2.
@@ -191,7 +212,11 @@ pub fn row_scalar(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
             let base = qp + c * 32;
             for i in 0..32 {
                 let byte = p.qs[base + i];
-                let q = if high { (byte >> 4) as i32 } else { (byte & 0x0f) as i32 };
+                let q = if high {
+                    (byte >> 4) as i32
+                } else {
+                    (byte & 0x0f) as i32
+                };
                 dot += q * p.sc[bi * 8 + g] as i32 * act.q[b * 256 + g * 32 + i] as i32;
             }
         }
@@ -276,11 +301,9 @@ pub(crate) unsafe fn row_ptrs(
             let factor = _mm256_set1_ps(*d.add($bi) * *ad.add($b));
             acc = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps($iacc), acc);
             let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                mn.add($bi * 8) as *const __m128i,
+                mn.add($bi * 8) as *const __m128i
             )));
-            let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
-                ab.add($b * 8) as *const __m256i,
-            ));
+            let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(ab.add($b * 8) as *const __m256i));
             acc = _mm256_fnmadd_ps(
                 _mm256_set1_ps(*dmin.add($bi) * *ad.add($b)),
                 _mm256_mul_ps(mnv, sumv),
@@ -326,7 +349,6 @@ pub(crate) unsafe fn row_ptrs(
     _mm_cvtss_f32(q)
 }
 
-
 /// Four activations through one row of weights, for prompt processing.
 ///
 /// A token at a time reads the whole matrix per token: 418 MB per token whatever the batch
@@ -365,9 +387,7 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
                 iacc[k] = _mm256_add_epi32(iacc[k], _mm256_add_epi32(plo, phi));
             }
         }
-        let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            mn as *const __m128i,
-        )));
+        let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(mn as *const __m128i)));
         let dv = *d;
         let dminv = *dmin;
         for k in 0..n {
@@ -375,7 +395,7 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
             let factor = _mm256_set1_ps(dv * act.d[b]);
             acc[k] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
             let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
-                act.bsum.as_ptr().add(b * 8) as *const __m256i,
+                act.bsum.as_ptr().add(b * 8) as *const __m256i
             ));
             acc[k] = _mm256_fnmadd_ps(
                 _mm256_set1_ps(dminv * act.d[b]),
@@ -474,7 +494,9 @@ mod tests {
         let w = synthetic(rows, cols);
         let old = pack_q4_k(&w, rows, cols);
         let new = pack(&w, rows, cols);
-        let x: Vec<f32> = (0..cols).map(|i| ((i * 7 % 23) as f32 - 11.0) / 7.0).collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 7 % 23) as f32 - 11.0) / 7.0)
+            .collect();
         let act = quantize(&x);
         let actk = requantize(&act);
 

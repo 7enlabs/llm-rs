@@ -16,21 +16,47 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::dequant::QK8_0;
 use crate::model::Mat;
 use crate::packed::PackedQ8;
-use crate::dequant::QK8_0;
 use crate::quant::ActQ8;
 
 /// Which kernel a worker runs, with the pointers it needs.
 #[derive(Clone, Copy)]
 enum Kind {
-    Q8 { w: *const i8, scales: *const f32 },
+    Q8 {
+        w: *const i8,
+        scales: *const f32,
+    },
     /// Four interleaved rows per item: one claim writes four outputs.
-    Q8x4 { w: *const i8, scales: *const f32 },
-    Q4K { w: *const u8, sc: *const f32, mn: *const f32, asum: *const i32 },
-    Q6K { ql: *const u8, qh: *const u8, sc: *const f32 },
-    Q6KV2 { ql: *const u8, qh: *const u8, si: *const i8, d: *const f32 },
-    Q4KV2 { qs: *const u8, sc: *const i16, mn: *const u8, d: *const f32, dmin: *const f32 },
+    Q8x4 {
+        w: *const i8,
+        scales: *const f32,
+    },
+    Q4K {
+        w: *const u8,
+        sc: *const f32,
+        mn: *const f32,
+        asum: *const i32,
+    },
+    Q6K {
+        ql: *const u8,
+        qh: *const u8,
+        sc: *const f32,
+    },
+    Q6KV2 {
+        ql: *const u8,
+        qh: *const u8,
+        si: *const i8,
+        d: *const f32,
+    },
+    Q4KV2 {
+        qs: *const u8,
+        sc: *const i16,
+        mn: *const u8,
+        d: *const f32,
+        dmin: *const f32,
+    },
 }
 
 struct Job {
@@ -99,15 +125,7 @@ unsafe fn run_items(job: &Job) {
         _ => {
             for row in job.start..job.end {
                 *job.out.add(row) = row_of(
-                    job.kind,
-                    row,
-                    job.cols,
-                    job.bpr,
-                    job.aq,
-                    job.ad,
-                    job.wq,
-                    job.wd,
-                    job.wb,
+                    job.kind, row, job.cols, job.bpr, job.aq, job.ad, job.wq, job.wd, job.wb,
                 );
             }
         }
@@ -141,7 +159,13 @@ unsafe fn row_of(
             asum,
             bpr,
         ),
-        Kind::Q4KV2 { qs, sc, mn, d, dmin } => crate::q4k_v2::row_ptrs(
+        Kind::Q4KV2 {
+            qs,
+            sc,
+            mn,
+            d,
+            dmin,
+        } => crate::q4k_v2::row_ptrs(
             qs.add(row * bpr * 128),
             sc.add(row * bpr * 8),
             mn.add(row * bpr * 8),
@@ -172,7 +196,6 @@ unsafe fn row_of(
     }
 }
 
-
 /// How many workers to use when the caller does not say.
 ///
 /// A generation run should never take the whole machine: Windows and whatever the
@@ -190,7 +213,6 @@ pub fn auto_workers() -> usize {
     }
     (cores / 2).clamp(1, 8)
 }
-
 
 /// Worker count for a job: the polite default, or what the caller asked for, clamped so
 /// that workers plus the calling thread never exceed the logical cores (FR-001).
@@ -439,7 +461,10 @@ impl Pool {
         assert!(act.q.len() >= p.cols, "activation buffer too small");
         let bpr = p.blocks_per_row();
         self.split(
-            Kind::Q8 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
+            Kind::Q8 {
+                w: p.q.as_ptr(),
+                scales: p.scales.as_ptr(),
+            },
             p.rows,
             1,
             p.cols,
@@ -479,7 +504,10 @@ impl Pool {
     fn dispatch_mat(&self, m: &Mat, act: &ActQ8) -> (Vec<f32>, usize) {
         match m {
             Mat::Q8(p) => self.split_begin(
-                Kind::Q8 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
+                Kind::Q8 {
+                    w: p.q.as_ptr(),
+                    scales: p.scales.as_ptr(),
+                },
                 p.rows,
                 1,
                 p.cols,
@@ -502,7 +530,10 @@ impl Pool {
                 None,
             ),
             Mat::Q8x4(p) => self.split_begin(
-                Kind::Q8x4 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
+                Kind::Q8x4 {
+                    w: p.q.as_ptr(),
+                    scales: p.scales.as_ptr(),
+                },
                 p.groups(),
                 4,
                 p.cols,
@@ -511,7 +542,11 @@ impl Pool {
                 None,
             ),
             Mat::Q6K(p) => self.split_begin(
-                Kind::Q6K { ql: p.ql.as_ptr(), qh: p.qh.as_ptr(), sc: p.sc.as_ptr() },
+                Kind::Q6K {
+                    ql: p.ql.as_ptr(),
+                    qh: p.qh.as_ptr(),
+                    sc: p.sc.as_ptr(),
+                },
                 p.rows,
                 1,
                 p.cols,
@@ -595,7 +630,12 @@ mod tests {
         let two = pool.gemv(&p, &act);
         assert_eq!(one.len(), two.len());
         for i in 0..rows {
-            assert!((one[i] - two[i]).abs() < 1e-4, "row {i}: {} vs {}", one[i], two[i]);
+            assert!(
+                (one[i] - two[i]).abs() < 1e-4,
+                "row {i}: {} vs {}",
+                one[i],
+                two[i]
+            );
         }
     }
 
@@ -623,7 +663,12 @@ mod tests {
         let pool = Pool::new(2);
         let two = pool.gemv_mat(&Mat::Q4KV2(p), &act);
         for i in 0..rows {
-            assert!((one[i] - two[i]).abs() < 1e-4, "row {i}: {} vs {}", one[i], two[i]);
+            assert!(
+                (one[i] - two[i]).abs() < 1e-4,
+                "row {i}: {} vs {}",
+                one[i],
+                two[i]
+            );
         }
     }
 
@@ -649,7 +694,12 @@ mod tests {
         let pool = Pool::new(2);
         let two = pool.gemv_mat(&Mat::Q4K(p), &act);
         for i in 0..rows {
-            assert!((one[i] - two[i]).abs() < 1e-4, "row {i}: {} vs {}", one[i], two[i]);
+            assert!(
+                (one[i] - two[i]).abs() < 1e-4,
+                "row {i}: {} vs {}",
+                one[i],
+                two[i]
+            );
         }
     }
 }
@@ -702,11 +752,19 @@ mod tests_workers {
         let one = mat.gemv(&act);
         let pool = Pool::new(3);
         let pooled = pool.gemv_mat(&mat, &act);
-        assert!(pool.dispatched() > 0, "the four-row layout never reached the workers");
+        assert!(
+            pool.dispatched() > 0,
+            "the four-row layout never reached the workers"
+        );
         assert_eq!(pooled.len(), rows);
         for r in 0..rows {
             let tol = one[r].abs().max(1.0) * 1e-5;
-            assert!((one[r] - pooled[r]).abs() <= tol, "row {r}: {} vs {}", one[r], pooled[r]);
+            assert!(
+                (one[r] - pooled[r]).abs() <= tol,
+                "row {r}: {} vs {}",
+                one[r],
+                pooled[r]
+            );
         }
     }
 }

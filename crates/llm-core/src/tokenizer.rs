@@ -17,7 +17,8 @@ fn bytes_to_unicode() -> [char; 256] {
     let mut table = ['\0'; 256];
     let mut n = 0u32;
     for b in 0u32..256 {
-        let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let printable =
+            (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
         let c = if printable {
             char::from_u32(b).unwrap()
         } else {
@@ -109,7 +110,8 @@ impl Tokenizer {
                 // contractions: 's 't 're 've 'm 'll 'd
                 let rest: String = chars[i + 1..].iter().take(2).collect();
                 let low = rest.to_lowercase();
-                let len = if low.starts_with("re") || low.starts_with("ve") || low.starts_with("ll") {
+                let len = if low.starts_with("re") || low.starts_with("ve") || low.starts_with("ll")
+                {
                     3
                 } else {
                     2
@@ -122,11 +124,17 @@ impl Tokenizer {
             }
             if c.is_whitespace() {
                 let start = i;
-                while i < chars.len() && chars[i].is_whitespace() && chars[i] != '\n' && chars[i] != '\r' {
+                while i < chars.len()
+                    && chars[i].is_whitespace()
+                    && chars[i] != '\n'
+                    && chars[i] != '\r'
+                {
                     i += 1;
                 }
                 if i < chars.len() && (chars[i] == '\n' || chars[i] == '\r') {
-                    while i < chars.len() && (chars[i] == '\n' || chars[i] == '\r' || chars[i].is_whitespace()) {
+                    while i < chars.len()
+                        && (chars[i] == '\n' || chars[i] == '\r' || chars[i].is_whitespace())
+                    {
                         i += 1;
                     }
                 }
@@ -149,7 +157,10 @@ impl Tokenizer {
                         let space = prev.clone();
                         prev.clear();
                         out.pop();
-                        out.push(format!("{space}{}", chars[start..i].iter().collect::<String>()));
+                        out.push(format!(
+                            "{space}{}",
+                            chars[start..i].iter().collect::<String>()
+                        ));
                         continue;
                     }
                 }

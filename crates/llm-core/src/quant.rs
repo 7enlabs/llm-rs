@@ -24,15 +24,13 @@ impl ActQ8 {
     /// One scale per 256 values, built once and shared by every matrix that uses
     /// this activation.
     pub fn wide(&self) -> &crate::q4k_v2::ActQ8K {
-        self.wide
-            .get_or_init(|| crate::q4k_v2::requantize(self))
+        self.wide.get_or_init(|| crate::q4k_v2::requantize(self))
     }
 
     pub fn blocks(&self) -> usize {
         self.d.len()
     }
 }
-
 
 /// Quantize one block of up to 32 values to int8, exactly like the scalar path below:
 /// the scale comes from the largest absolute value, and rounding is half away from zero.
@@ -81,7 +79,10 @@ unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) -> (f32, i32)
     while i + 8 <= n {
         let v = _mm256_div_ps(_mm256_loadu_ps(x.add(i)), sv);
         // round half away from zero: add the signed half, then truncate toward zero.
-        let r = _mm256_add_ps(v, _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)));
+        let r = _mm256_add_ps(
+            v,
+            _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)),
+        );
         let r = _mm256_max_ps(_mm256_min_ps(r, vmaxv), vminv);
         let iv = _mm256_cvttps_epi32(r);
         sum = _mm256_add_epi32(sum, iv);
@@ -131,7 +132,11 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
         if avx {
             // SAFETY: start..end is inside `x` and `q`, at most one block of 32.
             let (scale, s) = unsafe {
-                quantize_block_avx2(x.as_ptr().add(start), end - start, q.as_mut_ptr().add(start))
+                quantize_block_avx2(
+                    x.as_ptr().add(start),
+                    end - start,
+                    q.as_mut_ptr().add(start),
+                )
             };
             d[b] = scale;
             sum[b] = s;
@@ -156,7 +161,12 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
             sum[b] = s;
         }
     }
-    ActQ8 { q, d, sum, wide: std::sync::OnceLock::new() }
+    ActQ8 {
+        q,
+        d,
+        sum,
+        wide: std::sync::OnceLock::new(),
+    }
 }
 
 /// Dequantize back to f32, used by tests and by fallback paths.

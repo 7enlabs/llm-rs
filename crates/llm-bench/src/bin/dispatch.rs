@@ -11,10 +11,10 @@
 
 use std::time::Instant;
 
-use llm_core::pool::Pool;
-use llm_core::quant::quantize;
 use llm_core::dequant::Q4_K_SIZE;
 use llm_core::model::Mat;
+use llm_core::pool::Pool;
+use llm_core::quant::quantize;
 
 /// Synthetic Q4_K bytes with a fixed pattern, so every size costs the same per byte.
 fn raw_q4k(rows: usize, cols: usize) -> Vec<u8> {
