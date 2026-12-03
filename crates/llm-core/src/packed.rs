@@ -138,6 +138,8 @@ pub(crate) unsafe fn row_avx2(
 /// atomic load on every row costs more than it looks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// The pool hands out raw pointers one at a time; a struct here would only wrap the same list.
+#[allow(clippy::too_many_arguments)]
 unsafe fn rows_avx2(
     q: *const i8,
     s: *const f32,

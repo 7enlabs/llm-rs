@@ -144,8 +144,8 @@ unsafe fn run_items(job: &Job) {
             let bpr = job.cols / QK8_0;
             for g in job.start..job.end {
                 let four = crate::packed4::group_raw(w, scales, job.aq, job.ad, bpr, g);
-                for lane in 0..4 {
-                    *job.out.add(g * 4 + lane) = four[lane];
+                for (lane, v) in four.iter().enumerate() {
+                    *job.out.add(g * 4 + lane) = *v;
                 }
             }
         }
@@ -193,8 +193,8 @@ unsafe fn run_items(job: &Job) {
                         &mut col,
                     );
                 }
-                for k in 0..job.n {
-                    unsafe { *job.out.add(k * job.stride + row) = col[k] }
+                for (k, v) in col[..job.n].iter().enumerate() {
+                    unsafe { *job.out.add(k * job.stride + row) = *v }
                 }
             }
         }

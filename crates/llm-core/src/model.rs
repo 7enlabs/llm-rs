@@ -440,7 +440,6 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 /// `out += w * src`, vectorised; the second half of the attention inner loop.
 #[inline]
-
 /// f32 to f16 and back, in software so the crate keeps zero dependencies. Used for the KV
 /// cache: one token reads about 44 MB of KV at 192 positions, twice the cost of storing it
 /// in half the bytes, and f16 is the normal precision for a cache like this.
@@ -682,10 +681,10 @@ unsafe fn axpy8_f16_avx2(
     let mut i = 0;
     while i + 8 <= n {
         let mut acc = _mm256_loadu_ps(out.as_ptr().add(i));
-        for lane in 0..8 {
+        for (lane, w) in wv.iter().enumerate().take(8) {
             let src = v.as_ptr().add((base + lane) * stride + i);
             let kv = _mm256_cvtph_ps(_mm_loadu_si128(src as *const __m128i));
-            acc = _mm256_fmadd_ps(wv[lane], kv, acc);
+            acc = _mm256_fmadd_ps(*w, kv, acc);
         }
         _mm256_storeu_ps(out.as_mut_ptr().add(i), acc);
         i += 8;
