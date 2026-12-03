@@ -33,6 +33,45 @@ impl ActQ8K {
 }
 
 /// Re-quantize an existing per-32 activation to one scale per 256 values.
+
+/// Requantise 32 int8 values with one scale, in the same arithmetic the scalar loop uses:
+/// multiply by `inv`, round half away from zero, clamp, and sum the result.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn requant_32_avx2(src: *const i8, dst: *mut i8, inv: f32) -> i32 {
+    use std::arch::x86_64::*;
+    let iv = _mm256_set1_ps(inv);
+    let half = _mm256_set1_ps(0.5);
+    let halfneg = _mm256_set1_ps(-0.5);
+    let zero = _mm256_setzero_ps();
+    let vmax = _mm256_set1_ps(127.0);
+    let vmin = _mm256_set1_ps(-127.0);
+    let mut sum = _mm256_setzero_si256();
+    for k in 0..4 {
+        let bytes = _mm_loadl_epi64(src.add(k * 8) as *const __m128i);
+        let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+        let v = _mm256_mul_ps(v, iv);
+        let r = _mm256_add_ps(v, _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)));
+        let r = _mm256_max_ps(_mm256_min_ps(r, vmax), vmin);
+        let iv32 = _mm256_cvttps_epi32(r);
+        sum = _mm256_add_epi32(sum, iv32);
+        let packed = _mm256_packs_epi32(iv32, iv32);
+        let packed = _mm256_packs_epi16(packed, packed);
+        let lane0 = _mm256_extract_epi32(packed, 0).to_le_bytes();
+        let lane1 = _mm256_extract_epi32(packed, 4).to_le_bytes();
+        for j in 0..4 {
+            *dst.add(k * 8 + j) = lane0[j] as i8;
+            *dst.add(k * 8 + 4 + j) = lane1[j] as i8;
+        }
+    }
+    let lo = _mm256_castsi256_si128(sum);
+    let hi = _mm256_extracti128_si256(sum, 1);
+    let s = _mm_add_epi32(lo, hi);
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    _mm_cvtsi128_si32(s)
+}
+
 pub fn requantize(act: &ActQ8) -> ActQ8K {
     let n = act.q.len();
     assert!(n % QK_K == 0, "activation must be a whole number of super blocks");
