@@ -13,6 +13,7 @@ use std::time::Instant;
 
 const QK: usize = 256;
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn base(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     let m4 = _mm256_set1_epi8(0x0f);
@@ -68,6 +69,7 @@ unsafe fn base(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     _mm_cvtss_f32(v)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn nounpack(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     let mut acc = _mm256_setzero_ps();
@@ -105,6 +107,7 @@ unsafe fn nounpack(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
 
 /// Two super-blocks per iteration, two independent accumulators: if the single chain is what
 /// stalls, this shows up as a win at the same instruction count per value.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn unroll2(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     let m4 = _mm256_set1_epi8(0x0f);
@@ -221,6 +224,7 @@ unsafe fn unroll2(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
 /// blocks. It is here to answer one question with a number: does the 512 bit form of our
 /// instruction mix, three operations per 64 values, go faster on this chip than the 256 bit
 /// form? If it does not, a full AVX-512 kernel cannot help and does not get written.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
 unsafe fn zmm_probe(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
     use std::arch::x86_64::*;

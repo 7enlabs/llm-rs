@@ -138,6 +138,7 @@ pub(crate) unsafe fn row_avx2(
 /// because each half carries its own scale.
 #[cfg(target_arch = "x86_64")]
 #[inline]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot32(
     qv: std::arch::x86_64::__m256i,
