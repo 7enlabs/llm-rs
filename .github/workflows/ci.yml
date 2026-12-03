@@ -29,6 +29,13 @@ jobs:
       - name: environment is read once, in config.rs
         run: bash scripts/check-hotpath.sh
 
+      # Portability stops being a claim here: without this job the cfg gates rot, which is exactly
+      # what happened, 17 build errors deep, while the tree still read as portable.
+      - name: it still builds for aarch64
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          cargo check --target aarch64-unknown-linux-gnu --all-targets
+
       - name: every requirement has a task
         run: bash scripts/check-spec.sh
 
