@@ -1256,13 +1256,32 @@ impl Model {
     /// uses a matrix before the next matrix is touched, so a chunk of eight reads the model
     /// once instead of eight times. Prefill costs 418 MB per token only because the loop was
     /// token major; this is the same loop with the two levels exchanged.
+    /// Whether a prompt of `need` tokens, starting at `used` in the cache, fits.
+    ///
+    /// The prompt is the one input that comes from outside the engine, and an over-long one used
+    /// to write past a filled buffer and kill the process with an index panic. A caller can act
+    /// on a message; it cannot act on a panic.
+    pub fn check_prompt_fits(need: usize, used: usize, ctx: usize) -> Result<(), String> {
+        if need == 0 {
+            return Err("prompt is empty: there is nothing to prefill".to_string());
+        }
+        if used + need > ctx {
+            return Err(format!(
+                "prompt needs {} tokens and the context holds {ctx}, of which {used} are used",
+                used + need
+            ));
+        }
+        Ok(())
+    }
+
     pub fn prefill(
         &self,
         tokens: &[u32],
         kv: &mut KvCache,
         pool: Option<&Pool>,
         batch: usize,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>, String> {
+        Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
@@ -1271,7 +1290,7 @@ impl Model {
         let inv = 1.0 / (hd as f32).sqrt();
         let start = kv.len;
         let batch = batch.max(1);
-        let mut logits = Vec::new();
+        let mut logits: Vec<f32> = Vec::new();
         let mut cursor = 0;
 
         while cursor < tokens.len() {
@@ -1395,13 +1414,30 @@ impl Model {
             }
             cursor += n;
         }
-        logits
+        Ok(logits)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_that_does_not_fit_is_refused_not_panicked() {
+        // The engine used to write past the end of the score buffer here: a 1200 word prompt
+        // was an index panic at 4096 in a 4096 entry buffer.
+        assert!(Model::check_prompt_fits(0, 0, 4096).is_err(), "empty");
+        assert!(Model::check_prompt_fits(4097, 0, 4096).is_err(), "too long");
+        assert!(
+            Model::check_prompt_fits(100, 4000, 4096).is_err(),
+            "no room left"
+        );
+        assert!(
+            Model::check_prompt_fits(96, 4000, 4096).is_ok(),
+            "fits exactly"
+        );
+        assert!(Model::check_prompt_fits(1, 0, 4096).is_ok(), "one token");
+    }
 
     #[test]
     fn rmsnorm_scales_to_unit_rms() {

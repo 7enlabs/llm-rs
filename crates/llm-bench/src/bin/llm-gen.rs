@@ -17,14 +17,27 @@ fn main() {
     }
     let path = &args[1];
     let prompt = &args[2];
-    let n_predict: usize = args
-        .get(3)
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(32);
-    let temp: f32 = args
-        .get(4)
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(0.0);
+    // A typo in a number used to fall back to the default without a word, so `llm-gen m "p" 9б`
+    // measured 32 tokens and reported it as a reading. This tool exists to produce numbers;
+    // a number nobody asked for is worse than an error.
+    fn number<T: std::str::FromStr>(args: &[String], at: usize, fallback: T, what: &str) -> T {
+        match args.get(at) {
+            None => fallback,
+            Some(s) => match s.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!("llm-gen: {what} must be a number, got {s:?}");
+                    std::process::exit(2);
+                }
+            },
+        }
+    }
+    let n_predict: usize = number(&args, 3, 32, "n_predict");
+    let temp: f32 = number(&args, 4, 0.0, "temperature");
+    if !(0.0..=4.0).contains(&temp) {
+        eprintln!("llm-gen: temperature must be between 0 and 4, got {temp}");
+        std::process::exit(2);
+    }
 
     let g = match Gguf::open(path) {
         Ok(g) => g,
@@ -97,16 +110,34 @@ fn main() {
         ids
     );
 
-    let mut logits = Vec::new();
     let t1 = Instant::now();
     let batch = llm_core::config::get().prefill_batch;
-    logits = model.prefill(&ids, &mut kv, pool.as_ref(), batch);
+    let mut logits = match model.prefill(&ids, &mut kv, pool.as_ref(), batch) {
+        Ok(v) => v,
+        Err(e) => {
+            // A prompt the engine cannot take is a user error, not a crash: say what is wrong
+            // and exit with a code a script can read.
+            eprintln!("llm-gen: {e}");
+            std::process::exit(2);
+        }
+    };
     let prefill_s = t1.elapsed().as_secs_f64();
 
     // `LLM_RS_DUMP_LOGITS=path` appends the f32 logits of every decoding step, so two builds
     // can be compared token by token instead of by eyeballing the text.
     let dump = llm_core::config::get().dump_logits;
-    let mut dump_file = dump.and_then(|p| std::fs::File::create(p).ok());
+    // A dump that cannot be written used to disappear without a word: the flag was set, the
+    // file was missing, and every comparison built on it measured an empty file. Refuse instead.
+    let mut dump_file = match dump {
+        Some(p) => match std::fs::File::create(p) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("llm-gen: cannot write logits to {p}: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let mut dump_step = |v: &[f32], f: &mut Option<std::fs::File>| {
         use std::io::Write;
         if let Some(fh) = f {
