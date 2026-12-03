@@ -60,8 +60,11 @@ sustains 23.0, which is 71%. That 20 points is the kernel work on top of the rea
 the column repack buys: llama.cpp's own repack measured +28% on tg, which is exactly the 27% we
 are short.
 
-At four threads the memory system is the limit for both, so the engines converge and llm-rs
-sometimes leads.
+At four threads the memory system is the limit for both, so the engines converge. `perf stat` on
+96 tokens says why the last eight points exist, and it is not scheduling: context switches are
+comparable (886 against 829), migrations negligible (16 against 0), cycles within 4% (17.37 G
+against 16.67 G), but **instructions 32.70 G against 27.86 G, 17% more for the same work**. The
+gap is instructions per byte in the kernel, which is the repack, and nothing else.
 
 T2 was first written as 105 tok/s. That number turned out to sit **above** what this box can
 feed: a token reads 407 MB, the measured ceiling is 39.6 GB/s, so the arithmetic limit is
