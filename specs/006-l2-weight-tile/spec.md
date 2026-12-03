@@ -203,3 +203,38 @@ the tree back.
 
 The zmm avenue now has a concrete blocker instead of a hunch: it needs a layout that serves both
 quantisations, or two layouts, or a Q6_K kernel that pays for the gather instead.
+
+## Where the prefill time actually goes, and why the VNNI null result was expected
+
+`LLM_RS_PHASE=1`, 61 token prompt, four threads, `n_predict` one:
+
+    phases ms: matmul 42.5 [q4k 5.4, q6k 37.1, other 0.0] bytes 3563 MB
+               logits 0.0 GB/s small 63.3 med 0.0 large 84.6 calls 1934
+               attention 1.3 norm+quant 0.0 accounted 43.8
+
+and the per layout bandwidth from `kinds` on the same model:
+
+    layout       GB/s      tensors
+    Q4K          23.5          168
+    Q4KV2        35.4          168
+    Q6K           9.4           29
+
+Three things, in the order they matter.
+
+**Q6_K is 87 percent of prefill matmul time**: 37.1 ms of 42.5, from 29 tensors, while 168 Q4_K
+tensors take 5.4 ms. And **Q6_K reads at 9.4 GB/s against 35.4 for Q4_K v2**, 3.8 times slower per
+byte. That is the hotspot, and it is the one kernel the VNNI attempt never touched: the 512 bit
+path was written for Q4_K, which is 13 percent of the time. The null result is now explained, and
+my conclusion that "the kernel is not the reason" was wrong, because the A/B could not have seen
+an effect there.
+
+**But 85 percent of prefill is not in the instrumented phases at all.** Accounted 43.8 ms against a
+wall clock of 200 to 310 ms for the same 61 tokens. Attention 1.3 ms, norm and quant 0.0, matmul
+42.5. So the phase counters describe a tenth of the pass, and every claim about prefill composed
+from them, including the 2.7x gap, rests on a number that covers 10 percent of the work. The pool
+dispatch is the first suspect: if the reject or drain of a batch happens outside the timer that
+wraps the matmul call, the wait is attributed to nothing.
+
+**Next measurement, in this order, no more kernels until it is done.** Time the batch loop as a
+whole, then subtract the four phases, so the 85 percent gets a name. Then, and only then, Q6_K:
+9.4 GB/s against 35.4 is the one number that would move prefill by 3x if closed.
