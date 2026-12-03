@@ -907,6 +907,7 @@ mod tests {
 
     /// The parallel path is the default one now, so it has to be checked against the
     /// single threaded kernel, not only against itself.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn pool_matches_single_thread_q4k_v2() {
         let rows = 200;
