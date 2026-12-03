@@ -32,6 +32,8 @@ pub struct Config {
     pub dump_logits: Option<&'static str>,
     /// `LLM_RS_KINDS_VERBOSE`: per tensor detail in the kinds report.
     pub kinds_verbose: bool,
+    /// `LLM_RS_PREFILL_BATCH`: tokens pushed through one weight pass, 1 disables it.
+    pub prefill_batch: usize,
 }
 
 fn read() -> Config {
@@ -54,6 +56,11 @@ fn read() -> Config {
             .ok()
             .map(|s| &*Box::leak(s.into_boxed_str())),
         kinds_verbose: std::env::var("LLM_RS_KINDS_VERBOSE").is_ok(),
+        prefill_batch: std::env::var("LLM_RS_PREFILL_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(8),
     }
 }
 

@@ -9,7 +9,9 @@
 | 5. Gate reads the real prefill time instead of deriving it from a one-token run | FR-004 | done | 8 ms to 1240 ms, which is the honest number |
 | 6. f32 output matrix and a logits dump, so the quantised path has a reference | FR-007 | done | top-1 24/24, relative logit error 2.06e-2 |
 | 7. Batched Q4_K kernel: weights unpacked once for four activations | FR-004 | done, not wired | 1.30x on a 37.7 MB matrix, bit-exact |
-| 8. Batched prefill: eight tokens per pass through each matrix | FR-004 | open | see the measurement below: 143.8 tok/s becomes about 250 ms for 129 tokens, and the rest is kernel |
+| 8. Batched prefill: eight tokens per pass through each matrix | FR-004 | done | T4 1260 to 570 ms; 101 tokens 0.76 s to 0.40 s at four threads; logits bit-identical to one token per pass |
+| 13. Let the thread pool carry four activations, so one unpack feeds four tokens | FR-004 | open | the next 1.2 to 1.3x: the batch currently re-reads each matrix from cache per token |
+| 14. AVX-512 row kernel, 64 values per instruction | FR-004 | open | the last 1.5x: measured 10.7 multiply-adds per instruction, AVX-512 gives about 21 |
 | 9. Narrower weight format for the output matrix | FR-001, FR-002 | open | 418 to 334 MB would be 25% fewer bytes; needs an f32 to Q4_K quantiser |
 | 10. Collect every environment read into `config.rs` | FR-001 | done | `scripts/check-hotpath.sh` 11 reads, all in config.rs |
 | 11. Packed weights owned by the loader, no second copy of a tensor | FR-005 | done | peak 0.37x of model plus KV |
