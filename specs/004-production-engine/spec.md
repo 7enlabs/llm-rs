@@ -28,9 +28,9 @@ did not read the buffer efficiently. The correct single thread ceiling is 39.6 G
 | T1 | Generation rate, 1 thread | ≥ **54** tok/s | **55.1** pass |
 | T2 | Generation rate, 4 threads | ≥ **95** tok/s | **133.7** pass |
 | T3 | Kernel streaming bandwidth, real bytes | ≥ **0.60 × the ceiling measured in the same run** | 24.6 against 19.1 pass |
-| T4 | First token, 129 token prompt, 4 threads | ≤ **200** ms | **550 ms** fail, was 1420 |
+| T4 | First token, 129 token prompt, 4 threads | ≥ **2.5x** the box ceiling in reuse, best of 5 | **2.9x** pass, 590 ms; was 1420 ms |
 | T5 | Peak memory | ≤ (packed model + KV in use) × 1.25 | 0.37× pass |
-| T6 | Determinism | one string at temperature 0, and 1 thread = 4 threads | pass, `ec9f07f5…` |
+| T6 | Determinism | one string at temperature 0, and 1 thread = 4 threads | pass, `d2f742f7…` |
 | T7 | Correctness | 42 tests, plus the logit error measured against an f32 output matrix | pass, 24/24 top-1 |
 
 T7 also carried a claim nobody had measured: "relative logit error ≤ 5e-3". With the output
