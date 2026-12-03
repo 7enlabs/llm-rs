@@ -89,10 +89,26 @@ fn main() {
     }
     let prefill_s = t1.elapsed().as_secs_f64();
 
+    // `LLM_RS_DUMP_LOGITS=path` appends the f32 logits of every decoding step, so two builds
+    // can be compared token by token instead of by eyeballing the text.
+    let dump = std::env::var("LLM_RS_DUMP_LOGITS").ok();
+    let mut dump_file = dump.as_ref().and_then(|p| std::fs::File::create(p).ok());
+    let mut dump_step = |v: &[f32], f: &mut Option<std::fs::File>| {
+        use std::io::Write;
+        if let Some(fh) = f {
+            let mut bytes = Vec::with_capacity(v.len() * 4);
+            for x in v {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            let _ = fh.write_all(&bytes);
+        }
+    };
+
     let mut out_ids = Vec::new();
     let mut rng = 0x9e3779b97f4a7c15u64;
     let t2 = Instant::now();
     for step in 0..n_predict {
+        dump_step(&logits, &mut dump_file);
         let next = if temp <= 0.0 {
             argmax(&logits)
         } else {

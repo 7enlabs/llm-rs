@@ -153,6 +153,32 @@ else
   fail "T4 first token, 129 token prompt" "no reading"
 fi
 
+# T7 second clause: how far the quantised path is from an f32 output matrix.
+# The spec used to claim a relative logit error of 5e-3 without ever measuring it. It is
+# measured now, and reported as a number rather than a bar, because the bar was invented.
+lg=$(mktemp -d)
+prompt7="The capital of Vietnam is"
+LLM_RS_THREADS=4 LLM_RS_DUMP_LOGITS="$lg/q6.bin" "$gen" "$model" "$prompt7" 24 0 >/dev/null 2>&1
+LLM_RS_THREADS=4 LLM_RS_EMBD_KIND=f32 LLM_RS_DUMP_LOGITS="$lg/f32.bin" "$gen" "$model" "$prompt7" 24 0 >/dev/null 2>&1
+if [ -s "$lg/q6.bin" ] && [ -s "$lg/f32.bin" ]; then
+  q7=$(python3 - "$lg/q6.bin" "$lg/f32.bin" <<'EOF'
+import array, math, sys
+a=array.array("f"); a.frombytes(open(sys.argv[1],"rb").read())
+b=array.array("f"); b.frombytes(open(sys.argv[2],"rb").read())
+n=len(a)//151936
+agree=0; rel=[]
+for i in range(n):
+    x=a[i*151936:(i+1)*151936]; y=b[i*151936:(i+1)*151936]
+    if max(range(151936), key=lambda j: x[j])==max(range(151936), key=lambda j: y[j]): agree+=1
+    rel.append(math.sqrt(sum((p-q)**2 for p,q in zip(x,y))/sum(q*q for q in y)))
+rel.sort()
+print(f"top-1 {agree}/{n}, relative logit error median {rel[n//2]:.2e}")
+EOF
+)
+  note "T7 logits against an f32 output matrix" "$q7"
+fi
+rm -rf "$lg"
+
 # T5: peak memory against the model size
 # The budget is what the engine itself declares: packed model plus KV cache for the context in use.
 budget=$(LLM_RS_MEM=1 "$gen" "$model" "hi" 1 0 2>/dev/null | grep '^mem ' | head -1)

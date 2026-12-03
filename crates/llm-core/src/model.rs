@@ -856,6 +856,25 @@ impl Model {
                     mats.insert(t.name.clone(), m);
                 }
                 "Q6_K" if !force_raw => {
+                    // The output matrix is the single biggest tensor and a third of the bytes
+                    // one token reads. `LLM_RS_EMBD_KIND=f32` dequantises it so the quantised
+                    // path has a reference to be measured against, instead of the agreement
+                    // being claimed in the spec and never checked.
+                    let embd = std::env::var("LLM_RS_EMBD_KIND").unwrap_or_default();
+                    let is_embd = t.name == "token_embd.weight";
+                    if is_embd && embd == "f32" {
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let data = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::F32 {
+                                data,
+                                rows,
+                                cols,
+                            },
+                        );
+                        continue;
+                    }
                     // Stream the tensor: `token_embd` alone is 127 MB and holding the raw
                     // copy next to the packed one is what pushed peak memory over the line.
                     let m = if crate::config::get().q6k_v2 {

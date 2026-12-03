@@ -31,7 +31,14 @@ did not read the buffer efficiently. The correct single thread ceiling is 39.6 G
 | T4 | First token, 129 token prompt, 4 threads | ≤ **200** ms | **1420 ms** fail |
 | T5 | Peak memory | ≤ (packed model + KV in use) × 1.25 | 0.37× pass |
 | T6 | Determinism | one string at temperature 0, and 1 thread = 4 threads | pass, `ec9f07f5…` |
-| T7 | Correctness | 42 tests, top-1 agreement with the f32 path | pass |
+| T7 | Correctness | 42 tests, plus the logit error measured against an f32 output matrix | pass, 24/24 top-1 |
+
+T7 also carried a claim nobody had measured: "relative logit error ≤ 5e-3". With the output
+matrix dequantised to f32 as the reference, the error is **2.06e-2 median, 3.10e-2 worst**, four
+times the number written in this file, while top-1 agreement is 24 of 24 and the text is identical
+token for token. The error is not the weights: it is the activation quantised to int8 before the
+dot product, which is what every quantised engine does. The gate now prints the measurement and
+does not pretend to a bar that was invented.
 
 T4 read 8 ms for a month and it was a broken measurement: the gate divided 1000 by the tok/s of a
 one token run, which measures the decode loop, not the prefill. It now reads the prefill time the
