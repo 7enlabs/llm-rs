@@ -76,6 +76,21 @@ tensor theo dòng.
 | T6 | 1 luồng = 4 luồng | phải giống | đạt, văn bản trùng khít; lần đầu cổng báo trượt vì băm cả dòng "loaded in 0.3 s" và dòng "threads:" |
 | T7 | 41 test | phải xanh | đạt |
 
+Đường cong số luồng sau khi vector hoá attention (64 token, cùng model):
+
+| luồng | tok/s | matmul ms | attention ms |
+|---|---|---|---|
+| 1 | 49,6 | 1175 | 78 |
+| 2 | 89,8 | 581 | 81 |
+| 3 | 94,2 | 552 | 84 |
+| 4 | 91,6 | 569 | 81 |
+
+Bão hoà ở **2,3 lần** dù máy có 4 lõi thật, không SMT, không hạn mức CPU. Tổng băng thông engine
+dùng dừng ở khoảng 36 GB/s, trong khi phép đo stream thuần bốn luồng đạt 152 GB/s. Nghĩa là từ
+luồng thứ ba trở đi, thêm worker không thêm byte nào: hoặc kernel đã chạm giới hạn phát lệnh của
+từng lõi, hoặc mỗi lần giao việc tốn quá nhiều so với việc thật (mỗi ma trận nhỏ 0,5 MB bị cắt
+làm bốn, mỗi mảnh một thông điệp).
+
 Ba nguyên nhân, xếp theo số tok/s lấy lại được:
 
 1. **Kernel mới đạt một nửa trần băng thông.** Q6_K 21,3 và Q4_K 20,9 so với trần 39,6 GB/s.

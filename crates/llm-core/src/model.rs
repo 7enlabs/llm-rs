@@ -684,7 +684,13 @@ impl Model {
             // One round trip for the three projections that share `ha`.
             let (mut q, mut k, v) = match pool {
                 Some(p) => {
+                    let g0 = std::time::Instant::now();
                     let mut outs = p.gemv_group(&[&layer.wq, &layer.wk, &layer.wv], &ha);
+                    if phase::enabled() {
+                        let ns = g0.elapsed().as_nanos();
+                        phase::add(&phase::MATMUL, ns);
+                        phase::add(&phase::Q4, ns);
+                    }
                     let v = outs.pop().unwrap();
                     let k = outs.pop().unwrap();
                     let q = outs.pop().unwrap();
@@ -752,7 +758,13 @@ impl Model {
             let ha2 = quantize(&h2);
             let (gate, up) = match pool {
                 Some(p) => {
+                    let g1 = std::time::Instant::now();
                     let mut outs = p.gemv_group(&[&layer.gate, &layer.up], &ha2);
+                    if phase::enabled() {
+                        let ns = g1.elapsed().as_nanos();
+                        phase::add(&phase::MATMUL, ns);
+                        phase::add(&phase::Q4, ns);
+                    }
                     let up = outs.pop().unwrap();
                     (outs.pop().unwrap(), up)
                 }
