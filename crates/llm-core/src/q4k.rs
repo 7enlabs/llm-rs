@@ -94,8 +94,6 @@ pub(crate) unsafe fn row_avx2(
         let qp = qs.add(b * 128);
         let sp = sc.add(b * 8);
         let mp = mn.add(b * 8);
-        let dp = ad.add(b * 8);
-        let amp = asum.add(b * 8);
 
         for c in 0..4 {
             let raw = _mm256_loadu_si256(qp.add(c * 32) as *const __m256i);
