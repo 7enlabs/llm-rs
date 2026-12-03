@@ -68,10 +68,12 @@ done
 if [ -x "$stream" ]; then
   out=$("$stream" "$model" 1024 3 2>/dev/null)
   q6=$(printf '%s\n' "$out" | grep -oE 'v2 +[0-9.]+ GB/s' | grep -oE '[0-9.]+' | sort -rn | head -1)
-  # Q4_K: v1 is the default path and the faster one; its GB/s counts real traffic
-  # (weights plus f32 scales), so it is comparable with the ceiling.
-  q4=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v1 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
-  for pair in "Q6_K v2:$q6" "Q4_K v1 real:$q4"; do
+  # Q4_K: report both kernels, because the default is v2 and the old v1 is still one
+  # env flag away. Both numbers count real traffic, so both are comparable with the
+  # ceiling.
+  q4=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v2 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
+  q4v1=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v1 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
+  for pair in "Q6_K v2:$q6" "Q4_K v2 (default):$q4" "Q4_K v1:$q4v1"; do
     name=${pair%%:*}; val=${pair##*:}
     if [ -n "$val" ] && python3 -c "import sys; raise SystemExit(0 if float('$val') >= float('$t3_target') else 1)"; then
       pass "T3 stream bandwidth, $name" "$val GB/s (target $t3_target)"

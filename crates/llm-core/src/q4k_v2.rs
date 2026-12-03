@@ -72,7 +72,10 @@ pub fn requantize(act: &ActQ8) -> ActQ8K {
 #[derive(Debug, Clone)]
 pub struct PackedQ4KV2 {
     pub qs: Vec<u8>,
-    pub sc: Vec<u8>,
+    /// Scale per 32 value sub-block, kept as i16 so the kernel can broadcast it from
+    /// memory in one instruction. As u8 the compiler loaded it with a pair of scalar
+    /// moves per sub-block, which is what made this kernel slower per byte than v1.
+    pub sc: Vec<i16>,
     pub mn: Vec<u8>,
     pub d: Vec<f32>,
     pub dmin: Vec<f32>,
@@ -114,7 +117,7 @@ pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ4KV2 {
         let scales = &w[off + 4..off + 16];
         for j in 0..8 {
             let (s, m) = scale_min_k4(j, scales);
-            sc.push(s);
+            sc.push(s as i16);
             mn.push(m);
         }
         qs.extend_from_slice(&w[off + 16..off + Q4_K_SIZE]);
@@ -226,12 +229,12 @@ unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
             let hi1 = _mm256_and_si256(_mm256_srli_epi16(w1, 4), m4);
 
             let p0 = _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_maddubs_epi16(lo0, a0l), _mm256_set1_epi16(*s0.add(c * 2) as i16)),
-                _mm256_madd_epi16(_mm256_maddubs_epi16(hi0, a0h), _mm256_set1_epi16(*s0.add(c * 2 + 1) as i16)),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(lo0, a0l), _mm256_set1_epi16(*s0.add(c * 2))),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(hi0, a0h), _mm256_set1_epi16(*s0.add(c * 2 + 1))),
             );
             let p1 = _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_maddubs_epi16(lo1, a1l), _mm256_set1_epi16(*s1.add(c * 2) as i16)),
-                _mm256_madd_epi16(_mm256_maddubs_epi16(hi1, a1h), _mm256_set1_epi16(*s1.add(c * 2 + 1) as i16)),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(lo1, a1l), _mm256_set1_epi16(*s1.add(c * 2))),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(hi1, a1h), _mm256_set1_epi16(*s1.add(c * 2 + 1))),
             );
             iacc0 = _mm256_add_epi32(iacc0, p0);
             iacc1 = _mm256_add_epi32(iacc1, p1);
