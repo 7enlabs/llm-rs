@@ -159,3 +159,13 @@ trick.
 The logits matmul, not the Q4_K side, was the wall. Rewriting Q6_K with integer block scales took
 decode from 34.2 to 41.5 tok/s with identical output.
 
+### Final numbers, one thread, Qwen3-0.6B Q4_K_M, 96 tokens
+
+| build | tok/s |
+|---|---:|
+| Q6_K f32 scale kernel | 37.6 |
+| Q6_K integer scale kernel (`q6k_v2`, now default) | **45.3** |
+| llama.cpp, same box | ~69 |
+
+Four threads: 73.9 against 116.6 for llama.cpp.
+

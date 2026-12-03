@@ -103,6 +103,94 @@ pub fn gemv(p: &PackedQ6KV2, act: &ActQ8K) -> Vec<f32> {
     out
 }
 
+/// One row from raw pointers, so the pool can split by rows without building a
+/// `PackedQ6KV2` view per job.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn row_ptrs(
+    ql0: *const u8,
+    qh0: *const u8,
+    si0: *const i8,
+    d0: *const f32,
+    aqw: *const i8,
+    adw: *const f32,
+    bpr: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let m0f = _mm256_set1_epi8(0x0f);
+    let m03 = _mm256_set1_epi8(0x03);
+    let c32 = _mm256_set1_epi8(32);
+    let mut acc = _mm256_setzero_ps();
+
+    for b in 0..bpr {
+        let lp = ql0.add(b * 128);
+        let hp = qh0.add(b * 64);
+        let sp = si0.add(b * 16);
+        let ap = aqw.add(b * 256);
+        let mut iacc = _mm256_setzero_si256();
+
+        for chunk in 0..2 {
+            let qa = _mm256_loadu_si256(lp.add(chunk * 64) as *const __m256i);
+            let qb = _mm256_loadu_si256(lp.add(chunk * 64 + 32) as *const __m256i);
+            let h = _mm256_loadu_si256(hp.add(chunk * 32) as *const __m256i);
+
+            let lo_a = _mm256_and_si256(qa, m0f);
+            let lo_b = _mm256_and_si256(qb, m0f);
+            let hi_a = _mm256_and_si256(_mm256_srli_epi16(qa, 4), m0f);
+            let hi_b = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m0f);
+
+            let g0 = _mm256_sub_epi8(
+                _mm256_or_si256(lo_a, _mm256_slli_epi16(_mm256_and_si256(h, m03), 4)),
+                c32,
+            );
+            let g1 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    lo_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), m03), 4),
+                ),
+                c32,
+            );
+            let g2 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_a,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), m03), 4),
+                ),
+                c32,
+            );
+            let g3 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m03), 4),
+                ),
+                c32,
+            );
+
+            let base = ap.add(chunk * 128);
+            let sb = chunk * 8;
+            for (gi, gv) in [g0, g1, g2, g3].into_iter().enumerate() {
+                let av = _mm256_loadu_si256(base.add(gi * 32) as *const __m256i);
+                let qv = _mm256_sign_epi8(gv, gv);
+                let av = _mm256_sign_epi8(av, gv);
+                let sums = _mm256_maddubs_epi16(qv, av);
+                let s0 = _mm256_set1_epi16(*sp.add(sb + gi * 2) as i16);
+                let s1 = _mm256_set1_epi16(*sp.add(sb + gi * 2 + 1) as i16);
+                let sv = _mm256_blend_epi32(s0, s1, 0b1111_0000);
+                iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(sums, sv));
+            }
+        }
+
+        let factor = _mm256_set1_ps(*d0.add(b) * *adw.add(b));
+        acc = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc), acc);
+    }
+
+    let lo = _mm256_castps256_ps128(acc);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    _mm_cvtss_f32(q)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row_avx2(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
