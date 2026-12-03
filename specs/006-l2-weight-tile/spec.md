@@ -121,3 +121,32 @@ should say so.
 The next attempt is a zmm variant of `row_ptrs` behind an env flag, measured on MAC per
 instruction and on first-token time, with the logits compared against the AVX2 path before it is
 promoted. That is a new kernel attempt with its own grid, not a rewrite of something missing.
+
+## Amendment 3: the micro-bench was abandoned, and why
+
+Trying to measure multiply-adds per instruction with a synthetic loop failed three times, each
+for a different reason, and the failures are the useful part:
+
+1. **Saturated on bad data.** The first version used whole bytes where the file holds nibbles, so
+   products reached 22500 and `maddubs` saturated at i16 before the sum was taken. The checksum
+   said WRONG and I nearly read that as a kernel bug.
+2. **Measured latency, not throughput.** One accumulator chain per loop makes every iteration wait
+   about five cycles for the `madd` of the previous one. Both shapes then run at 4 GMAC/s and the
+   ratio between them says nothing about the machine.
+3. **Spilled to the stack.** Four accumulators held in an array index the compiler cannot keep in
+   registers came back at 1.9 GMAC/s, less than the one-chain version, which is impossible for a
+   loop that is really doing that arithmetic.
+
+So the bench was deleted rather than tuned, and the comment left in its place says why. A number
+from a loop that fits in L1, written by someone chasing a conclusion, is worse than no number.
+
+**The number to beat is the engine's own**: 66.8 GMAC/s and 9.4 GB/s of real traffic on a 37.7 MB
+matrix, from `gemm4`. Any wider-vector attempt has to be an A/B of two kernels over the model, and
+the thing that makes it worth doing is that the kernel is compute bound at a sixth of AVX2 peak,
+which is measured, not assumed.
+
+Both runs of the bad bench put the zmm shape at 0.33x and 0.49x of the AVX2 shape. The absolute
+numbers are artifacts; the sign was consistent, and it matches the layout argument: the activation
+halves of two consecutive chunks are 32 bytes apart, so a 64 byte weight load has to be fed by two
+32 byte loads and two inserts. If a zmm kernel is tried, it starts by changing the activation
+layout so that gather disappears.
