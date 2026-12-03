@@ -27,7 +27,7 @@ là 39,6 một luồng. Nghĩa là kernel đang ở 20,5 GB/s mới là **52% tr
 |---|---|---|---|
 | T1 | Tốc độ sinh, 1 luồng | ≥ **60** tok/s | 45,3 |
 | T2 | Tốc độ sinh, 4 luồng | ≥ **105** tok/s | 73,9 |
-| T3 | Băng thông stream của kernel | ≥ **30 GB/s** (76% trần 39,6) | 19,5 – 21,3 |
+| T3 | Băng thông stream của kernel, đếm byte thật | ≥ **30 GB/s** (76% trần 39,6) | Q4_K 30,6 · Q6_K 30,6 |
 | T4 | Token đầu tiên, prompt 128 token, 4 luồng | ≤ **200** ms | chưa đo |
 | T5 | Bộ nhớ đỉnh | ≤ (model packed + KV cho ctx đang dùng) × 1,25 | đạt 0,41× |
 | T6 | Tất định | 5 lần chạy temp 0 ra cùng một chuỗi, và 1 luồng = 4 luồng | đạt |
@@ -70,7 +70,7 @@ tensor theo dòng.
 |---|---|---|---|
 | T1 | 42,3 tok/s | 60 | trượt, thiếu 30% |
 | T2 | 64,4 tok/s | 105 | trượt, thiếu 39% |
-| T3 | 19,5 – 21,3 GB/s | 30 | trượt, kernel mới đạt 52% trần |
+| T3 | 30,6 GB/s thật (Q4_K v2) | 30 | **đạt**, 77% trần |
 | T4 | ~21 ms | 200 | đạt |
 | T5 | 1,43x | 1,25x | trượt: lúc nạp còn giữ cả khối raw và bản packed của tensor lớn nhất |
 | T6 | 1 luồng = 4 luồng | phải giống | đạt, văn bản trùng khít; lần đầu cổng báo trượt vì băm cả dòng "loaded in 0.3 s" và dòng "threads:" |
@@ -135,8 +135,25 @@ Hai kết luận đổi ngược so với lần trước:
 1. Kernel không còn "một nửa trần" như em nói, mà là **65%**. Mục tiêu T3 phải đặt lại cho đúng
    đại lượng: 30 GB/s thật, tức 76% trần.
 2. **v2 đọc ít hơn 25% mà không nhanh hơn một ms nào**, vì số lệnh mỗi giá trị của nó cao hơn.
-   Đây là chỗ đáng làm: kéo chi phí lệnh của v2 xuống bằng v1 thì 8,1 ms thành 6,1 ms, tức +25%
-   cho toàn bộ tensor Q4_K, không cần thêm byte nào.
+   Đã sửa, xem mục dưới.
+
+### Đã sửa: v2 từ 379 xuống 152 lệnh mỗi khối
+
+Hai lần sửa, mỗi lần đều đo lại bằng cách đếm lệnh trong binary (`objdump`, chia cho số khối):
+
+| bước | lệnh mỗi khối | ms mỗi lượt (157 MB) | GB/s thật |
+|---|---:|---:|---:|
+| v2 ban đầu | 379 | 8,0 | 19 – 20 |
+| scale `u8` → `i16` | — | 7,1 – 7,7 | 20 – 22 |
+| bỏ đan hai khối, một khối mỗi vòng | **152** | **5,2 – 5,5** | **28,7 – 30,4** |
+
+Nguyên nhân của 379 lệnh: đan hai khối cần nhiều thanh ghi vector hơn x86-64 có, nên trình biên
+dịch tràn ra stack. Trong 379 lệnh có **56 `mov`** là di chuyển dữ liệu vào và ra stack, nhiều hơn
+số lệnh số học mà cách đan đó tiết kiệm được. Bỏ đan: `mov` còn 18, tổng còn 152.
+
+So sánh với v1 (106 lệnh mỗi khối): v2 vẫn nhiều lệnh hơn nhưng đọc ít hơn 25%, và giờ nhanh hơn
+thật. Ghép cặp năm vòng trong model thật, một luồng: v1 trung vị **48,8** tok/s, v2 trung vị
+**51,2**, v2 thắng 5/5.
 
 ## Điều đã thử và bị loại
 

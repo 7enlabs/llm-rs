@@ -199,72 +199,33 @@ unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
         }};
     }
 
-    // Two super blocks per pass, with both weight streams issued before either is
-    // consumed. One block at a time gives the core two loads per iteration to work
-    // with, and the model only reaches 44 percent of the measured streaming ceiling
-    // because of it.
-    let mut b = 0usize;
-    while b + 2 <= bpr {
-        let (bi0, bi1) = (r * bpr + b, r * bpr + b + 1);
-        let q0 = p.qs.as_ptr().add(bi0 * 128);
-        let q1 = p.qs.as_ptr().add(bi1 * 128);
-        let s0 = p.sc.as_ptr().add(bi0 * 8);
-        let s1 = p.sc.as_ptr().add(bi1 * 8);
-        let a0 = act.q.as_ptr().add(b * 256);
-        let a1 = act.q.as_ptr().add((b + 1) * 256);
-        let mut iacc0 = _mm256_setzero_si256();
-        let mut iacc1 = _mm256_setzero_si256();
-
-        for c in 0..4 {
-            let w0 = _mm256_loadu_si256(q0.add(c * 32) as *const __m256i);
-            let w1 = _mm256_loadu_si256(q1.add(c * 32) as *const __m256i);
-            let a0l = _mm256_loadu_si256(a0.add(c * 64) as *const __m256i);
-            let a0h = _mm256_loadu_si256(a0.add(c * 64 + 32) as *const __m256i);
-            let a1l = _mm256_loadu_si256(a1.add(c * 64) as *const __m256i);
-            let a1h = _mm256_loadu_si256(a1.add(c * 64 + 32) as *const __m256i);
-
-            let lo0 = _mm256_and_si256(w0, m4);
-            let hi0 = _mm256_and_si256(_mm256_srli_epi16(w0, 4), m4);
-            let lo1 = _mm256_and_si256(w1, m4);
-            let hi1 = _mm256_and_si256(_mm256_srli_epi16(w1, 4), m4);
-
-            let p0 = _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_maddubs_epi16(lo0, a0l), _mm256_set1_epi16(*s0.add(c * 2))),
-                _mm256_madd_epi16(_mm256_maddubs_epi16(hi0, a0h), _mm256_set1_epi16(*s0.add(c * 2 + 1))),
-            );
-            let p1 = _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_maddubs_epi16(lo1, a1l), _mm256_set1_epi16(*s1.add(c * 2))),
-                _mm256_madd_epi16(_mm256_maddubs_epi16(hi1, a1h), _mm256_set1_epi16(*s1.add(c * 2 + 1))),
-            );
-            iacc0 = _mm256_add_epi32(iacc0, p0);
-            iacc1 = _mm256_add_epi32(iacc1, p1);
-        }
-
-        finish!(iacc0, bi0, b);
-        finish!(iacc1, bi1, b + 1);
-        b += 2;
-    }
-
-    while b < bpr {
-        let bi = r * bpr + b;
-        let qp = p.qs.as_ptr().add(bi * 128);
-        let sp = p.sc.as_ptr().add(bi * 8);
-        let aqp = act.q.as_ptr().add(b * 256);
+    // One super block per pass, with all four pointers advanced by addition. The
+    // two block interleave that used to live here needed more vector registers than
+    // x86-64 has, so the compiler spilled: 56 of the ~190 instructions per block were
+    // `mov` traffic to and from the stack, more than the arithmetic saved.
+    let mut q = p.qs.as_ptr().add(r * bpr * 128);
+    let mut s = p.sc.as_ptr().add(r * bpr * 8);
+    let mut a = act.q.as_ptr();
+    let mut bi = r * bpr;
+    for b in 0..bpr {
         let mut iacc = _mm256_setzero_si256();
         for c in 0..4 {
-            let raw = _mm256_loadu_si256(qp.add(c * 32) as *const __m256i);
+            let raw = _mm256_loadu_si256(q.add(c * 32) as *const __m256i);
             let lo = _mm256_and_si256(raw, m4);
             let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
-            let alo = _mm256_loadu_si256(aqp.add(c * 64) as *const __m256i);
-            let ahi = _mm256_loadu_si256(aqp.add(c * 64 + 32) as *const __m256i);
-            let slo = _mm256_set1_epi16(*sp.add(c * 2) as i16);
-            let shi = _mm256_set1_epi16(*sp.add(c * 2 + 1) as i16);
+            let alo = _mm256_loadu_si256(a.add(c * 64) as *const __m256i);
+            let ahi = _mm256_loadu_si256(a.add(c * 64 + 32) as *const __m256i);
+            let slo = _mm256_set1_epi16(*s.add(c * 2));
+            let shi = _mm256_set1_epi16(*s.add(c * 2 + 1));
             let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), slo);
             let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), shi);
             iacc = _mm256_add_epi32(iacc, _mm256_add_epi32(plo, phi));
         }
         finish!(iacc, bi, b);
-        b += 1;
+        q = q.add(128);
+        s = s.add(8);
+        a = a.add(256);
+        bi += 1;
     }
 
     let lo = _mm256_castps256_ps128(acc);
