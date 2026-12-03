@@ -175,12 +175,13 @@ v2 median **51.2**, v2 ahead 5/5.
 
 Attention read the whole cache in f32: at 192 positions that is 44 MB of a 420 MB token, and
 it measured 2.7 ms. Storing the cache in f16 halves those bytes and is what every other engine
-does here. `.into` the f16 helpers are software conversions kept in the crate so it stays
+does here. Four positions are then scored and weighted per pass, so the query and the output
+vector stay in registers instead of being reloaded per position. `.into` the f16 helpers are software conversions kept in the crate so it stays
 dependency free, with `vcvtph2ps`/`vcvtps2ph` on the read path when the CPU has F16C.
 
 | one token, 192 positions | f32 cache | f16 cache |
 |---|---:|---:|
-| attention | 2.70 ms | **2.05 ms** |
+| attention | 2.70 ms | **1.75 ms** |
 | KV bytes | 44 MB | 22 MB |
 
 Output text changes with the cache format (it is a different rounding, not a different model),
@@ -197,7 +198,7 @@ earlier was the file on disk, not the read traffic), and the split is:
 |---|---:|---:|
 | Q4_K v2 matrices | 9.34 | 51% |
 | Q6_K v2 matrices (127 MB of it is `token_embd` for logits) | 7.41 | 40% |
-| attention (f16 cache) | 2.05 | 10% |
+| attention (f16 cache, four positions per pass) | 1.75 | 9% |
 
 That is 420 MB in 18.4 ms, or **22.8 GB/s end to end** against 26–29 GB/s for the same
 kernels run standalone. The logits matrix alone measures 5.2 ms (24.4 GB/s), and running it
