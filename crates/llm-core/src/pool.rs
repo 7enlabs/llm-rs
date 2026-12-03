@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::dequant::QK8_0;
 use crate::model::Mat;
 use crate::packed::PackedQ8;
+use crate::q4k_v2::ActView;
 use crate::quant::ActQ8;
 
 /// Which kernel a worker runs, with the pointers it needs.
@@ -57,6 +58,15 @@ enum Kind {
         d: *const f32,
         dmin: *const f32,
     },
+    /// Two to four activations through the same rows. One unpack feeds every activation, and
+    /// one round trip covers what used to be four.
+    Q4KV2x4 {
+        qs: *const u8,
+        sc: *const i16,
+        mn: *const u8,
+        d: *const f32,
+        dmin: *const f32,
+    },
 }
 
 struct Job {
@@ -73,6 +83,11 @@ struct Job {
     start: usize,
     end: usize,
     out: *mut f32,
+    /// Activations in this job, up to four; `aq`/`ad`/`wq`/`wd`/`wb` are the first one.
+    n: usize,
+    views: [ActView; 4],
+    /// Distance between one activation's output and the next: the row count.
+    stride: usize,
 }
 
 // SAFETY: the pointers refer to buffers owned by the caller, which blocks on
@@ -122,6 +137,25 @@ unsafe fn run_items(job: &Job) {
                 }
             }
         }
+        Kind::Q4KV2x4 {
+            qs,
+            sc,
+            mn,
+            d,
+            dmin,
+        } => {
+            let views = &job.views[..job.n];
+            let mut col = [0f32; 4];
+            for row in job.start..job.end {
+                // SAFETY: row is inside the caller's matrix, views point at its activations.
+                unsafe {
+                    crate::q4k_v2::row4_raw(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col);
+                }
+                for k in 0..job.n {
+                    unsafe { *job.out.add(k * job.stride + row) = col[k] };
+                }
+            }
+        }
         _ => {
             for row in job.start..job.end {
                 *job.out.add(row) = row_of(
@@ -146,7 +180,7 @@ unsafe fn row_of(
     wb: *const i32,
 ) -> f32 {
     match kind {
-        Kind::Q8x4 { .. } => unreachable!("handled by run_items"),
+        Kind::Q8x4 { .. } | Kind::Q4KV2x4 { .. } => unreachable!("handled by run_items"),
         Kind::Q8 { w, scales } => {
             crate::packed::row_ptr(w.add(row * cols), scales.add(row * bpr), aq, ad, bpr)
         }
@@ -367,6 +401,13 @@ impl Pool {
                 start: 0,
                 end: items,
                 out: out.as_mut_ptr(),
+                n: 1,
+                views: [ActView {
+                    q: wq,
+                    d: wd,
+                    bsum: wb,
+                }; 4],
+                stride: items,
             };
             // SAFETY: the buffers cover every item.
             unsafe { run_items(&job) };
@@ -396,6 +437,13 @@ impl Pool {
                     start,
                     end,
                     out: out_ptr,
+                    n: 1,
+                    views: [ActView {
+                        q: wq,
+                        d: wd,
+                        bsum: wb,
+                    }; 4],
+                    stride: items,
                 };
                 // Round robin so one worker does not always take the first range.
                 let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.n;
@@ -416,6 +464,13 @@ impl Pool {
                 start,
                 end,
                 out: out_ptr,
+                n: 1,
+                views: [ActView {
+                    q: wq,
+                    d: wd,
+                    bsum: wb,
+                }; 4],
+                stride: items,
             };
             // SAFETY: ranges are disjoint and inside `out`.
             unsafe { run_items(&job) };
@@ -485,6 +540,91 @@ impl Pool {
         let (out, sent) = self.dispatch_mat(m, act);
         self.finish(sent);
         out
+    }
+
+    /// Two to four activations through one pass over the weights, split across the workers.
+    ///
+    /// A chunked prefill calls this instead of four separate `gemv_mat` calls: the weights are
+    /// unpacked once per four tokens and the round trip is one per four tokens. Returns `None`
+    /// for any matrix the batched kernel does not cover, so the caller keeps its fallback.
+    pub fn gemm_batch(&self, m: &Mat, acts: &[crate::q4k_v2::ActQ8K]) -> Option<Vec<Vec<f32>>> {
+        let Mat::Q4KV2(pack) = m else {
+            return None;
+        };
+        let n = acts.len();
+        if n < 2 || n > 4 {
+            return None;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = pack;
+            None
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+                return None;
+            }
+            let rows = pack.rows;
+            let bpr = pack.blocks_per_row();
+            let mut views = [ActView {
+                q: std::ptr::null(),
+                d: std::ptr::null(),
+                bsum: std::ptr::null(),
+            }; 4];
+            for (k, a) in acts.iter().enumerate() {
+                views[k] = a.view();
+            }
+            let mut out = vec![0f32; rows * n];
+            let out_ptr = out.as_mut_ptr();
+            let parts = self.n + 1;
+            let chunk = rows.div_ceil(parts);
+            let mut sent = 0usize;
+            for i in 0..parts {
+                let start = i * chunk;
+                if start >= rows {
+                    break;
+                }
+                let end = (start + chunk).min(rows);
+                let job = Job {
+                    kind: Kind::Q4KV2x4 {
+                        qs: pack.qs.as_ptr(),
+                        sc: pack.sc.as_ptr(),
+                        mn: pack.mn.as_ptr(),
+                        d: pack.d.as_ptr(),
+                        dmin: pack.dmin.as_ptr(),
+                    },
+                    aq: views[0].q,
+                    ad: views[0].d,
+                    wq: views[0].q,
+                    wd: views[0].d,
+                    wb: views[0].bsum,
+                    cols: pack.cols,
+                    bpr,
+                    start,
+                    end,
+                    out: out_ptr,
+                    n,
+                    views,
+                    stride: rows,
+                };
+                if i + 1 < parts {
+                    let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.n;
+                    self.push(idx, job);
+                    sent += 1;
+                } else {
+                    // SAFETY: this range is disjoint from the ones handed to the workers.
+                    unsafe { run_items(&job) }
+                }
+            }
+            self.sent.fetch_add(sent, Ordering::Relaxed);
+            self.finish(sent);
+            Some(
+                (0..n)
+                    .map(|k| out[k * rows..(k + 1) * rows].to_vec())
+                    .collect(),
+            )
+        }
     }
 
     /// Several matmuls in one round trip. `wq`, `wk` and `wv` share an activation,
