@@ -11,8 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The version is pinned in rust-toolchain.toml for the same reason the baseline exists:
+      # a floating stable changes which lints clippy reports, and CI would then disagree with
+      # the baseline for reasons that have nothing to do with the change under review.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.99.0"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
