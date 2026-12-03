@@ -2,7 +2,7 @@
 
 **Feature branch**: `003-q4k-alubound`
 **Created**: 2026-12-03
-**Status**: Partially met. Step 1 shipped: the row kernel no longer reduces inside the loop, products stay in f32 lanes, and the min term is applied once per row. Q4_K_M decode 35.4 tok/s (was 33.1), +7%, spread 5.6%, results within 1e-4 of the old kernel. The 23 GB/s target needs step 2, a q8_K activation format.
+**Status**: Two attempts measured and rejected: four row grouping (33.3 vs 33.1, noise) and the integer-scale kernel with a q8_K activation (35.1 vs 35.4, no gain). What shipped is the vectorised float path: 35.4 tok/s, +7% over 33.1. The 43 tok/s gate is not met; the remaining lever is a table lookup kernel (option 2).
 
 ## The measurement that motivates this
 
