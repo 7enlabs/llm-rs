@@ -19,6 +19,7 @@ pub mod packed;
 pub mod packed4;
 pub mod pool;
 pub mod q4k;
+pub mod q4k_v2;
 pub mod q6k;
 pub mod quant;
 pub mod tokenizer;

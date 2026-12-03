@@ -14,9 +14,20 @@ pub struct ActQ8 {
     /// Integer sum of each block, so kernels that need the activation sum
     /// (Q4_K subtracts a min term) never recompute it per row.
     pub sum: Vec<i32>,
+    /// One scale per 256 values, built on first use. The Q4_K integer scale kernel
+    /// needs it, and the same activation feeds several matrices, so caching it here
+    /// saves rebuilding it once per matrix.
+    pub wide: std::sync::OnceLock<crate::q4k_v2::ActQ8K>,
 }
 
 impl ActQ8 {
+    /// One scale per 256 values, built once and shared by every matrix that uses
+    /// this activation.
+    pub fn wide(&self) -> &crate::q4k_v2::ActQ8K {
+        self.wide
+            .get_or_init(|| crate::q4k_v2::requantize(self))
+    }
+
     pub fn blocks(&self) -> usize {
         self.d.len()
     }
@@ -50,7 +61,7 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
             sum[b] = s;
         }
     }
-    ActQ8 { q, d, sum }
+    ActQ8 { q, d, sum, wide: std::sync::OnceLock::new() }
 }
 
 /// Dequantize back to f32, used by tests and by fallback paths.

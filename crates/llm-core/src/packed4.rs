@@ -282,6 +282,7 @@ mod tests {
     fn act_for(cols: usize) -> ActQ8 {
         let bpr = cols / QK8_0;
         ActQ8 {
+            wide: std::sync::OnceLock::new(),
             q: noise(99, cols).into_iter().map(|b| b as i8).collect(),
             d: vec![0.5f32; bpr],
             sum: vec![0i32; bpr],

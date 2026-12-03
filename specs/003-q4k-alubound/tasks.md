@@ -28,3 +28,6 @@ the next spec.
 | 15 | Q4_K: the min term moves from two scalar multiplies per sub block into one vector fma per super block (found by disassembling the kernel: vmulss/vsubss in the inner loop) | FR-001 | `kinds` 20.0 -> 22.8 GB/s; decode 37.1 -> 38.1 tok/s at one thread |
 
 | 16 | `scripts/race.sh`: run llm-rs and llama.cpp on the same box, model and thread counts, print both and the ratio, so the gap is a number in the repo instead of a sentence in chat | FR-001 | 1 thread 37.9 against 69.49 (1.83x), 4 threads 73.3 against 116.63 (1.59x) |
+| 17 | Rewrite Q4_K so the 6 bit scale rides inside `vpmaddwd` and the activation carries one scale per 256 values (`q4k_v2`), from the instruction census | FR-001 | Kernel 23.1 -> 30.1 GB/s (+30%). End to end unchanged: 37.2 against 37.3 tok/s. Kept behind `LLM_RS_Q4K_V2`, off by default, because the model loop and not the kernel sets the pace |
+| 18 | Check whether the isolated numbers are honest: `kinds` repeats one tensor sixteen times, so a 1 to 4 MB tensor sits in L3 and the GB/s figure is a cache number, not a streaming number. That is why every kernel win since attempt 1 failed to show up end to end | FR-001 | Warm L3 microbenchmark 30.1 GB/s against ~15 GB/s effective in the model |
+

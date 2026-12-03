@@ -11,6 +11,7 @@ use std::io;
 use crate::gguf::{Gguf, Value};
 use crate::packed::{gemv_fast, pack_q8_0, PackedQ8};
 use crate::q4k::{gemv_q4k, pack_q4_k, PackedQ4K};
+use crate::q4k_v2::PackedQ4KV2;
 use crate::q6k::{gemv_q6k, pack_q6_k, PackedQ6K};
 use crate::pool::Pool;
 use crate::quant::{quantize, ActQ8};
@@ -36,6 +37,7 @@ pub enum Mat {
     /// Q8_0 with four rows interleaved, see [`crate::packed4`].
     Q8x4(crate::packed4::PackedQ8x4),
     Q4K(PackedQ4K),
+    Q4KV2(PackedQ4KV2),
     Q6K(PackedQ6K),
     /// Plain f32 weights, used for F16 tensors and small matrices.
     F32 { data: Vec<f32>, rows: usize, cols: usize },
@@ -56,6 +58,7 @@ impl Mat {
             Mat::Q8(p) => p.rows,
             Mat::Q8x4(p) => p.rows,
             Mat::Q4K(p) => p.rows,
+            Mat::Q4KV2(p) => p.rows,
             Mat::Q6K(p) => p.rows,
             Mat::F32 { rows, .. } => *rows,
             Mat::Raw { rows, .. } => *rows,
@@ -67,6 +70,7 @@ impl Mat {
             Mat::Q8(p) => p.cols,
             Mat::Q8x4(p) => p.cols,
             Mat::Q4K(p) => p.cols,
+            Mat::Q4KV2(p) => p.cols,
             Mat::Q6K(p) => p.cols,
             Mat::F32 { cols, .. } => *cols,
             Mat::Raw { cols, .. } => *cols,
@@ -78,6 +82,7 @@ impl Mat {
             Mat::Q8(p) => gemv_fast(p, act),
             Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
             Mat::Q4K(p) => gemv_q4k(p, act),
+            Mat::Q4KV2(p) => crate::q4k_v2::gemv(p, act.wide()),
             Mat::Q6K(p) => gemv_q6k(p, act),
             Mat::F32 { data, rows, cols } => {
                 let x = crate::quant::dequantize(act);
@@ -125,6 +130,27 @@ impl Mat {
                 (0..p.cols)
                     .map(|i| p.q[r * p.cols + i] as f32 * p.scales[r * blocks + i / 32])
                     .collect()
+            }
+            Mat::Q4KV2(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let bi = r * bpr + b;
+                    for c in 0..4 {
+                        for i in 0..32 {
+                            let byte = p.qs[bi * 128 + c * 32 + i];
+                            out[b * 256 + c * 64 + i] = p.d[bi]
+                                * p.sc[bi * 8 + c * 2] as f32
+                                * (byte & 0x0f) as f32
+                                - p.dmin[bi] * p.mn[bi * 8 + c * 2] as f32;
+                            out[b * 256 + c * 64 + 32 + i] = p.d[bi]
+                                * p.sc[bi * 8 + c * 2 + 1] as f32
+                                * (byte >> 4) as f32
+                                - p.dmin[bi] * p.mn[bi * 8 + c * 2 + 1] as f32;
+                        }
+                    }
+                }
+                out
             }
             Mat::Q4K(p) => {
                 let bpr = p.cols / 256;
@@ -363,7 +389,12 @@ impl Model {
                 }
                 "Q4_K" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;
-                    mats.insert(t.name.clone(), Mat::Q4K(pack_q4_k(&raw, rows, cols)));
+                    let m = if crate::config::get().q4k_v2 {
+                        Mat::Q4KV2(crate::q4k_v2::pack(&raw, rows, cols))
+                    } else {
+                        Mat::Q4K(pack_q4_k(&raw, rows, cols))
+                    };
+                    mats.insert(t.name.clone(), m);
                 }
                 "Q6_K" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;

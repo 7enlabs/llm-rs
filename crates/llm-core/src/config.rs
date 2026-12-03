@@ -16,6 +16,8 @@ pub struct Config {
     pub force_raw: bool,
     /// `LLM_RS_NO_REPACK`: keep the plain per-row Q8_0 layout, for A/B runs.
     pub repack: bool,
+    /// Q4_K with integer scales and one activation scale per 256 values.
+    pub q4k_v2: bool,
 }
 
 fn read() -> Config {
@@ -25,6 +27,7 @@ fn read() -> Config {
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
+            q4k_v2: std::env::var("LLM_RS_Q4K_V2").is_ok(),
     }
 }
 
