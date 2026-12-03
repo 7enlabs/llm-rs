@@ -6,6 +6,9 @@
 //! repeats every 16 values, so the kernel unpacks 32 signed values and splits
 //! the dot in two halves.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 use crate::dequant::{f16_to_f32, Q6_K_SIZE, QK_K};
 use crate::quant::ActQ8;
 
@@ -22,7 +25,7 @@ pub struct PackedQ6K {
 }
 
 pub fn pack_q6_k(w: &[u8], rows: usize, cols: usize) -> PackedQ6K {
-    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(cols.is_multiple_of(QK_K), "cols must be a multiple of 256");
     let bpr = cols / QK_K;
     assert!(w.len() >= rows * bpr * Q6_K_SIZE, "weight buffer too small");
     let mut ql = Vec::with_capacity(rows * bpr * 128);
@@ -218,7 +221,10 @@ pub(crate) unsafe fn row(
 }
 
 pub fn gemv_q6k(p: &PackedQ6K, act: &ActQ8) -> Vec<f32> {
-    assert!(p.cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(
+        p.cols.is_multiple_of(QK_K),
+        "cols must be a multiple of 256"
+    );
     assert!(act.q.len() >= p.cols, "activation buffer too small");
     let bpr = p.cols / QK_K;
     let mut out = vec![0f32; p.rows];

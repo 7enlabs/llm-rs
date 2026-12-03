@@ -14,6 +14,9 @@
 //! unsigned 6 bit scales, eight unsigned 6 bit minimums, and one f32 each for `d`
 //! and `dmin`.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 use crate::dequant::{f16_to_f32, Q4_K_SIZE, QK_K};
 use crate::quant::ActQ8;
 
@@ -98,7 +101,7 @@ unsafe fn requant_32_avx2(src: *const i8, dst: *mut i8, inv: f32) -> i32 {
 pub fn requantize(act: &ActQ8) -> ActQ8K {
     let n = act.q.len();
     assert!(
-        n % QK_K == 0,
+        n.is_multiple_of(QK_K),
         "activation must be a whole number of super blocks"
     );
     let nb = n / QK_K;
@@ -186,7 +189,7 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 }
 
 pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ4KV2 {
-    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(cols.is_multiple_of(QK_K), "cols must be a multiple of 256");
     let bpr = cols / QK_K;
     assert!(w.len() >= rows * bpr * Q4_K_SIZE, "weight buffer too small");
     let n = rows * bpr;
@@ -406,7 +409,7 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ4KV2 {
             }
             let span = (block_max - block_min).max(1e-8);
             let dmin = span / 255.0;
-            let bi = (r * bpr + b) as usize;
+            let bi = r * bpr + b;
             p.dmin[bi] = dmin;
 
             // One step per sub block, carried in `sc`, against a super block scale `d` chosen
@@ -470,6 +473,7 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ4KV2 {
 /// `acts.len()` floats and `acts` may not be longer than four.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn row4_raw(
     qs: *const u8,
     sc: *const i16,

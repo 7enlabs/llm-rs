@@ -7,6 +7,9 @@
 //! Each byte of nibbles holds two weights 32 apart inside a 64 value chunk, so
 //! one 32-byte load yields 32 low and 32 high values.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 use crate::dequant::{f16_to_f32, Q4_K_SIZE, QK_K};
 use crate::quant::{ActQ8, QK};
 
@@ -41,7 +44,7 @@ impl PackedQ4K {
 }
 
 pub fn pack_q4_k(w: &[u8], rows: usize, cols: usize) -> PackedQ4K {
-    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(cols.is_multiple_of(QK_K), "cols must be a multiple of 256");
     let bpr = cols / QK_K;
     assert!(w.len() >= rows * bpr * Q4_K_SIZE, "weight buffer too small");
     let mut qs = Vec::with_capacity(rows * bpr * 128);
@@ -73,65 +76,6 @@ pub fn pack_q4_k(w: &[u8], rows: usize, cols: usize) -> PackedQ4K {
 /// One full row of the Q4_K product, AVX2, unpacking inside the loop so feature
 /// detection happens once per row instead of once per chunk.
 #[cfg(target_arch = "x86_64")]
-/// Reference implementation: float scales per sub-block, used by tests to bound the
-/// distance between the vectorised path and the arithmetic it replaced.
-#[cfg(test)]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn row_avx2(
-    qs: *const u8,
-    sc: *const f32,
-    mn: *const f32,
-    aq: *const i8,
-    ad: *const f32,
-    asum: *const i32,
-    nblk: usize,
-) -> f32 {
-    use std::arch::x86_64::*;
-    let mask = _mm256_set1_epi8(0x0f);
-    let ones = _mm256_set1_epi16(1);
-    let mut acc = 0f32;
-    for b in 0..nblk {
-        let qp = qs.add(b * 128);
-        let sp = sc.add(b * 8);
-        let mp = mn.add(b * 8);
-
-        for c in 0..4 {
-            let raw = _mm256_loadu_si256(qp.add(c * 32) as *const __m256i);
-            let lo = _mm256_and_si256(raw, mask);
-            let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask);
-            let alo = _mm256_loadu_si256(aq.add(b * 256 + c * 64) as *const __m256i);
-            let ahi = _mm256_loadu_si256(aq.add(b * 256 + c * 64 + 32) as *const __m256i);
-
-            let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), ones);
-            let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), ones);
-            let mut slo = _mm_add_epi32(
-                _mm256_castsi256_si128(plo),
-                _mm256_extracti128_si256(plo, 1),
-            );
-            let mut shi = _mm_add_epi32(
-                _mm256_castsi256_si128(phi),
-                _mm256_extracti128_si256(phi, 1),
-            );
-            slo = _mm_hadd_epi32(slo, slo);
-            shi = _mm_hadd_epi32(shi, shi);
-
-            let dlo = *ad.add(b * 8 + c * 2);
-            let dhi = *ad.add(b * 8 + c * 2 + 1);
-            acc += dlo
-                * (*sp.add(c * 2) * _mm_cvtsi128_si32(_mm_hadd_epi32(slo, slo)) as f32
-                    - *mp.add(c * 2) * *asum.add(b * 8 + c * 2) as f32);
-            acc += dhi
-                * (*sp.add(c * 2 + 1) * _mm_cvtsi128_si32(_mm_hadd_epi32(shi, shi)) as f32
-                    - *mp.add(c * 2 + 1) * *asum.add(b * 8 + c * 2 + 1) as f32);
-        }
-    }
-    acc
-}
-
-/// Vectorised variant: no horizontal reduction inside the loop and no scalar float
-/// chain. Products stay in f32 lanes until the end of the superblock, so the order of
-/// the float additions differs from [`row_avx2`] in the last bits; the difference is
-/// bounded and checked by `vec_path_close_to_scalar_path`.
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn row_avx2_vec(
     qs: *const u8,
@@ -252,7 +196,10 @@ pub(crate) unsafe fn row(
 
 /// int8 matrix-vector product for packed Q4_K weights.
 pub fn gemv_q4k(p: &PackedQ4K, act: &ActQ8) -> Vec<f32> {
-    assert!(p.cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(
+        p.cols.is_multiple_of(QK_K),
+        "cols must be a multiple of 256"
+    );
     assert!(act.q.len() >= p.cols, "activation buffer too small");
     let bpr = p.cols / QK_K;
     let mut out = vec![0f32; p.rows];

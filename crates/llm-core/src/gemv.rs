@@ -8,6 +8,9 @@
 //! assembly engine. Saturation is bounded: two paired lanes peak at 2 * 128 *
 //! 127 = 32512, inside i16, unless both operands sit at the extremes at once.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 use crate::dequant::{f16_to_f32, Q8_0_SIZE, QK8_0};
 use crate::quant::ActQ8;
 

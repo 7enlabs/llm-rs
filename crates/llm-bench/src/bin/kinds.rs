@@ -45,11 +45,11 @@ fn main() {
         let cols = t.cols() as usize;
         let bytes = (rows * cols / 2) as f64;
         let mat = match t.kind {
-            "Q4_K" if cols % 256 == 0 => {
+            "Q4_K" if cols.is_multiple_of(256) => {
                 let raw = g.read_tensor(&path, &t.name).expect("tensor");
                 Mat::Q4K(pack_q4_k(&raw, rows, cols))
             }
-            "Q6_K" if cols % 256 == 0 => {
+            "Q6_K" if cols.is_multiple_of(256) => {
                 let raw = g.read_tensor(&path, &t.name).expect("tensor");
                 Mat::Q6K(pack_q6_k(&raw, rows, cols))
             }
@@ -94,7 +94,7 @@ fn main() {
                 cols
             );
         }
-        if t.kind == "Q4_K" && cols % 256 == 0 {
+        if t.kind == "Q4_K" && cols.is_multiple_of(256) {
             let raw = g.read_tensor(&path, &t.name).expect("tensor");
             let p2 = q4k_v2::pack(&raw, rows, cols);
             let act2 = q4k_v2::requantize(&act);
