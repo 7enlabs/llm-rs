@@ -95,6 +95,13 @@ for t in 1 4; do
   # Reported every run so the gap stays visible, but it does not gate the release.
   if [ "$t" = 1 ]; then
     note "T1 stretch, 1 thread" "$got tok/s (stretch $t1_stretch, needs 28 GB/s in model; not gating)"
+    # One token moves about 418 MB, so tok/s times 0.418 is the traffic the engine actually
+    # sustains, and dividing by the ceiling measured above says how much of the machine it
+    # uses. llama.cpp reaches about 73% on this box; the target 54 is 68% at a 33 GB/s
+    # ceiling. Printing it makes a low reading mean something.
+    if [ -n "${ceiling:-}" ]; then
+      note "T1 efficiency" "$(python3 -c "print(f'{float('$got') * 0.418 / float('$ceiling') * 100:.0f}% of the ${ceiling} GB/s ceiling')" 2>/dev/null)"
+    fi
   fi
 done
 
