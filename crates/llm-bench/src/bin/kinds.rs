@@ -10,6 +10,7 @@ use std::time::Instant;
 use llm_core::gguf::Gguf;
 use llm_core::model::Mat;
 use llm_core::q4k::pack_q4_k;
+use llm_core::q4k_v2;
 use llm_core::q6k::pack_q6_k;
 use llm_core::quant::{quantize, ActQ8};
 use llm_core::packed::pack_q8_0;
@@ -78,6 +79,33 @@ fn main() {
                 cols
             );
         }
+        if t.kind == "Q4_K" && cols % 256 == 0 {
+            let raw = g.read_tensor(&path, &t.name).expect("tensor");
+            let p2 = q4k_v2::pack(&raw, rows, cols);
+            let act2 = q4k_v2::requantize(&act);
+            q4k_v2::gemv(&p2, &act2);
+            let t1 = Instant::now();
+            let mut sink2 = 0f32;
+            for _ in 0..repeats {
+                let out = q4k_v2::gemv(&p2, &act2);
+                sink2 += out[0];
+            }
+            let d2 = t1.elapsed().as_secs_f64();
+            if std::env::var("LLM_RS_KINDS_VERBOSE").is_ok() {
+                println!(
+                    "  {:<28} {:<5} {:>10.1} GB/s  (integer scales)",
+                    t.name,
+                    "Q4KV2",
+                    bytes * repeats as f64 / d2 / 1e9
+                );
+            }
+            let e = total.entry("Q4KV2").or_insert((0.0, 0.0, 0));
+            e.0 += bytes * repeats as f64;
+            e.1 += d2;
+            e.2 += 1;
+            std::hint::black_box(sink2);
+        }
+
         let e = total.entry(label).or_insert((0.0, 0.0, 0));
         e.0 += bytes * repeats as f64;
         e.1 += dt;
