@@ -2,7 +2,7 @@
 
 **Feature branch**: `002-thread-claim`
 **Created**: 2026-12-03
-**Status**: Reopened. The closure was wrong: llama.cpp on the same 4 vCPU box goes 47.9 -> 87.5 tok/s from one thread to four (1.83x) while our engine goes 39.8 -> 40.4 (1.01x). 'Bandwidth saturated' does not explain a 2x gap, so the pool is the defect after all.
+**Status**: Claim pool built, measured, rejected. On the same box and the same run: claim gives 32.4 tok/s at one worker and 32.7 at four, static split gives 39.9 and 39.5. Whichever way it is sliced, handing rows out at run time is slower here, so the scaling gap is not in the dispatch. Next hypothesis to test is the kernel's per-thread memory behaviour, not the pool.
 
 ## Why this exists
 
