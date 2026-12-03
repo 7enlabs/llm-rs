@@ -54,6 +54,23 @@ pub enum Mat {
     },
 }
 
+impl Mat {
+    /// Bytes the kernel actually reads for one pass over this matrix.
+    pub fn read_bytes(&self) -> usize {
+        match self {
+            Mat::Q4KV2(p) => p.qs.len() + p.sc.len() * 2 + p.mn.len() + (p.d.len() + p.dmin.len()) * 4,
+            Mat::Q6KV2(p) => p.ql.len() + p.qh.len() + p.si.len() + p.d.len() * 4,
+            Mat::Q8(p) => p.q.len() + p.scales.len() * 4,
+            Mat::Q8x4(p) => p.q.len() + p.scales.len() * 4,
+            Mat::Q4K(p) => p.qs.len() + (p.sc.len() + p.mn.len()) * 4,
+            Mat::Q6K(p) => p.ql.len() + p.qh.len() + p.sc.len() * 4,
+            Mat::F32 { data, .. } => data.len() * 4,
+            Mat::Raw { raw, .. } => raw.len(),
+        }
+    }
+}
+
+
 /// Coarse phase timers, off unless `LLM_RS_PHASE` is set. They exist because the
 /// microbenchmarks kept disagreeing with the model: a kernel can be 30 percent
 /// faster on a warm tensor and change nothing here, so the model itself has to say
@@ -66,6 +83,10 @@ pub mod phase {
     pub static NORM_QUANT: AtomicU64 = AtomicU64::new(0);
     pub static Q4: AtomicU64 = AtomicU64::new(0);
     pub static Q6: AtomicU64 = AtomicU64::new(0);
+    /// The single 151936 x 1024 matrix that produces logits: 127 MB of every token.
+    pub static LOGITS: AtomicU64 = AtomicU64::new(0);
+    /// Bytes of weights read, so throughput per token is measured, not assumed.
+    pub static BYTES: AtomicU64 = AtomicU64::new(0);
     pub static OTH: AtomicU64 = AtomicU64::new(0);
     static ON: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -92,9 +113,11 @@ pub mod phase {
         let q4 = Q4.load(Ordering::Relaxed) as f64 / 1e6;
         let q6 = Q6.load(Ordering::Relaxed) as f64 / 1e6;
         let oth = OTH.load(Ordering::Relaxed) as f64 / 1e6;
+        let lg = LOGITS.load(Ordering::Relaxed) as f64 / 1e6;
         let total = m + a + n;
+        let bytes = BYTES.load(Ordering::Relaxed) as f64 / 1e6;
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] attention {a:.1} norm+quant {n:.1} accounted {total:.1}"
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} attention {a:.1} norm+quant {n:.1} accounted {total:.1}"
         )
     }
 }
@@ -663,9 +686,10 @@ impl Model {
             if timed {
                 let ns = t0.elapsed().as_nanos();
                 phase::add(&phase::MATMUL, ns);
+                phase::BYTES.fetch_add(m.read_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
                 match m {
                     Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
-                    Mat::Q6K(_) => phase::add(&phase::Q6, ns),
+                    Mat::Q6K(_) | Mat::Q6KV2(_) => phase::add(&phase::Q6, ns),
                     _ => phase::add(&phase::OTH, ns),
                 }
             }
@@ -778,7 +802,29 @@ impl Model {
         }
 
         let xf = rmsnorm(&x, &self.out_norm, c.eps);
-        mm(&self.tok_embd, &quantize(&xf), pool)
+        let last = quantize(&xf);
+        // Diagnostic: the logits matrix runs 37% below its standalone rate inside the model.
+        // Running it twice separates "the kernel is slow here" from "the first pass pays for
+        // something" (page faults, TLB, a cold output buffer).
+        let twice = {
+            static TWICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TWICE.get_or_init(|| std::env::var("LLM_RS_LOGITS_TWICE").is_ok())
+        };
+        if twice {
+            let t0 = std::time::Instant::now();
+            let first = mm(&self.tok_embd, &last, pool);
+            let first_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let t1 = std::time::Instant::now();
+            let second = mm(&self.tok_embd, &last, pool);
+            let second_ms = t1.elapsed().as_secs_f64() * 1e3;
+            if phase::enabled() {
+                eprintln!("logits pass 1 {first_ms:.2} ms, pass 2 {second_ms:.2} ms");
+            }
+            std::hint::black_box(&first);
+            second
+        } else {
+            mm(&self.tok_embd, &last, pool)
+        }
     }
 }
 
