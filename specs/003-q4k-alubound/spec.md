@@ -131,3 +131,19 @@ about a sixth of the bytes. That is the first place to spend instructions. Done 
 independent accumulators took it from 8.5 to 9.3 GB/s and decode from 35.9 to 37.1 tok/s; the
 rest needs 16 value granularity handled in one pass, the way ggml does, not a 16 value
 horizontal reduce per group.
+
+### Q6_K instruction census (objdump of `q6k::row_avx2`, 220 instructions)
+
+| group | count | where |
+|---|---:|---|
+| unpack (and/srl/sll/or/add/sub) | 21 | nibble plus two high bits |
+| dots (`vpmaddubsw` + `vpmaddwd`) | 16 | eight 32 value groups |
+| reductions (`vphaddd`, `vpshufd`, `vpaddd`, `vextracti128`) | 58 | two 16 value halves per group |
+| sign tricks (`vpsignb`) | 12 | signed q times signed a |
+| scalar tail (`vaddss`, `vmovshdup`, `vcvtdq2ps`) | 8 | one per row |
+
+The reductions are the single largest block, and they exist because Q6_K changes scale every 16
+values. The three ways to remove them were all measured and all lost: vector fma with a built
+scale vector (7.2 GB/s), four rows sharing loads (5.2 GB/s), and integer scale baking (rejected
+earlier at 35.1 versus 35.4 tok/s). That is the structural floor of this design, not a missing
+trick.
