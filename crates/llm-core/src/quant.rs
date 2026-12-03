@@ -3,6 +3,9 @@
 //! This mirrors what the assembly engine does before every matmul: activations
 //! never stay in f32 through the dot product.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 pub const QK: usize = 32;
 
 #[derive(Debug, Clone, Default)]

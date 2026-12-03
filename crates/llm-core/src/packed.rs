@@ -4,6 +4,9 @@
 //! naive GEMV decodes a half float and builds a new slice for every block. That
 //! measured 2.6 GB/s. Packing once at load moves both costs out of the hot loop.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 use crate::dequant::{f16_to_f32, Q8_0_SIZE, QK8_0};
 use crate::quant::ActQ8;
 
@@ -25,7 +28,7 @@ impl PackedQ8 {
 
 /// Repack a Q8_0 weight buffer into contiguous values and f32 scales.
 pub fn pack_q8_0(w: &[u8], rows: usize, cols: usize) -> PackedQ8 {
-    assert!(cols % QK8_0 == 0, "cols must be a multiple of 32");
+    assert!(cols.is_multiple_of(QK8_0), "cols must be a multiple of 32");
     let bpr = cols / QK8_0;
     assert!(w.len() >= rows * bpr * Q8_0_SIZE, "weight buffer too small");
     let mut q = Vec::with_capacity(rows * cols);

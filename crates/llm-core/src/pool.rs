@@ -574,6 +574,7 @@ impl Pool {
         self.sent.load(Ordering::Relaxed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn gemv_mat(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
         let (out, sent) = self.dispatch_mat(m, act);
         self.finish(sent);
@@ -590,7 +591,7 @@ impl Pool {
             return None;
         };
         let n = acts.len();
-        if n < 2 || n > 4 {
+        if !(2..=4).contains(&n) {
             return None;
         }
         #[cfg(not(target_arch = "x86_64"))]

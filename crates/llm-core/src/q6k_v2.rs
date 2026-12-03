@@ -12,6 +12,9 @@
 //! 256 values (`ActQ8K`), the block factor is applied once per super block instead of
 //! sixteen times.
 
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
 use crate::dequant::{f16_to_f32, Q6_K_SIZE, QK_K};
 use crate::q4k_v2::ActQ8K;
 
@@ -40,7 +43,7 @@ pub fn pack_stream<R: std::io::Read>(
     rows: usize,
     cols: usize,
 ) -> std::io::Result<PackedQ6KV2> {
-    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(cols.is_multiple_of(QK_K), "cols must be a multiple of 256");
     let bpr = cols / QK_K;
     let n = rows * bpr;
     let mut ql = Vec::with_capacity(n * 128);
@@ -74,7 +77,7 @@ pub fn pack_stream<R: std::io::Read>(
 }
 
 pub fn pack(w: &[u8], rows: usize, cols: usize) -> PackedQ6KV2 {
-    assert!(cols % QK_K == 0, "cols must be a multiple of 256");
+    assert!(cols.is_multiple_of(QK_K), "cols must be a multiple of 256");
     let bpr = cols / QK_K;
     assert!(w.len() >= rows * bpr * Q6_K_SIZE, "weight buffer too small");
     let n = rows * bpr;
