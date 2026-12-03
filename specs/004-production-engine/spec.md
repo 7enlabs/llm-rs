@@ -167,6 +167,26 @@ Against v1 (106 instructions per block) v2 still issues more, but reads 25% less
 genuinely faster: five paired rounds in the real model, one thread, v1 median **48.8** tok/s,
 v2 median **51.2**, v2 ahead 5/5.
 
+## Measured, not assumed: bytes and rates per token
+
+The phase counter now adds up the bytes each matrix actually reads, so throughput is measured
+rather than inferred from the file size. One token moves **420 MB** (the 407 MB figure used
+earlier was the file on disk, not the read traffic), and the split is:
+
+| one token, one thread | ms | share |
+|---|---:|---:|
+| Q4_K v2 matrices | 9.34 | 51% |
+| Q6_K v2 matrices (127 MB of it is `token_embd` for logits) | 7.41 | 40% |
+| attention | 1.66 | 9% |
+
+That is 420 MB in 18.4 ms, or **22.8 GB/s end to end** against 26–29 GB/s for the same
+kernels run standalone. The logits matrix alone measures 5.2 ms (24.4 GB/s), and running it
+twice in a row gives 5.2 ms both times, so the shortfall is the kernel, not a first pass cost,
+a page fault or a cold buffer.
+
+So T1 is a kernel question with a number on it: 60 tok/s over 420 MB needs **25.2 GB/s
+sustained**, and the engine moves 22.8. Everything else is already inside its budget.
+
 ## Where a single thread's time actually goes
 
 `perf record` on one thread, 96 tokens:
