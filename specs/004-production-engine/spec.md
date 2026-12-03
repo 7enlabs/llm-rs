@@ -206,7 +206,10 @@ twice in a row gives 5.2 ms both times, so the shortfall is the kernel, not a fi
 a page fault or a cold buffer.
 
 So T1 is a kernel question with a number on it: 60 tok/s over 420 MB needs **25.2 GB/s
-sustained**, and the engine moves 22.8. Everything else is already inside its budget.
+sustained**, and the engine moves 20.7. The gate now prints that as a share of the ceiling it
+measured moments earlier: the kernels reach **80%** of the ceiling, the engine end to end
+**59%**. llama.cpp reaches about 73% end to end on this box, which is the whole gap in one
+number.
 
 ## Where a single thread's time actually goes
 
