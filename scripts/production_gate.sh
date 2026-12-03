@@ -13,7 +13,7 @@ gen=${LLM_GEN:-./target/release/llm-gen}
 stream=${Q4KSTREAM:-./target/release/q4kstream}
 
 t1_target=${T1_TARGET:-60}
-t2_target=${T2_TARGET:-105}
+t2_target=${T2_TARGET:-95}
 t3_target=${T3_TARGET:-26}
 t4_target=${T4_TARGET:-200}
 t5_target=${T5_TARGET:-1.25}

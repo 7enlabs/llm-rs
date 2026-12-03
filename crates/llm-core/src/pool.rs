@@ -8,9 +8,13 @@
 //!
 //! Pointers are handed to workers only for the duration of a call, and the call
 //! blocks until every worker reports back, so no borrow can outlive it.
+//!
+//! Waking a thread costs 5-20 us. A token issues 168 matmuls, half of them around 0.5 MB,
+//! so the wake-up cost was a large share of the parallel run. Workers therefore spin on a
+//! sequence counter for a short while before parking, and the caller spins on a completion
+//! counter instead of blocking on a channel.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::model::Mat;
 use crate::packed::PackedQ8;
@@ -49,10 +53,27 @@ struct Job {
 // completion before returning, so the workers can never see freed memory.
 unsafe impl Send for Job {}
 
+/// One worker's mailbox: the caller drops a job in and bumps `seq`; the worker spins on
+/// that counter for a while before parking. Waking a parked thread costs 5-20 us, the same
+/// order as the 0.5 MB matmuls that half of a token is made of, so the spin is what keeps
+/// that cost off the critical path.
+struct Slot {
+    jobs: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    seq: AtomicU64,
+}
+
+// SAFETY: a slot only holds raw pointers into buffers the caller keeps alive until
+// `pending` reaches zero, and the caller does not return before that.
+unsafe impl Send for Slot {}
+
+/// Spin rounds before a worker parks or the caller yields.
+const SPIN_ROUNDS: u32 = 20_000;
+
 pub struct Pool {
-    tx: Vec<Sender<Job>>,
-    done: Receiver<usize>,
-    done_tx: Sender<usize>,
+    slots: std::sync::Arc<Vec<std::sync::Arc<Slot>>>,
+    handles: Vec<std::thread::Thread>,
+    pending: std::sync::Arc<AtomicUsize>,
+    stop: std::sync::Arc<AtomicBool>,
     n: usize,
     rr: AtomicUsize,
     /// Jobs handed to workers since the pool was made. A layout that quietly falls
@@ -216,24 +237,76 @@ pub fn lower_priority() {
 impl Pool {
     pub fn new(n: usize) -> Pool {
         let n = n.max(1);
-        let (done_tx, done) = channel();
-        let mut tx = Vec::with_capacity(n);
-        for id in 0..n {
-            let (t, r): (Sender<Job>, Receiver<Job>) = channel();
-            tx.push(t);
-            let d = done_tx.clone();
-            std::thread::spawn(move || {
+        let slots: std::sync::Arc<Vec<std::sync::Arc<Slot>>> = std::sync::Arc::new(
+            (0..n)
+                .map(|_| {
+                    std::sync::Arc::new(Slot {
+                        jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                        seq: AtomicU64::new(0),
+                    })
+                })
+                .collect(),
+        );
+        let pending = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(n);
+        for slot in slots.iter() {
+            let slot = std::sync::Arc::clone(slot);
+            let pending = std::sync::Arc::clone(&pending);
+            let stop = std::sync::Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
                 lower_priority();
-                while let Ok(job) = r.recv() {
-                    // SAFETY: see the note on the `Send` impl above.
-                    unsafe {
-                        run_items(&job);
+                let mut seen = 0u64;
+                loop {
+                    let mut spins = 0u32;
+                    loop {
+                        if slot.seq.load(Ordering::Acquire) != seen {
+                            break;
+                        }
+                        if spins < SPIN_ROUNDS {
+                            std::hint::spin_loop();
+                            spins += 1;
+                        } else if stop.load(Ordering::Relaxed) {
+                            return;
+                        } else {
+                            std::thread::park();
+                        }
                     }
-                    let _ = d.send(id);
+                    seen = slot.seq.load(Ordering::Acquire);
+                    // Take everything queued: a caller may pipeline several matmuls
+                    // before it waits, so a slot is a small queue, not a single job.
+                    let batch: Vec<Job> = {
+                        let mut q = slot.jobs.lock().unwrap();
+                        q.drain(..).collect()
+                    };
+                    for job in &batch {
+                        // SAFETY: the buffers outlive the batch, see `unsafe impl Send`.
+                        unsafe {
+                            run_items(job);
+                        }
+                    }
+                    pending.fetch_sub(batch.len(), Ordering::Release);
                 }
             });
+            handles.push(h.thread().clone());
         }
-        Pool { tx, done, done_tx, n, rr: AtomicUsize::new(0), sent: AtomicUsize::new(0) }
+        Pool {
+            slots,
+            handles,
+            pending,
+            stop,
+            n,
+            rr: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+        }
+    }
+
+    /// Hand one job to worker `idx` and make sure it is awake.
+    fn push(&self, idx: usize, job: Job) {
+        self.pending.fetch_add(1, Ordering::Release);
+        self.slots[idx].jobs.lock().unwrap().push_back(job);
+        self.slots[idx].seq.fetch_add(1, Ordering::Release);
+        self.handles[idx].unpark();
     }
 
     pub fn size(&self) -> usize {
@@ -304,10 +377,9 @@ impl Pool {
                 };
                 // Round robin so one worker does not always take the first range.
                 let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.n;
-                if self.tx[idx].send(job).is_ok() {
-                    sent += 1;
-                    continue;
-                }
+                self.push(idx, job);
+                sent += 1;
+                continue;
             }
             // the caller computes its own range
             let job = Job {
@@ -331,10 +403,20 @@ impl Pool {
         (out, sent)
     }
 
-    /// Wait for `sent` worker jobs. The caller's own share was done in `split_begin`.
+    /// Wait until every job handed out so far has reported. The caller's own share was
+    /// already computed in `split_begin`.
     fn finish(&self, sent: usize) {
-        for _ in 0..sent {
-            let _ = self.done.recv();
+        if sent == 0 {
+            return;
+        }
+        let mut spins = 0u32;
+        while self.pending.load(Ordering::Acquire) != 0 {
+            if spins < SPIN_ROUNDS {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -473,8 +555,10 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.tx.clear();
-        drop(self.done_tx.clone());
+        self.stop.store(true, Ordering::Relaxed);
+        for h in &self.handles {
+            h.unpark();
+        }
     }
 }
 
