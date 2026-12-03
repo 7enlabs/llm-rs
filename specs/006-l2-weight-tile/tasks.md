@@ -27,3 +27,20 @@ The last-resort number from the same run, for what it is worth: 2.73 G instructi
 instructions per cycle for the whole sweep. It cannot be attributed per pass, because the bench
 allocates and zeroes an output vector per call, and that bookkeeping is most of the instruction
 count. It is not evidence for or against the traffic model.
+
+## What the first measurement actually found
+
+The two-calls-over-the-same-rows experiment (added to `gemm4`) answered the question the spec was
+built on, and the answer is no:
+
+* rows are **not** reused across calls: B=8 costs 1.9x the time of B=4, not 1.0x, so a second call
+  pays for the weights again;
+* and it does not matter, because the batched kernel already issues only **9.4 GB/s** of a 33 GB/s
+  machine. It is compute bound at **66.8 GMAC/s**, about a sixth of AVX2 peak.
+
+So the order of work changes. The kernel task is no longer "hold a row tile in L2 for many
+activations"; it is "**fewer instructions per multiply-add in the unpack**", i.e. the dot-product
+formulation with `maddubs`/`madd` on pre-scaled integers rather than widening each nibble to f32.
+That is a different kernel than this spec describes, and it should be measured with MAC per
+instruction on a cache resident matrix first, exactly as `kernel_probe` already does for the
+256-bit path.

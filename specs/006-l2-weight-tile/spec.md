@@ -49,3 +49,39 @@ closed, and the spec is not "done" while that line says 1.6x.
 
 Writing a general GEMM library. Eight or sixteen activations, one tile size measured, one kernel
 per quantisation whose matrices dominate traffic (Q4_K). Everything else stays on the row path.
+
+## Amendment: the traffic premise is falsified too, by the same metric
+
+`gemm4` credits every activation with a full pass of the matrix, so "effective GB/s" rises when
+batching reuses rows. Read that way, the batched kernel looked like it was at the machine ceiling
+(37.5 GB/s of 35). It is not. The metric divides by B and hides the only number that matters: how
+much a batch actually costs.
+
+Real traffic, one pass of a 37.7 MB matrix:
+
+| run | time | MAC throughput | traffic actually issued |
+|---|---|---|---|
+| B=1, one at a time | 1.48 ms | 45 GMAC/s | **25.5 GB/s**, at the ceiling |
+| B=4, batched | 4.02 ms | **66.8 GMAC/s** | **9.4 GB/s**, a third of the ceiling |
+| B=8 as two batched calls | 7.69 ms | 69.9 GMAC/s | 9.8 GB/s |
+| B=16 as four batched calls | 15.19 ms | 70.7 GMAC/s | 9.9 GB/s |
+
+Two things follow. First, **calling the kernel twice over the same rows does not halve traffic**:
+B=8 costs 1.9x the time of B=4, so the second call pays full price. Rows are not being reused
+across calls, and the L2 tile idea in this spec would only work if the weight block stayed in
+registers inside one call, which is exactly task 2 and not something a second call can fake.
+
+Second and more important: **the batched kernel is compute bound, not bandwidth bound.** It issues
+9.4 GB/s while the machine delivers 33. It reaches 66.8 GMAC/s, which at 3 GHz is 22 MAC per
+cycle, against the 128 an AVX2 FMA could retire in principle. Roughly a sixth of the arithmetic
+capacity, because unpacking four-bit weights into registers costs more instructions than the
+multiply it feeds.
+
+So the gap to llama.cpp is not blocking (spec 005) and not traffic per token (the first half of
+this spec). It is **instructions per multiply-add inside the unpack loop**, which is why llama.cpp
+uses `maddubs`/`madd` dot products against pre-scaled integers instead of widening every nibble to
+f32.
+
+The requirements above stand as written. What changes is which one is worth doing first: FR-001's
+traffic counter is no longer the measurement that decides the plan, and the kernel work is now
+about instruction count per MAC, not about cache residency.

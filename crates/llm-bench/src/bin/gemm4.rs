@@ -33,7 +33,7 @@ fn main() {
     let p = pack(&raw, rows, cols);
     let mb = (rows as f64 * cols as f64) * 4.5 / 8.0 / 1e6; // 4.5 bits per weight
 
-    let acts: Vec<_> = (0..4)
+    let acts: Vec<_> = (0..16)
         .map(|k| {
             let x: Vec<f32> = (0..cols)
                 .map(|i| ((i * 7 + k * 13) % 41) as f32 * 0.03 - 0.6)
@@ -64,6 +64,30 @@ fn main() {
             best_batch * 1e3,
             mb * per / (best_batch * 1e3),
             best_one / best_batch
+        );
+    }
+    // The engine's kernel refuses more than four activations, so eight and sixteen can only be
+    // reached by calling it two or four times over the same rows. If those rows are still in L1
+    // the second call costs cache hits instead of bus traffic, which is the whole question this
+    // spec turns on: does the weight matrix cross the bus once per four tokens, or once per row
+    // tile? Effective GB/s credits every activation with a full pass, so it doubles when the
+    // traffic halves.
+    for groups in [2usize, 4] {
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for g in 0..groups {
+                std::hint::black_box(gemm(&p, &acts[g * 4..g * 4 + 4]));
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        let per = (groups * 4) as f64;
+        println!(
+            "B={:<3} batched x{} rows reused {:6.2} ms ({:5.1} GB/s effective)",
+            groups * 4,
+            groups,
+            best * 1e3,
+            mb * per / (best * 1e3)
         );
     }
     println!("matrix {rows}x{cols}, {mb:.1} MB at 4.5 bits");
