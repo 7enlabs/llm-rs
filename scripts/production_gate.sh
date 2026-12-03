@@ -150,6 +150,11 @@ if [ -x "$stream" ]; then
   # day: 60% of the machine's own single-thread stream rate. A fixed 26 GB/s failed on a slow
   # neighbour an hour after passing on the same binary.
   t3_share=${T3_SHARE:-0.60}
+  # Same rule as T1 and T4: the ceiling that matters is the one measured next to this run. T3
+  # streams for a fraction of a second, so a ceiling sampled minutes earlier says nothing about
+  # the neighbours that are here now.
+  c_t3=$(calibrate)
+  [ -n "$c_t3" ] && ceiling=$c_t3
   if [ -n "${ceiling:-}" ]; then
     t3_eff=$(python3 -c "print(f'{$t3_share * $ceiling:.1f}')")
   else
