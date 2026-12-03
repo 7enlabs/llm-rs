@@ -1,3 +1,10 @@
+// These benches measure the AVX2 kernels themselves, so they are built for x86_64 only rather
+// than given a scalar twin: a benchmark of vector code that falls back to scalar measures nothing.
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    eprintln!("stream_probe: this bench measures AVX2 kernels and is built for x86_64 only");
+}
+
 // The row kernel alone reads at 31.8 GB/s on one matrix. The model reads at 22-23. The
 // difference is 168 separate matrices per token, each cold. This probe rebuilds that shape:
 // the real tensor list of Qwen3-0.6B (168 matmuls, 418 MB) and three row orders.
@@ -6,12 +13,17 @@
 //   c  two rows per iteration, two accumulator chains
 // Whichever wins decides what the decode loop should do; the arithmetic is identical in all
 // three, so a speed difference is pure addressing.
+#[cfg(target_arch = "x86_64")]
 use llm_core::q4k_v2::{pack, requantize, PackedQ4KV2};
+#[cfg(target_arch = "x86_64")]
 use llm_core::quant::quantize;
+#[cfg(target_arch = "x86_64")]
 use std::time::Instant;
 
+#[cfg(target_arch = "x86_64")]
 const QK: usize = 256;
 
+#[cfg(target_arch = "x86_64")]
 fn shapes() -> Vec<(usize, usize)> {
     // (rows, cols) as packed: attention and mlp for 28 layers, plus the output matrix.
     let (h, inter, kv) = (1024usize, 3072usize, 1024usize);
@@ -29,6 +41,7 @@ fn shapes() -> Vec<(usize, usize)> {
     v
 }
 
+#[cfg(target_arch = "x86_64")]
 fn make(rows: usize, cols: usize) -> PackedQ4KV2 {
     let bpr = cols / QK;
     let mut raw = vec![0u8; rows * bpr * 144];
@@ -106,6 +119,7 @@ unsafe fn row(
     _mm_cvtss_f32(_mm_hadd_ps(v, v))
 }
 
+#[cfg(target_arch = "x86_64")]
 fn run(mat: &PackedQ4KV2, q: &[i8], d: &[f32], bsum: &[i32], mode: u8) -> f32 {
     let blk = mat.cols / QK;
     let (mut s1, mut s2) = (0f32, 0f32);
@@ -151,6 +165,7 @@ unsafe fn row_pf(
     row(p, r, aq, ad, ab, blk)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn main() {
     let list = shapes();
     let mats: Vec<PackedQ4KV2> = list.iter().map(|&(r, c)| make(r, c)).collect();

@@ -1,3 +1,10 @@
+// These benches measure the AVX2 kernels themselves, so they are built for x86_64 only rather
+// than given a scalar twin: a benchmark of vector code that falls back to scalar measures nothing.
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    eprintln!("kernel_probe: this bench measures AVX2 kernels and is built for x86_64 only");
+}
+
 // What inside the row kernel actually costs the 25%?
 //
 // Three variants, same packed weights, timing only (two of them compute nonsense on purpose):
@@ -6,11 +13,16 @@
 //              the unpack is not the cost and every repack idea is aimed at the wrong target.
 //   unroll2  - two super-blocks per iteration with two accumulator chains, still correct math.
 // Prints GB/s of weights read, best of 20, at a matrix size that does not fit in cache.
+#[cfg(target_arch = "x86_64")]
 use llm_core::q4k_v2::{gemv, pack, requantize, ActQ8K, PackedQ4KV2};
+#[cfg(target_arch = "x86_64")]
 use llm_core::quant::quantize;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+#[cfg(target_arch = "x86_64")]
 use std::time::Instant;
 
+#[cfg(target_arch = "x86_64")]
 const QK: usize = 256;
 
 #[cfg(target_arch = "x86_64")]
@@ -282,6 +294,7 @@ unsafe fn zmm_probe(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 
 // real matrix (`gemm4`: 66.8 GMAC/s on a 37.7 MB matrix), and any wider-vector attempt has to be
 // measured the same way, as an A/B of two kernels over the model, not in a loop that fits in L1.
 
+#[cfg(target_arch = "x86_64")]
 fn main() {
     let rows: usize = std::env::args()
         .nth(1)
