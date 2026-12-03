@@ -36,6 +36,9 @@ int main(int argc, char** argv) {
   // uninitialised value. It also protects the total if a thread ever fails to start.
   for (int i = 0; i < threads; i++) { ar[i].id = i; ar[i].gbs = 0; pthread_create(&th[i], NULL, run, &ar[i]); }
   double total = 0;
+  // gbs is written inside the thread; the initialisation above is for a thread that never
+  // starts, and older cppcheck cannot see through pthread_create to prove the write.
+  // cppcheck-suppress uninitvar
   for (int i = 0; i < threads; i++) { pthread_join(th[i], NULL); total += ar[i].gbs; }
   printf("%d threads: %.1f GB/s total (%.1f GB/s each)\n", threads, total, total / threads);
   return 0;
