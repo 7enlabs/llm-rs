@@ -1,0 +1,80 @@
+//! Throughput per weight layout on the real tensors of a model.
+//!
+//! Loads every tensor once, builds the same packed form the model uses, then times
+//! `gemv` against a matching activation. Reports GB/s of weight bytes read, so the
+//! numbers do not depend on how many tokens the rest of the engine manages.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use llm_core::gguf::Gguf;
+use llm_core::model::Mat;
+use llm_core::q4k::pack_q4_k;
+use llm_core::q6k::pack_q6_k;
+use llm_core::quant::{quantize, ActQ8};
+use llm_core::packed::pack_q8_0;
+use llm_core::packed4::pack_q8_0_x4;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().expect("usage: kinds <model.gguf> [repeats]");
+    let repeats: usize = args.next().unwrap_or_else(|| "16".into()).parse().unwrap();
+    let repack = std::env::var("LLM_RS_NO_REPACK").is_err();
+
+    let g = Gguf::open(&path).expect("open gguf");
+    let mut total: BTreeMap<&'static str, (f64, f64, usize)> = BTreeMap::new();
+
+    for t in &g.tensors {
+        let rows = t.rows() as usize;
+        let cols = t.cols() as usize;
+        let bytes = (rows * cols / 2) as f64;
+        let mat = match t.kind {
+            "Q4_K" if cols % 256 == 0 => {
+                let raw = g.read_tensor(&path, &t.name).expect("tensor");
+                Mat::Q4K(pack_q4_k(&raw, rows, cols))
+            }
+            "Q6_K" if cols % 256 == 0 => {
+                let raw = g.read_tensor(&path, &t.name).expect("tensor");
+                Mat::Q6K(pack_q6_k(&raw, rows, cols))
+            }
+            "Q8_0" if cols % 32 == 0 => {
+                let raw = g.read_tensor(&path, &t.name).expect("tensor");
+                if repack && rows % 4 == 0 {
+                    Mat::Q8x4(pack_q8_0_x4(&raw, rows, cols))
+                } else {
+                    Mat::Q8(pack_q8_0(&raw, rows, cols))
+                }
+            }
+            _ => continue,
+        };
+        let label: &'static str = match &mat {
+            Mat::Q4K(_) => "Q4K",
+            Mat::Q6K(_) => "Q6K",
+            Mat::Q8x4(_) => "Q8x4",
+            Mat::Q8(_) => "Q8",
+            _ => "other",
+        };
+
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 29) as f32 - 14.0) / 9.0).collect();
+        let act: ActQ8 = quantize(&x);
+
+        mat.gemv(&act); // warm the pages once
+        let t0 = Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..repeats {
+            let out = mat.gemv(&act);
+            sink += out[0];
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let e = total.entry(label).or_insert((0.0, 0.0, 0));
+        e.0 += bytes * repeats as f64;
+        e.1 += dt;
+        e.2 += 1;
+        std::hint::black_box(sink);
+    }
+
+    println!("{:<6} {:>10} {:>12}", "layout", "GB/s", "tensors");
+    for (k, (bytes, secs, n)) in total {
+        println!("{:<6} {:>10.1} {:>12}", k, bytes / secs / 1e9, n);
+    }
+}
