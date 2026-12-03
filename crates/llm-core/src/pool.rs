@@ -25,12 +25,16 @@ enum Kind {
     Q8x4 { w: *const i8, scales: *const f32 },
     Q4K { w: *const u8, sc: *const f32, mn: *const f32, asum: *const i32 },
     Q6K { ql: *const u8, qh: *const u8, sc: *const f32 },
+    Q6KV2 { ql: *const u8, qh: *const u8, si: *const i8, d: *const f32 },
 }
 
 struct Job {
     kind: Kind,
     aq: *const i8,
     ad: *const f32,
+    /// Activation carrying one scale per 256 values, for the integer scale kernels.
+    wq: *const i8,
+    wd: *const f32,
     cols: usize,
     bpr: usize,
     start: usize,
@@ -70,13 +74,14 @@ unsafe fn run_items(job: &Job) {
         }
         _ => {
             for row in job.start..job.end {
-                *job.out.add(row) = row_of(job.kind, row, job.cols, job.bpr, job.aq, job.ad);
+                *job.out.add(row) = row_of(job.kind, row, job.cols, job.bpr, job.aq, job.ad, job.wq, job.wd);
             }
         }
     }
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn row_of(
     kind: Kind,
     row: usize,
@@ -84,6 +89,8 @@ unsafe fn row_of(
     bpr: usize,
     aq: *const i8,
     ad: *const f32,
+    wq: *const i8,
+    wd: *const f32,
 ) -> f32 {
     match kind {
         Kind::Q8x4 { .. } => unreachable!("handled by run_items"),
@@ -97,6 +104,15 @@ unsafe fn row_of(
             aq,
             ad,
             asum,
+            bpr,
+        ),
+        Kind::Q6KV2 { ql, qh, si, d } => crate::q6k_v2::row_ptrs(
+            ql.add(row * bpr * 128),
+            qh.add(row * bpr * 64),
+            si.add(row * bpr * 16),
+            d.add(row * bpr),
+            wq,
+            wd,
             bpr,
         ),
         Kind::Q6K { ql, qh, sc } => crate::q6k::row(
@@ -210,7 +226,12 @@ impl Pool {
         cols: usize,
         bpr: usize,
         act: &ActQ8,
+        wide: Option<&crate::q4k_v2::ActQ8K>,
     ) -> (Vec<f32>, usize) {
+        let (wq, wd) = match wide {
+            Some(w) => (w.q.as_ptr(), w.d.as_ptr()),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
         let rows = items;
         let mut out = vec![0f32; items * per_item];
         if items < 64 {
@@ -218,6 +239,8 @@ impl Pool {
                 kind,
                 aq: act.q.as_ptr(),
                 ad: act.d.as_ptr(),
+                wq,
+                wd,
                 cols,
                 bpr,
                 start: 0,
@@ -244,6 +267,8 @@ impl Pool {
                     kind,
                     aq: act.q.as_ptr(),
                     ad: act.d.as_ptr(),
+                    wq,
+                    wd,
                     cols,
                     bpr,
                     start,
@@ -262,6 +287,8 @@ impl Pool {
                 kind,
                 aq: act.q.as_ptr(),
                 ad: act.d.as_ptr(),
+                wq,
+                wd,
                 cols,
                 bpr,
                 start,
@@ -292,7 +319,7 @@ impl Pool {
         bpr: usize,
         act: &ActQ8,
     ) -> Vec<f32> {
-        let (out, sent) = self.split_begin(kind, items, per_item, cols, bpr, act);
+        let (out, sent) = self.split_begin(kind, items, per_item, cols, bpr, act, None);
         self.finish(sent);
         out
     }
@@ -348,6 +375,7 @@ impl Pool {
                 p.cols,
                 p.blocks_per_row(),
                 act,
+                None,
             ),
             Mat::Q4K(p) => self.split_begin(
                 Kind::Q4K {
@@ -361,6 +389,7 @@ impl Pool {
                 p.cols,
                 p.cols / 256,
                 act,
+                None,
             ),
             Mat::Q8x4(p) => self.split_begin(
                 Kind::Q8x4 { w: p.q.as_ptr(), scales: p.scales.as_ptr() },
@@ -369,6 +398,7 @@ impl Pool {
                 p.cols,
                 p.blocks_per_row(),
                 act,
+                None,
             ),
             Mat::Q6K(p) => self.split_begin(
                 Kind::Q6K { ql: p.ql.as_ptr(), qh: p.qh.as_ptr(), sc: p.sc.as_ptr() },
@@ -377,6 +407,21 @@ impl Pool {
                 p.cols,
                 p.cols / 256,
                 act,
+                None,
+            ),
+            Mat::Q6KV2(p) => self.split_begin(
+                Kind::Q6KV2 {
+                    ql: p.ql.as_ptr(),
+                    qh: p.qh.as_ptr(),
+                    si: p.si.as_ptr(),
+                    d: p.d.as_ptr(),
+                },
+                p.rows,
+                1,
+                p.cols,
+                p.cols / 256,
+                act,
+                Some(act.wide()),
             ),
             other => (other.gemv(act), 0),
         }
