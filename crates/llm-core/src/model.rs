@@ -1208,6 +1208,36 @@ impl Model {
         out
     }
 
+    /// One weight pass for a group of tokens when the pool can do it, otherwise one per token.
+    /// The values are identical: the batched kernel keeps a separate accumulator per
+    /// activation and the same accumulation order.
+    fn mm_batch(&self, m: &Mat, acts: &[ActQ8], pool: Option<&Pool>) -> Vec<Vec<f32>> {
+        let mut out = Vec::with_capacity(acts.len());
+        let mut i = 0;
+        while i < acts.len() {
+            let end = (i + 4).min(acts.len());
+            let group = &acts[i..end];
+            let mut done = false;
+            if group.len() >= 2 {
+                if let Some(p) = pool {
+                    let wides: Vec<crate::q4k_v2::ActQ8K> =
+                        group.iter().map(crate::q4k_v2::requantize).collect();
+                    if let Some(v) = p.gemm_batch(m, &wides) {
+                        out.extend(v);
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                for a in group {
+                    out.push(self.mm1(m, a, pool));
+                }
+            }
+            i = end;
+        }
+        out
+    }
+
     /// Process a prompt in chunks, one weight matrix at a time across the whole chunk.
     ///
     /// The arithmetic per token is unchanged, so the logits are identical to calling
@@ -1248,18 +1278,9 @@ impl Model {
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
                     .collect();
-                let mut qs = Vec::with_capacity(n);
-                let mut ks = Vec::with_capacity(n);
-                let mut vs = Vec::with_capacity(n);
-                for a in &acts {
-                    qs.push(self.mm1(&layer.wq, a, pool));
-                }
-                for a in &acts {
-                    ks.push(self.mm1(&layer.wk, a, pool));
-                }
-                for a in &acts {
-                    vs.push(self.mm1(&layer.wv, a, pool));
-                }
+                let mut qs = self.mm_batch(&layer.wq, &acts, pool);
+                let mut ks = self.mm_batch(&layer.wk, &acts, pool);
+                let vs = self.mm_batch(&layer.wv, &acts, pool);
 
                 let mut attns = Vec::with_capacity(n);
                 for b in 0..n {
@@ -1326,10 +1347,11 @@ impl Model {
                     attns.push(attn);
                 }
 
+                let attn_acts: Vec<ActQ8> = attns.iter().map(|a| quantize(a)).collect();
+                let aos = self.mm_batch(&layer.wo, &attn_acts, pool);
                 for b in 0..n {
-                    let ao = self.mm1(&layer.wo, &quantize(&attns[b]), pool);
                     for i in 0..c.n_embd {
-                        x[b][i] += ao[i];
+                        x[b][i] += aos[b][i];
                     }
                 }
 
@@ -1337,23 +1359,21 @@ impl Model {
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
                     .collect();
-                let mut gates = Vec::with_capacity(n);
-                let mut ups = Vec::with_capacity(n);
-                for a in &acts2 {
-                    gates.push(self.mm1(&layer.gate, a, pool));
-                }
-                for a in &acts2 {
-                    ups.push(self.mm1(&layer.up, a, pool));
-                }
+                let gates = self.mm_batch(&layer.gate, &acts2, pool);
+                let ups = self.mm_batch(&layer.up, &acts2, pool);
+                let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
                 for b in 0..n {
                     let act: Vec<f32> = gates[b]
                         .iter()
                         .zip(&ups[b])
                         .map(|(g, u)| silu(*g) * u)
                         .collect();
-                    let down = self.mm1(&layer.down, &quantize(&act), pool);
+                    mlp_acts.push(quantize(&act));
+                }
+                let downs = self.mm_batch(&layer.down, &mlp_acts, pool);
+                for b in 0..n {
                     for i in 0..c.n_embd {
-                        x[b][i] += down[i];
+                        x[b][i] += downs[b][i];
                     }
                 }
             }

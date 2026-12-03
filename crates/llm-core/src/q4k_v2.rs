@@ -30,7 +30,27 @@ impl ActQ8K {
     pub fn blocks(&self) -> usize {
         self.d.len()
     }
+
+    pub fn view(&self) -> ActView {
+        ActView {
+            q: self.q.as_ptr(),
+            d: self.d.as_ptr(),
+            bsum: self.bsum.as_ptr(),
+        }
+    }
 }
+
+/// One activation as the kernel sees it: three pointers. A worker thread receives these
+/// instead of a borrow, so a job can carry four activations across a thread boundary.
+#[derive(Clone, Copy)]
+pub struct ActView {
+    pub q: *const i8,
+    pub d: *const f32,
+    pub bsum: *const i32,
+}
+
+// SAFETY: the pointers are only read, and the caller blocks until every worker reports.
+unsafe impl Send for ActView {}
 
 /// Re-quantize an existing per-32 activation to one scale per 256 values.
 
@@ -356,17 +376,32 @@ pub(crate) unsafe fn row_ptrs(
 /// so the same bytes produce four outputs and the prefill cost per token falls towards the
 /// compute limit instead of the memory limit. Each activation keeps its own accumulator, so
 /// the arithmetic per output is identical to `gemv`.
+/// The row kernel on raw pointers, so a worker thread can call it for its own row range
+/// without owning the packed matrix.
+///
+/// # Safety
+/// Every pointer must address a matrix of `bpr * rows` blocks for some `rows > r`, and `out`
+/// must hold `acts.len()` floats.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32]) {
+pub unsafe fn row4_raw(
+    qs: *const u8,
+    sc: *const i16,
+    mn: *const u8,
+    d: *const f32,
+    dmin: *const f32,
+    bpr: usize,
+    r: usize,
+    acts: &[ActView],
+    out: &mut [f32],
+) {
     use std::arch::x86_64::*;
-    let bpr = p.blocks_per_row();
     let m4 = _mm256_set1_epi8(0x0f);
-    let mut q = p.qs.as_ptr().add(r * bpr * 128);
-    let mut s = p.sc.as_ptr().add(r * bpr * 8);
-    let mut mn = p.mn.as_ptr().add(r * bpr * 8);
-    let mut d = p.d.as_ptr().add(r * bpr);
-    let mut dmin = p.dmin.as_ptr().add(r * bpr);
+    let mut q = qs.add(r * bpr * 128);
+    let mut s = sc.add(r * bpr * 8);
+    let mut mn = mn.add(r * bpr * 8);
+    let mut d = d.add(r * bpr);
+    let mut dmin = dmin.add(r * bpr);
     let n = acts.len();
     let mut acc = [_mm256_setzero_ps(); 4];
 
@@ -379,7 +414,7 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
             let slo = _mm256_set1_epi16(*s.add(c * 2));
             let shi = _mm256_set1_epi16(*s.add(c * 2 + 1));
             for k in 0..n {
-                let a = acts[k].q.as_ptr().add(b * 256);
+                let a = acts[k].q.add(b * 256);
                 let alo = _mm256_loadu_si256(a.add(c * 64) as *const __m256i);
                 let ahi = _mm256_loadu_si256(a.add(c * 64 + 32) as *const __m256i);
                 let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), slo);
@@ -392,13 +427,12 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
         let dminv = *dmin;
         for k in 0..n {
             let act = &acts[k];
-            let factor = _mm256_set1_ps(dv * act.d[b]);
+            let factor = _mm256_set1_ps(dv * *act.d.add(b));
             acc[k] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
-            let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
-                act.bsum.as_ptr().add(b * 8) as *const __m256i
-            ));
+            let sumv =
+                _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
             acc[k] = _mm256_fnmadd_ps(
-                _mm256_set1_ps(dminv * act.d[b]),
+                _mm256_set1_ps(dminv * *act.d.add(b)),
                 _mm256_mul_ps(mnv, sumv),
                 acc[k],
             );
@@ -418,6 +452,30 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
         let v = _mm_hadd_ps(v, v);
         out[k] = _mm_cvtss_f32(v);
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32]) {
+    let mut views = [ActView {
+        q: std::ptr::null(),
+        d: std::ptr::null(),
+        bsum: std::ptr::null(),
+    }; 4];
+    for (k, a) in acts.iter().enumerate() {
+        views[k] = a.view();
+    }
+    row4_raw(
+        p.qs.as_ptr(),
+        p.sc.as_ptr(),
+        p.mn.as_ptr(),
+        p.d.as_ptr(),
+        p.dmin.as_ptr(),
+        p.blocks_per_row(),
+        r,
+        &views[..acts.len()],
+        out,
+    )
 }
 
 /// Batched matvec: `acts.len()` outputs of the whole matrix, weights read once.

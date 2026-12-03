@@ -28,7 +28,7 @@ did not read the buffer efficiently. The correct single thread ceiling is 39.6 G
 | T1 | Generation rate, 1 thread | ≥ **54** tok/s | **55.1** pass |
 | T2 | Generation rate, 4 threads | ≥ **95** tok/s | **133.7** pass |
 | T3 | Kernel streaming bandwidth, real bytes | ≥ **0.60 × the ceiling measured in the same run** | 24.6 against 19.1 pass |
-| T4 | First token, 129 token prompt, 4 threads | ≤ **200** ms | **570 ms** fail, was 1420 |
+| T4 | First token, 129 token prompt, 4 threads | ≤ **200** ms | **550 ms** fail, was 1420 |
 | T5 | Peak memory | ≤ (packed model + KV in use) × 1.25 | 0.37× pass |
 | T6 | Determinism | one string at temperature 0, and 1 thread = 4 threads | pass, `ec9f07f5…` |
 | T7 | Correctness | 42 tests, plus the logit error measured against an f32 output matrix | pass, 24/24 top-1 |
