@@ -66,6 +66,18 @@ fn main() {
             sink += out[0];
         }
         let dt = t0.elapsed().as_secs_f64();
+        if std::env::var("LLM_RS_KINDS_VERBOSE").is_ok() {
+            let gbs = bytes * repeats as f64 / dt / 1e9;
+            println!(
+                "  {:<28} {:<5} {:>10.1} GB/s  {:>8.2} MB  rows={} cols={}",
+                t.name,
+                label,
+                gbs,
+                bytes / 1e6,
+                rows,
+                cols
+            );
+        }
         let e = total.entry(label).or_insert((0.0, 0.0, 0));
         e.0 += bytes * repeats as f64;
         e.1 += dt;
