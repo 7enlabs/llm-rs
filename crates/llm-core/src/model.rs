@@ -101,6 +101,11 @@ pub mod phase {
     pub static LARGE_B: AtomicU64 = AtomicU64::new(0);
     pub static CALLS: AtomicU64 = AtomicU64::new(0);
     pub static OTH: AtomicU64 = AtomicU64::new(0);
+    /// The whole prefill call, and the part of it that went through `mm_batch`. The difference is
+    /// the answer to "where does the rest go": everything else in a prefill pass.
+    pub static PREFILL: AtomicU64 = AtomicU64::new(0);
+    pub static BATCH: AtomicU64 = AtomicU64::new(0);
+    pub static PRE_ATTN: AtomicU64 = AtomicU64::new(0);
     static ON: AtomicU64 = AtomicU64::new(u64::MAX);
 
     pub fn enabled() -> bool {
@@ -128,6 +133,9 @@ pub mod phase {
         let oth = OTH.load(Ordering::Relaxed) as f64 / 1e6;
         let lg = LOGITS.load(Ordering::Relaxed) as f64 / 1e6;
         let total = m + a + n;
+        let pf = PREFILL.load(Ordering::Relaxed) as f64 / 1e6;
+        let bt = BATCH.load(Ordering::Relaxed) as f64 / 1e6;
+        let pa = PRE_ATTN.load(Ordering::Relaxed) as f64 / 1e6;
         let bytes = BYTES.load(Ordering::Relaxed) as f64 / 1e6;
         let calls = CALLS.load(Ordering::Relaxed);
         let rate = |ns: u64, b: u64| {
@@ -152,7 +160,7 @@ pub mod phase {
             ),
         );
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1}",
             s.0, s.1, s.2
         )
     }
@@ -1222,6 +1230,15 @@ impl Model {
     /// The values are identical: the batched kernel keeps a separate accumulator per
     /// activation and the same accumulation order.
     fn mm_batch(&self, m: &Mat, acts: &[ActQ8], pool: Option<&Pool>) -> Vec<Vec<f32>> {
+        let t0 = std::time::Instant::now();
+        let r = self.mm_batch_inner(m, acts, pool);
+        if phase::enabled() {
+            phase::add(&phase::BATCH, t0.elapsed().as_nanos());
+        }
+        r
+    }
+
+    fn mm_batch_inner(&self, m: &Mat, acts: &[ActQ8], pool: Option<&Pool>) -> Vec<Vec<f32>> {
         let mut out = Vec::with_capacity(acts.len());
         let mut i = 0;
         while i < acts.len() {
@@ -1274,6 +1291,21 @@ impl Model {
     }
 
     pub fn prefill(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        batch: usize,
+    ) -> Result<Vec<f32>, String> {
+        let t_all = std::time::Instant::now();
+        let done = self.prefill_inner(tokens, kv, pool, batch);
+        if phase::enabled() {
+            phase::add(&phase::PREFILL, t_all.elapsed().as_nanos());
+        }
+        done
+    }
+
+    fn prefill_inner(
         &self,
         tokens: &[u32],
         kv: &mut KvCache,
