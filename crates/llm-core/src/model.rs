@@ -473,10 +473,13 @@ impl Model {
                     mats.insert(t.name.clone(), m);
                 }
                 "Q6_K" if !force_raw => {
-                    let raw = g.read_tensor(path, &t.name)?;
+                    // Stream the tensor: `token_embd` alone is 127 MB and holding the raw
+                    // copy next to the packed one is what pushed peak memory over the line.
                     let m = if crate::config::get().q6k_v2 {
-                        Mat::Q6KV2(crate::q6k_v2::pack(&raw, rows, cols))
+                        let mut r = g.tensor_reader(path, &t.name)?;
+                        Mat::Q6KV2(crate::q6k_v2::pack_stream(&mut r, rows, cols)?)
                     } else {
+                        let raw = g.read_tensor(path, &t.name)?;
                         Mat::Q6K(pack_q6_k(&raw, rows, cols))
                     };
                     mats.insert(t.name.clone(), m);

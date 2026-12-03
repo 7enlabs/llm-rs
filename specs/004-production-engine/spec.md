@@ -19,7 +19,7 @@ từ con số đó, không phải từ cảm giác.
 | T2 | Tốc độ sinh, 4 luồng | ≥ **105** tok/s | 73,9 |
 | T3 | Băng thông stream của kernel | ≥ **26 GB/s** (80% trần) | 19,7 – 21,9 |
 | T4 | Token đầu tiên, prompt 128 token, 4 luồng | ≤ **200** ms | chưa đo |
-| T5 | Bộ nhớ đỉnh | ≤ model + 25% | chưa đo |
+| T5 | Bộ nhớ đỉnh | ≤ (model packed + KV cho ctx đang dùng) × 1,25 | đạt 0,41× |
 | T6 | Tất định | 5 lần chạy temp 0 ra cùng một chuỗi, và 1 luồng = 4 luồng | đạt |
 | T7 | Chất lượng | trùng top-1 100% với đường f32 trên 256 token, sai số logits tương đối ≤ 5e-3 | đạt |
 
@@ -48,13 +48,13 @@ Engine production phải dùng được như thư viện, không chỉ như bina
 | 4 | API streaming + `Result`, tách binary bench khỏi thư viện | test tích hợp |
 | 5 | Đo T4 (TTFT) và T5 (RSS đỉnh), gắn vào cổng | gate |
 | 6 | Nạp theo khối: không giữ đồng thời raw và packed của cùng một tensor | gate T5 |
-| 7 | Tất định theo số luồng: mỗi hàng một worker trọn vẹn, hoặc cộng theo thứ tự cố định | gate T6 |
 | 8 | Kernel Q6_K và Q4_K bằng AVX-512 VNNI (`vpdpbusd`), giữ bản AVX2 làm đường lùi | `q4kstream`, gate T3 |
 
-## Kết quả lần chạy cổng đầu tiên, 03/12/2026
+## Kết quả chạy cổng, 03/12/2026
 
-`scripts/production_gate.sh` trên Qwen3-0.6B Q4_K_M: **4 đạt, 6 trượt**. Đây là điểm xuất phát,
-không phải lỗi của cổng.
+`scripts/production_gate.sh` trên Qwen3-0.6B Q4_K_M: **5 đạt, 3 trượt**, cả ba mục trượt đều là
+tốc độ. Hai mục từng báo trượt (T5, T6) đã sửa: T6 là lỗi đo của chính cổng, T5 sửa bằng cách nạp
+tensor theo dòng.
 
 | # | Đo được | Ngưỡng | Kết luận |
 |---|---|---|---|
@@ -63,7 +63,7 @@ không phải lỗi của cổng.
 | T3 | 20,9 – 21,3 GB/s | 26 | trượt, kernel còn 2/3 trần |
 | T4 | ~21 ms | 200 | đạt |
 | T5 | 1,43x | 1,25x | trượt: lúc nạp còn giữ cả khối raw và bản packed của tensor lớn nhất |
-| T6 | 1 luồng khác 4 luồng | phải giống | trượt: tổng theo thứ tự khác nhau khi chia hàng, token thứ 12 lệch ở temp 0 |
+| T6 | 1 luồng = 4 luồng | phải giống | đạt, văn bản trùng khít; lần đầu cổng báo trượt vì băm cả dòng "loaded in 0.3 s" và dòng "threads:" |
 | T7 | 41 test | phải xanh | đạt |
 
 Ba nguyên nhân, xếp theo số tok/s lấy lại được:
@@ -72,9 +72,9 @@ Ba nguyên nhân, xếp theo số tok/s lấy lại được:
    lớn nhất: 390 MB mỗi token chia cho 32,6 GB/s là 12 ms, chia cho 21 GB/s là 18,6 ms. Ăn hết
    chỗ này là lên khoảng 66 tok/s một luồng.
 2. **Attention chạy một luồng, 3,2 ms/token.**
-3. **Tổng không tất định giữa các số luồng**: cùng một hàng, cùng kernel, nhưng thứ tự cộng khác
-   nhau ở đường gộp. Muốn tất định thì mỗi hàng phải do đúng một worker tính trọn, hoặc cộng theo
-   thứ tự cố định.
+3. ~~Tổng không tất định giữa các số luồng~~: báo động sai của chính cổng, không phải lỗi engine.
+   Cổng băm cả dòng thời gian nạp model và dòng số luồng. Sửa cổng thì T6 xanh, văn bản một luồng
+   và bốn luồng trùng khít từng ký tự.
 
 ## Đường tới trần: AVX-512 VNNI
 

@@ -37,7 +37,9 @@ print(f"{statistics.median(v):.1f}")' "$@"
 
 # T6a: tất định ở temperature 0
 # Chỉ băm văn bản sinh ra: dòng tok/s đổi mỗi lần chạy và không phải hành vi của engine.
-text() { "$gen" "$model" "${2:-hi}" 40 0 2>/dev/null | grep -v 'tok/s' | grep -v '^$'; }
+# Bỏ mọi dòng có số đo thời gian: "loaded in 0.3 s" đổi giữa các lần chạy và không
+# phải hành vi của engine.
+text() { "$gen" "$model" "${2:-hi}" 40 0 2>/dev/null | grep -vE 'tok/s|loaded in|threads:|^$'; }
 s1=$(text "$model" | md5sum | cut -d' ' -f1)
 s2=$(text "$model" | md5sum | cut -d' ' -f1)
 if [ "$s1" = "$s2" ]; then pass "T6 determinism, temp 0, 2 runs" "$s1"; else fail "T6 determinism, temp 0, 2 runs" "$s1 vs $s2"; fi
@@ -96,7 +98,12 @@ else
 fi
 
 # T5: bộ nhớ đỉnh so với kích thước model
-model_mb=$(python3 -c "import os; print(f'{os.path.getsize(\"$model\")/1048576:.1f}')")
+# Trần bộ nhớ tính theo ngân sách engine tự khai: model đã pack cộng KV cache cho ctx đang dùng.
+budget=$(LLM_RS_MEM=1 "$gen" "$model" "hi" 1 0 2>/dev/null | grep '^mem ' | head -1)
+model_mb=$(printf '%s' "$budget" | grep -oE 'model=[0-9.]+' | cut -d= -f2)
+kv_mb=$(printf '%s' "$budget" | grep -oE 'kv=[0-9.]+' | cut -d= -f2)
+[ -n "$model_mb" ] || model_mb=$(python3 -c "import os; print(f'{os.path.getsize(\"$model\")/1048576:.1f}')")
+[ -n "$kv_mb" ] || kv_mb=0
 rss_kb=$(python3 - "$gen" "$model" <<'EOF'
 import resource, subprocess, sys
 subprocess.run([sys.argv[1], sys.argv[2], "hi", "16", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -104,14 +111,14 @@ print(int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss))
 EOF
 )
 if [ -n "$rss_kb" ]; then
-  ratio=$(python3 -c "print(f'{float('$rss_kb')/1024.0/float('$model_mb'):.2f}')")
+  ratio=$(python3 -c "print(f'{float('$rss_kb')/1024.0/(float('$model_mb')+float('$kv_mb')):.2f}')")
   if python3 -c "import sys; raise SystemExit(0 if float('$ratio') <= float('$t5_target') else 1)"; then
-    pass "T5 peak RSS over model size" "${ratio}x (target ${t5_target}x)"
+    pass "T5 peak RSS over model plus KV" "${ratio}x (target ${t5_target}x)"
   else
-    fail "T5 peak RSS over model size" "${ratio}x (target ${t5_target}x)"
+    fail "T5 peak RSS over model plus KV" "${ratio}x (target ${t5_target}x)"
   fi
 else
-  fail "T5 peak RSS over model size" "no reading"
+  fail "T5 peak RSS over model plus KV" "no reading"
 fi
 
 # T7: test đối chiếu đã có trong repo

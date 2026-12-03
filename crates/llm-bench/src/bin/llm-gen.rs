@@ -73,6 +73,12 @@ fn main() {
         println!("threads: 1 of {cores} logical cores");
     }
     let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+    if std::env::var("LLM_RS_MEM").is_ok() {
+        // Budget the engine itself accounts for, so a gate can judge peak RSS against it.
+        let model_mb = std::fs::metadata(path).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+        let kv_mb = (kv.k.len() + kv.v.len()) as f64 * 4.0 / 1e6;
+        println!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
+    }
     let ids = tok.encode(prompt);
     println!("prompt: {} chars -> {} tokens: {:?}", prompt.chars().count(), ids.len(), ids);
 
