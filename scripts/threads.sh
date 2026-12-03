@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Đo tốc độ sinh theo số luồng, nhiều vòng, lấy trung vị.
+# Generation rate by thread count, many rounds, median.
 #
-# Box này nhiễu ±15% giữa các lần chạy, nên một lần đo không nói được gì. Script chạy
-# xen kẽ các mức luồng (1,2,3,4,...) để nhiễu rơi đều vào mọi mức, rồi in trung vị,
-# nhỏ nhất, lớn nhất cho từng mức.
+# This box drifts ±15% between runs, so a single measurement proves nothing. The script
+# interleaves the thread levels, which spreads the noise evenly across every level, then
+# prints median, min and max per level.
 #
-#   bash scripts/threads.sh <model.gguf> [vòng] [token] [1,2,3,4]
+#   bash scripts/threads.sh <model.gguf> [rounds] [tokens] [1,2,3,4]
 set -u
 gen=${GEN:-./target/release/llm-gen}
 model=${1:?usage: threads.sh <model.gguf> [rounds] [tokens] [levels]}
 rounds=${2:-20}
 tokens=${3:-96}
 levels=${4:-1,2,3,4}
-[ -x "$gen" ] || { echo "không thấy $gen, chạy cargo build --release trước" >&2; exit 1; }
+[ -x "$gen" ] || { echo "no $gen, run cargo build --release first" >&2; exit 1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -27,15 +27,15 @@ for _ in $(seq "$rounds"); do
   done
 done
 
-echo "model: $(basename "$model"), $tokens token mỗi lần, $rounds vòng xen kẽ"
-printf '%-8s %8s %8s %8s %8s\n' "luồng" "trung vị" "nhỏ" "lớn" "số lần"
+echo "model: $(basename "$model"), $tokens tokens per run, $rounds interleaved rounds"
+printf '%-8s %9s %9s %9s %7s\n' "threads" "median" "min" "max" "runs"
 for t in "${lv[@]}"; do
   python3 - "$tmp/$t" "$t" <<'PY'
 import statistics, sys
 vals = [float(x) for x in open(sys.argv[1]).read().split()]
 if not vals:
-    print(f"{sys.argv[2]:<8} {'không có dữ liệu':>34}")
+    print(f"{sys.argv[2]:<8} {'no data':>30}")
     raise SystemExit
-print(f"{sys.argv[2]:<8} {statistics.median(vals):8.1f} {min(vals):8.1f} {max(vals):8.1f} {len(vals):8d}")
+print(f"{sys.argv[2]:<8} {statistics.median(vals):9.1f} {min(vals):9.1f} {max(vals):9.1f} {len(vals):7d}")
 PY
 done

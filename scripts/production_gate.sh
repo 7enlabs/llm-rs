@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Cổng production: đo mục tiêu T1..T7 trong specs/004-production-engine/spec.md và in PASS/FAIL.
-# Trượt một mục là trượt cả cổng (exit 1). Không cấu hình: đọc ngưỡng từ biến môi trường.
+# Production gate: measure targets T1..T7 from specs/004-production-engine/spec.md, print PASS/FAIL.
+# One failed item fails the whole gate (exit 1). Thresholds come from the environment.
 #
 #   scripts/production_gate.sh <model.gguf>
 #
-# Ngưỡng mặc định nằm ngay dưới đây, đổi thì đổi một chỗ.
+# Default thresholds live right below; change them in one place only.
 
 set -uo pipefail
 
@@ -35,20 +35,20 @@ if not v: print("0"); raise SystemExit
 print(f"{statistics.median(v):.1f}")' "$@"
 }
 
-# T6a: tất định ở temperature 0
-# Chỉ băm văn bản sinh ra: dòng tok/s đổi mỗi lần chạy và không phải hành vi của engine.
-# Bỏ mọi dòng có số đo thời gian: "loaded in 0.3 s" đổi giữa các lần chạy và không
-# phải hành vi của engine.
+# T6a: determinism at temperature 0
+# Hash only the generated text: the tok/s line changes every run and is not engine behaviour.
+# Drop every line carrying timing: "loaded in 0.3 s" changes between runs and is not
+# engine behaviour.
 text() { "$gen" "$model" "${2:-hi}" 40 0 2>/dev/null | grep -vE 'tok/s|loaded in|threads:|^$'; }
 s1=$(text "$model" | md5sum | cut -d' ' -f1)
 s2=$(text "$model" | md5sum | cut -d' ' -f1)
 if [ "$s1" = "$s2" ]; then pass "T6 determinism, temp 0, 2 runs" "$s1"; else fail "T6 determinism, temp 0, 2 runs" "$s1 vs $s2"; fi
 
-# T6b: một luồng và bốn luồng cho cùng văn bản
+# T6b: one thread and four threads must produce the same text
 s3=$(LLM_RS_THREADS=4 text "$model" | md5sum | cut -d' ' -f1)
 if [ "$s1" = "$s3" ]; then pass "T6 same text at 1 and 4 threads" "$s3"; else fail "T6 same text at 1 and 4 threads" "$s1 vs $s3"; fi
 
-# T1 / T2: tốc độ sinh
+# T1 / T2: generation rate
 for t in 1 4; do
   runs=()
   for _ in $(seq "$repeats"); do
@@ -64,7 +64,7 @@ for t in 1 4; do
   fi
 done
 
-# T3: băng thông stream của kernel, đo trên ma trận vài trăm MB, không qua cache
+# T3: kernel streaming bandwidth, measured on a matrix of a few hundred MB, not through cache
 if [ -x "$stream" ]; then
   out=$("$stream" "$model" 1024 3 2>/dev/null)
   q6=$(printf '%s\n' "$out" | grep -oE 'v2 +[0-9.]+ GB/s' | grep -oE '[0-9.]+' | sort -rn | head -1)
@@ -85,12 +85,12 @@ else
   fail "T3 stream bandwidth" "no q4kstream binary"
 fi
 
-# T4: token đầu tiên với prompt 128 token, 4 luồng
+# T4: first token with a 128 token prompt, 4 threads
 prompt=$(python3 -c 'print(" ".join(["the quick brown fox jumps over the lazy dog"] * 16))')
 t4=$(LLM_RS_THREADS=4 "$gen" "$model" "$prompt" 1 0 2>/dev/null |
   grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)
 if [ -n "$t4" ]; then
-  # tok/s của lần sinh 1 token gần đúng nghịch đảo thời gian tới token đầu tiên
+  # tok/s for a single token run is close to the inverse of time to first token
   ms=$(python3 -c "print(f'{1000.0/float(\"$t4\"):.0f}')" 2>/dev/null || echo 0)
   if python3 -c "import sys; raise SystemExit(0 if float('$ms') <= float('$t4_target') else 1)"; then
     pass "T4 first token, 128 token prompt" "~$ms ms (target $t4_target)"
@@ -101,8 +101,8 @@ else
   fail "T4 first token, 128 token prompt" "no reading"
 fi
 
-# T5: bộ nhớ đỉnh so với kích thước model
-# Trần bộ nhớ tính theo ngân sách engine tự khai: model đã pack cộng KV cache cho ctx đang dùng.
+# T5: peak memory against the model size
+# The budget is what the engine itself declares: packed model plus KV cache for the context in use.
 budget=$(LLM_RS_MEM=1 "$gen" "$model" "hi" 1 0 2>/dev/null | grep '^mem ' | head -1)
 model_mb=$(printf '%s' "$budget" | grep -oE 'model=[0-9.]+' | cut -d= -f2)
 kv_mb=$(printf '%s' "$budget" | grep -oE 'kv=[0-9.]+' | cut -d= -f2)
@@ -125,7 +125,7 @@ else
   fail "T5 peak RSS over model plus KV" "no reading"
 fi
 
-# T7: test đối chiếu đã có trong repo
+# T7: the repository's own correctness tests
 if out=$(cargo test --quiet 2>&1); then
   n=$(printf '%s' "$out" | grep -oE '[0-9]+ passed' | sort -rn | head -1)
   pass "T7 correctness tests" "cargo test, $n"
@@ -137,6 +137,6 @@ echo
 if [ "$fails" -eq 0 ]; then
   echo "gate: PASS"
 else
-  echo "gate: FAIL ($fails mục trượt)"
+  echo "gate: FAIL ($fails item(s) failed)"
 fi
 exit $((fails > 0))
