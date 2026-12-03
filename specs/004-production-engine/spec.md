@@ -412,7 +412,7 @@ So the three deficits are one deficit:
 |---|---|---|---|---|
 | instructions, 96 tokens, 4 threads | 32.70 G | 27.86 G | +17% | unpack cost per byte |
 | decode, 1 thread | 54.2 | 70.1 | 1.29x | same |
-| prefill 129 tokens | 1230 ms | 162 ms | 7.6x | same, plus no int8 GEMM |
+| prefill 129 tokens | 1260 ms | 162 ms | 7.8x | 101 tokens cost 1.89 s on one thread, 0.70 s on four: prefill is decode repeated, so it moves 418 MB per token |
 
 Nothing in the prefill rewrite, the thread pool or the memory layout moves these numbers by more
 than a few percent, and four attempts have now confirmed it. The repack, which divides the unpack
