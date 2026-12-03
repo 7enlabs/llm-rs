@@ -167,6 +167,34 @@ Against v1 (106 instructions per block) v2 still issues more, but reads 25% less
 genuinely faster: five paired rounds in the real model, one thread, v1 median **48.8** tok/s,
 v2 median **51.2**, v2 ahead 5/5.
 
+## Where a single thread's time actually goes
+
+`perf record` on one thread, 96 tokens:
+
+| symbol | share |
+|---|---:|
+| `q4k_v2::row_avx2` | 37.8% |
+| `q6k_v2::row_avx2` | 27.5% |
+| `Model::forward_pooled` | 1.8% |
+| `quant::quantize` | 1.6% |
+| `model::axpy_avx2` (attention) | 1.6% |
+| `clear_page_erms` | 1.4% |
+| `filemap_get_read_batch` | 1.4% |
+
+The two kernels are 65% of wall time, and the phase counter agrees: matmul 84%, attention
+12%. A token reads 407 MB, of which 127 MB is the Q6_K `token_embd` used for logits.
+
+The floor follows from that arithmetic. At the measured kernel rates (29 GB/s for Q4_K v2,
+27.5 GB/s for Q6_K) the kernels alone need 280 MB / 29 + 127 MB / 27.5 = **14.3 ms**. Add
+attention (2.3 ms at 192 tokens) and the rest (0.8 ms) and a single thread lands at 17.4 ms,
+or **57 tok/s** — the engine measures 48–51. The remaining 2.8 ms is per matrix overhead:
+168 gemv calls per token, each allocating and zeroing its output vector and re-entering the
+row loop.
+
+So T1's 60 tok/s is not reachable by removing overhead alone: 60 tok/s is 16.7 ms per token,
+and the kernels already need 14.3 ms of that. Reaching 60 needs the kernels above 34 GB/s,
+which means reading fewer bytes or amortising the activation load across rows.
+
 ## Tried and rejected
 
 | Attempt | Result | Why it was dropped |
@@ -179,9 +207,9 @@ v2 median **51.2**, v2 ahead 5/5.
 
 ## Next, in order of measured value
 
-1. **Dispatch cost on small matrices.** A token issues 168 matrix calls, 84 of them only
-   0.5 MB. Splitting a 0.5 MB matrix four ways gives each thread about 4 µs of work, which is
-   the same order as waking a worker. Measure small and large matrices separately before
-   changing the pool.
-2. **Fewer bytes per token.** Both kernels sit at 76% of the ceiling; the only remaining lever
-   is storing fewer bytes, for example a smaller type for `token_embd`.
+1. **Two rows per pass in the kernels.** The activation block is loaded again for every row,
+   although rows share it. Two rows at a time halves those loads and gives the core two
+   independent chains to interleave, without adding registers the way two *blocks* did. Target
+   is the 34 GB/s T1 needs, and it is measurable with `objdump` plus `q4kstream`.
+2. **Fewer bytes per token.** `token_embd` is 127 MB of Q6_K, 31% of everything a token reads,
+   purely to produce logits. A smaller type there buys the most per byte given up.
