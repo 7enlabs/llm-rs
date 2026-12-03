@@ -60,5 +60,5 @@ except Exception:
 done
 
 echo
-echo "llm-rs is the reference engine: correct numbers, 36 tests, gated by hermes verify."
+echo "llm-rs is the reference engine: correct numbers, 40 tests, gated by hermes verify."
 echo "llama.cpp is the fast path. A ratio above 1.0 means llama.cpp is ahead."
