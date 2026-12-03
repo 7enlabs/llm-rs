@@ -174,8 +174,36 @@ pub fn gemv(p: &PackedQ4KV2, act: &ActQ8K) -> Vec<f32> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
-    use std::arch::x86_64::*;
     let bpr = p.blocks_per_row();
+    row_ptrs(
+        p.qs.as_ptr().add(r * bpr * 128),
+        p.sc.as_ptr().add(r * bpr * 8),
+        p.mn.as_ptr().add(r * bpr * 8),
+        p.d.as_ptr().add(r * bpr),
+        p.dmin.as_ptr().add(r * bpr),
+        act.q.as_ptr(),
+        act.d.as_ptr(),
+        act.bsum.as_ptr(),
+        bpr,
+    )
+}
+
+/// One row of a Q4_K v2 matrix, given raw pointers, so a worker pool can hand out row
+/// ranges without owning the matrix.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn row_ptrs(
+    qs: *const u8,
+    sc: *const i16,
+    mn: *const u8,
+    d: *const f32,
+    dmin: *const f32,
+    aq: *const i8,
+    ad: *const f32,
+    ab: *const i32,
+    bpr: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
     let m4 = _mm256_set1_epi8(0x0f);
     let mut acc = _mm256_setzero_ps();
 
@@ -183,16 +211,16 @@ unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     // with the block factor, then subtract the min term.
     macro_rules! finish {
         ($iacc:expr, $bi:expr, $b:expr) => {{
-            let factor = _mm256_set1_ps(p.d[$bi] * act.d[$b]);
+            let factor = _mm256_set1_ps(*d.add($bi) * *ad.add($b));
             acc = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps($iacc), acc);
             let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                p.mn.as_ptr().add($bi * 8) as *const __m128i,
+                mn.add($bi * 8) as *const __m128i,
             )));
             let sumv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
-                act.bsum.as_ptr().add($b * 8) as *const __m256i,
+                ab.add($b * 8) as *const __m256i,
             ));
             acc = _mm256_fnmadd_ps(
-                _mm256_set1_ps(p.dmin[$bi] * act.d[$b]),
+                _mm256_set1_ps(*dmin.add($bi) * *ad.add($b)),
                 _mm256_mul_ps(mnv, sumv),
                 acc,
             );
@@ -203,10 +231,10 @@ unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     // two block interleave that used to live here needed more vector registers than
     // x86-64 has, so the compiler spilled: 56 of the ~190 instructions per block were
     // `mov` traffic to and from the stack, more than the arithmetic saved.
-    let mut q = p.qs.as_ptr().add(r * bpr * 128);
-    let mut s = p.sc.as_ptr().add(r * bpr * 8);
-    let mut a = act.q.as_ptr();
-    let mut bi = r * bpr;
+    let mut q = qs;
+    let mut s = sc;
+    let mut a = aq;
+    let mut bi = 0usize;
     for b in 0..bpr {
         let mut iacc = _mm256_setzero_si256();
         for c in 0..4 {
