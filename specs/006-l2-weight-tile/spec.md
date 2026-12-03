@@ -352,3 +352,25 @@ than reading the weights four times ever did.
 Reverted. The lesson is not "the kernel is wrong", it is that a batched kernel without a job kind
 buys nothing on the matrix that dominates: `Kind::Q6KV2x4` plus a pointer form of `row4` is the
 prerequisite, not an optimisation.
+
+### The threaded batch path, measured, and why it is behind a feature flag
+
+Wiring Q6_K into the pool as `Kind::Q6KV2x4` (row split kept, pointer form `row4_ptrs`) does what it
+was meant to do to the counters and still loses:
+
+| | matmul | q6k part | mm_batch | prefill, 25 tokens, 4 threads |
+|---|---|---|---|---|
+| per-token AVX2 `gemv`, 4 passes | 45.7 ms | 40.4 ms | 150.9 ms | 214 / 272 / 277 tok/s |
+| four-activation kernel, row split | **10.2 ms** | **3.9 ms** | **190.5 ms** | **112 / 116 / 116 tok/s** |
+
+Matmul fell four times and the song got twice as slow. The kernel unpacks each 210 byte block once
+and then does the arithmetic in **scalar**, so four activations cost four scalar sirups per weight;
+the path it replaced ran one `row_avx2` per activation, which finishes each row in a fraction of
+that. Reading the weights four times was cheaper than computing with them slowly.
+
+The code stays, behind `q6-batch`, off by default, because the plumbing is right and the missing
+piece is one function: an AVX2 body for `row4`. With the flag off, prefill is back to 289-304 tok/s
+and the 49 tests pass.
+
+The general lesson, which cost two reverted wirings: measure the thing you changed, not the counter
+that made you change it. `matmul` going down is not the engine going faster.

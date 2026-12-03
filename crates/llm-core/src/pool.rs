@@ -67,6 +67,13 @@ enum Kind {
         d: *const f32,
         dmin: *const f32,
     },
+    /// The same four-activation job for Q6_K, whose scales are per 16 values.
+    Q6KV2x4 {
+        ql: *const u8,
+        qh: *const u8,
+        si: *const i8,
+        d: *const f32,
+    },
 }
 
 struct Job {
@@ -162,6 +169,35 @@ unsafe fn run_items(job: &Job) {
                 }
             }
         }
+        Kind::Q6KV2x4 { ql, qh, si, d } => {
+            let views = &job.views[..job.n];
+            let mut aq = [std::ptr::null(); 4];
+            let mut ad = [std::ptr::null(); 4];
+            for (k, v) in views.iter().enumerate() {
+                aq[k] = v.q;
+                ad[k] = v.d;
+            }
+            let mut col = [0f32; 4];
+            for row in job.start..job.end {
+                // SAFETY: row is inside the caller's matrix, views point at its activations.
+                unsafe {
+                    crate::q6k_v2::row4_ptrs(
+                        ql,
+                        qh,
+                        si,
+                        d,
+                        job.bpr,
+                        row,
+                        &aq[..job.n],
+                        &ad[..job.n],
+                        &mut col,
+                    );
+                }
+                for k in 0..job.n {
+                    unsafe { *job.out.add(k * job.stride + row) = col[k] }
+                }
+            }
+        }
         _ => {
             for row in job.start..job.end {
                 *job.out.add(row) = row_of(
@@ -186,7 +222,9 @@ unsafe fn row_of(
     wb: *const i32,
 ) -> f32 {
     match kind {
-        Kind::Q8x4 { .. } | Kind::Q4KV2x4 { .. } => unreachable!("handled by run_items"),
+        Kind::Q8x4 { .. } | Kind::Q4KV2x4 { .. } | Kind::Q6KV2x4 { .. } => {
+            unreachable!("handled by run_items")
+        }
         Kind::Q8 { w, scales } => {
             crate::packed::row_ptr(w.add(row * cols), scales.add(row * bpr), aq, ad, bpr)
         }
@@ -594,6 +632,80 @@ impl Pool {
     /// unpacked once per four tokens and the round trip is one per four tokens. Returns `None`
     /// for any matrix the batched kernel does not cover, so the caller keeps its fallback.
     pub fn gemm_batch(&self, m: &Mat, acts: &[crate::q4k_v2::ActQ8K]) -> Option<Vec<Vec<f32>>> {
+        let n = acts.len();
+        if !(2..=4).contains(&n) {
+            return None;
+        }
+        // Measured, not assumed: with this path on, prefill fell from 214-277 tok/s to 112-116 and
+        // `mm_batch` rose from 150.9 ms to 190.5, even though matmul fell from 45.7 ms to 10.2. The
+        // batch kernel unpacks each block once but does the arithmetic in scalar, so it loses to
+        // four passes of `row_avx2`. It stays behind a feature until it has an AVX2 body.
+        #[cfg(feature = "q6-batch")]
+        {
+            // Q6_K goes through the same row split as Q4_K: the kernel unpacks a block once for four
+            // activations, but the rows still have to be shared, because the vocabulary projection
+            // alone is 151936 rows and running it on one thread costs ten times what it saves.
+            if let Mat::Q6KV2(pack) = m {
+                let rows = pack.rows;
+                let bpr = pack.blocks_per_row();
+                let mut views = [ActView {
+                    q: std::ptr::null(),
+                    d: std::ptr::null(),
+                    bsum: std::ptr::null(),
+                }; 4];
+                for (k, a) in acts.iter().enumerate() {
+                    views[k] = a.view();
+                }
+                let mut out = vec![0f32; rows * n];
+                let out_ptr = out.as_mut_ptr();
+                let parts = self.n + 1;
+                let chunk = rows.div_ceil(parts);
+                let mut sent = 0usize;
+                for i in 0..parts {
+                    let start = i * chunk;
+                    if start >= rows {
+                        break;
+                    }
+                    let end = (start + chunk).min(rows);
+                    let job = Job {
+                        kind: Kind::Q6KV2x4 {
+                            ql: pack.ql.as_ptr(),
+                            qh: pack.qh.as_ptr(),
+                            si: pack.si.as_ptr(),
+                            d: pack.d.as_ptr(),
+                        },
+                        aq: views[0].q,
+                        ad: views[0].d,
+                        wq: views[0].q,
+                        wd: views[0].d,
+                        wb: views[0].bsum,
+                        cols: pack.cols,
+                        bpr,
+                        start,
+                        end,
+                        out: out_ptr,
+                        n,
+                        views,
+                        stride: rows,
+                    };
+                    if i + 1 < parts {
+                        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.n;
+                        self.push(idx, job);
+                        sent += 1;
+                    } else {
+                        // SAFETY: this range is disjoint from the ones handed to the workers.
+                        unsafe { run_items(&job) }
+                    }
+                }
+                self.sent.fetch_add(sent, Ordering::Relaxed);
+                self.finish(sent);
+                return Some(
+                    (0..n)
+                        .map(|k| out[k * rows..(k + 1) * rows].to_vec())
+                        .collect(),
+                );
+            }
+        }
         let Mat::Q4KV2(pack) = m else {
             return None;
         };
