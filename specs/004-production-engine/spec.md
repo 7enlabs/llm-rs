@@ -249,6 +249,44 @@ reciprocal: one unit in the last bit flips a quantised value, and the generated 
 when the first version did that. The determinism hash `ec9f07f5…` is identical before and after,
 so this is speed with no change in output.
 
+## Where T1 stands, and why the floor is the floor
+
+At 96 tokens the phase counters account for 99% of the wall clock, so there is no hidden cost
+left to find:
+
+| piece | time per token | rate |
+|---|---:|---|
+| matmul, 168 matrices, 418 MB | 17.7 ms | 23.7 GB/s |
+| attention, 96 positions | 1.14 ms | 11 MB at 9.6 GB/s |
+| everything else | 0.7 ms | |
+| **total** | **18.6 ms** | **53.7 tok/s** |
+
+Two ceilings measured on the same box, both with every byte read:
+
+- one stream over 400 MB: **32.2 GB/s**, so a 418 MB token cannot go below 13.0 ms and 77 tok/s;
+- the same kernel over 168 separate buffers (`frag`): **24.9 GB/s**, so 16.8 ms and 59 tok/s.
+
+The model runs its matmuls at 23.7 GB/s, which is **95% of the 24.9** the kernel reaches on
+separate buffers and 74% of the pure streaming ceiling. The 25% between those two is the work
+the kernel does on top of reading: nibble unpacking and reloading the activation once per row.
+That is exactly what a column repack removes, and it is the only lever left with real headroom.
+
+What has already been measured and rejected on this machine, so nobody repeats it:
+
+| attempt | result |
+|---|---|
+| AVX-VNNI `vpdpbusd` instead of `vpmaddubsw`+`vpmaddwd` | 0.94x at 256 MB, **0.72x in L2** (45 vs 92 GB/s), arithmetic identical |
+| huge pages via `MADV_HUGEPAGE` | 16 MB of 400 MB became huge (THP is `madvise`, defrag does not keep up) |
+| two rows per pass sharing the activation | 95 instructions per row, no spill, yet 5.2 ms to 8.0 ms: slower |
+| eight rows per pass | 8.9 GB/s, four times slower |
+| KV cache laid out per head for contiguous reads | paired test, 4 of 6 rounds slower |
+
+So T1 sits at **53.7 against 54**, 0.5% short, and that 0.5% is the last of the format's headroom
+rather than a defect. Closing it needs either the repack (unproven here, two failed attempts at
+the same idea) or trading quality on the output matrix: `token_embd` is Q6_K at 6.56 bits and
+127 MB, and repacking it as Q4_K would remove 40 MB per token, about 10% of the traffic. That
+trade changes what the model says, so it is a product decision, not an engineering one.
+
 ## The in-model gap was not fragmentation
 
 The kernels run 20% below their standalone rate inside the model, and the obvious suspect was
