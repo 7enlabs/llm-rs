@@ -290,3 +290,31 @@ So the target list goes back to what the numbers said before I invented the queu
 1. **Q6_K at 9.4 GB/s against 35.4 for Q4_K v2.** About a fifth of the bytes and well over half the
    matmul time. This is the one kernel that would move prefill by a factor.
 2. **67 ms outside `mm_batch`**, per layer norms, quantise, requantise and allocation churn.
+
+## The cause of the Q6_K time, found in the code: Q6_K has no batch kernel
+
+`pool::gemm_batch` opens with
+
+    let Mat::Q4KV2(pack) = m else { return None };
+
+and `q6k_v2` exports `row_scalar`, `row_ptrs`, `gemv`, and nothing that takes more than one
+activation. So in prefill:
+
+* every Q4_K matmul runs one job carrying **four activations**, weights read once;
+* every Q6_K matmul returns `None`, `mm_batch` falls back to `for a in group { m.gemv(a) }`, and the
+  weights are read **four times per batch**.
+
+That is the whole 87 percent. Q6_K is not slow because its arithmetic is slow, it is slow because a
+prefill batch makes it stream the same weights four times over, one activation at a time, while
+Q4_K streams them once. On top of that each of those four calls pays its own dispatch, which is why
+Q4_K and Q6_K differ by 3.8 times per byte rather than by the ~2 times their unpacking costs.
+
+What it would be worth: Q6_K is the token embedding and the output matrix in this model, the two
+largest tensors, so four reads of them is the single biggest byte count in a prefill pass. Giving
+Q6_K the same four activation kernel Q4_K has removes three of those four reads. On the measured
+split, matmul 150.9 ms with Q6_K at roughly 85 to 90 of it would land near 30, and prefill would go
+from 217.8 ms to somewhere around 150.
+
+That is not implemented. It is the next unit of work and it is now a specific one: `q6k_v2::row4`,
+a `Kind::Q6KV2x4` job, and `gemm_batch` accepting Q6_K. The test that has to exist first is the
+same shape as the Q4_K one: four activations batched must equal four gemv results to rounding.
