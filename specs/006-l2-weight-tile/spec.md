@@ -150,3 +150,29 @@ numbers are artifacts; the sign was consistent, and it matches the layout argume
 halves of two consecutive chunks are 32 bytes apart, so a 64 byte weight load has to be fed by two
 32 byte loads and two inserts. If a zmm kernel is tried, it starts by changing the activation
 layout so that gather disappears.
+
+## Attempt 1 at the zmm enabler: the layout change, reverted
+
+The gather is the reason a zmm kernel loses, so the first step was to change the activation layout
+from `[sub0 sub1 ... sub7]` to `[even subs | odd subs]`, which makes the low nibbles of two weight
+chunks meet 64 contiguous activation bytes. Three edits: the writer's destination offset, the
+scalar reader, and the two vector readers.
+
+`cargo test` refused it: `integer_scales_match_the_float_path` reported a relative difference of
+**16.1** against the v1 float path, `requantize_keeps_block_sums` disagreed 3460 against 1126, and
+`pack_f32_round_trips` failed. Meanwhile the determinism hash did not move, `d2f742f7`, which is
+the lesson worth keeping: **the gate hash proves a run is repeatable, not that it is right.** Two
+identical wrong answers hash the same.
+
+At least one writer was missed: the scalar path of `requantize` still stores at `sub * 32`
+(`q[b * QK_K + sub * 32 + j]`), so a machine without AVX2 would build the old layout while the
+readers expect the new one. That is one known miss and probably not the only one, and the 16x error
+says the vector path disagrees with itself as well.
+
+Reverted, `git checkout`, 47 tests green, gate PASS, hash unchanged. Not pushed as a broken tree.
+
+The conclusion stands and is worth the cost: the layout change is a real refactor with several
+writers and readers that must move together, and its only payoff is enabling a zmm shape that two
+independent runs of a (badly built) micro-bench already put at 0.33-0.49x. Doing it properly needs
+a test that pins the layout itself, not three tests that fail as a side effect, and that test does
+not exist yet.
