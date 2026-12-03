@@ -273,6 +273,14 @@ unsafe fn zmm_probe(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 
     out.iter().sum()
 }
 
+// A synthetic dot-product bench lived here and was removed. Three attempts at it measured
+// artifacts rather than the machine: the first saturated i16 because the test data used whole
+// bytes instead of nibbles, the second measured the latency of one dependent accumulator chain
+// instead of throughput, and the third kept its four accumulators in an array, which the
+// compiler spilt to the stack. The number that matters is the one the real kernel produces on a
+// real matrix (`gemm4`: 66.8 GMAC/s on a 37.7 MB matrix), and any wider-vector attempt has to be
+// measured the same way, as an A/B of two kernels over the model, not in a loop that fits in L1.
+
 fn main() {
     let rows: usize = std::env::args()
         .nth(1)
