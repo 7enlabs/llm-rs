@@ -1,11 +1,11 @@
 name: release
 # Tagged builds, x86 64 only for now.
 #
-# Three targets, all `x86_64`, because those are the ones this tree actually compiles for:
-# `cargo check --target x86_64-pc-windows-msvc` and `--target x86_64-apple-darwin` both come back
-# with zero errors, while `aarch64-unknown-linux-gnu` still has 17. When that reaches zero, add
-# `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` here in the same change as the fix, not
-# before: shipping a target that does not compile is worse than shipping none.
+# Five targets: three operating systems and two architectures. aarch64 joined on 2026-12-03, the
+# day `cargo check --target aarch64-unknown-linux-gnu --all-targets` reached zero errors, and the
+# CI job that keeps it there landed in the same commit. macOS was blocked while this repository was
+# private on a free plan (GitHub refuses macOS runners for that combination); going public on
+# 2026-12-03 removed the block, so both apple targets are back.
 # Every `${{ }}` below is a value from this file's own matrix, never from an event payload, and
 # every shell use of the tag name is quoted. Nothing here takes untrusted input.
 on:
@@ -27,10 +27,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          # macOS is absent on purpose: this repository is private on a free plan and GitHub
-          # refuses macOS runners for it, the job fails in one second with "The configuration
-          # 'macos-14-arm64-us-xl' is not supported". It is a plan limit, like branch protection.
-          # Add both apple targets back the day the plan changes; nothing in the code blocks them.
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
