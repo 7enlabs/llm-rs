@@ -56,7 +56,6 @@ pub struct ActView {
 unsafe impl Send for ActView {}
 
 /// Re-quantize an existing per-32 activation to one scale per 256 values.
-
 /// Requantise 32 int8 values with one scale, in the same arithmetic the scalar loop uses:
 /// multiply by `inv`, round half away from zero, clamp, and sum the result.
 #[cfg(target_arch = "x86_64")]
