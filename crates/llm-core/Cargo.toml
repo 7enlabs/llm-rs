@@ -5,10 +5,4 @@ edition.workspace = true
 license.workspace = true
 description = "Minimal CPU inference primitives: GGUF reader, quantized dequant, int8 GEMV."
 
-[features]
-# Q6_K four-activation path through the pool. Off: the kernel is scalar and loses to four AVX2
-# passes on the vocabulary projection (112-116 tok/s against 214-277). Enable only with an AVX2
-# batch kernel behind it.
-q6-batch = []
-
 [dependencies]

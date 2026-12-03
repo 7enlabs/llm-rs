@@ -636,11 +636,10 @@ impl Pool {
         if !(2..=4).contains(&n) {
             return None;
         }
-        // Measured, not assumed: with this path on, prefill fell from 214-277 tok/s to 112-116 and
-        // `mm_batch` rose from 150.9 ms to 190.5, even though matmul fell from 45.7 ms to 10.2. The
-        // batch kernel unpacks each block once but does the arithmetic in scalar, so it loses to
-        // four passes of `row_avx2`. It stays behind a feature until it has an AVX2 body.
-        #[cfg(feature = "q6-batch")]
+        // Measured with seven runs each, median: 303.1 tok/s against 289.9 without it, `mm_batch`
+        // 56.7 ms against 60.8. The scalar version of this path was twice as slow as no path at
+        // all (112-116 tok/s) because it unpacked once and then computed four times in scalar; the
+        // AVX2 body shares both the unpack and the scale vector across the four activations.
         {
             // Q6_K goes through the same row split as Q4_K: the kernel unpacks a block once for four
             // activations, but the rows still have to be shared, because the vocabulary projection
