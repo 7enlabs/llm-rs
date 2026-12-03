@@ -87,6 +87,14 @@ pub mod phase {
     pub static LOGITS: AtomicU64 = AtomicU64::new(0);
     /// Bytes of weights read, so throughput per token is measured, not assumed.
     pub static BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Time and bytes per matrix size bucket: small (<1.5k rows), medium (<4k), large.
+    pub static SMALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static SMALL_B: AtomicU64 = AtomicU64::new(0);
+    pub static MED_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MED_B: AtomicU64 = AtomicU64::new(0);
+    pub static LARGE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LARGE_B: AtomicU64 = AtomicU64::new(0);
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
     pub static OTH: AtomicU64 = AtomicU64::new(0);
     static ON: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -116,8 +124,18 @@ pub mod phase {
         let lg = LOGITS.load(Ordering::Relaxed) as f64 / 1e6;
         let total = m + a + n;
         let bytes = BYTES.load(Ordering::Relaxed) as f64 / 1e6;
+        let calls = CALLS.load(Ordering::Relaxed);
+        let rate = |ns: u64, b: u64| {
+            if ns == 0 { 0.0 } else { b as f64 / ns as f64 }
+        };
+        let s = (
+            rate(SMALL_NS.load(Ordering::Relaxed), SMALL_B.load(Ordering::Relaxed)),
+            rate(MED_NS.load(Ordering::Relaxed), MED_B.load(Ordering::Relaxed)),
+            rate(LARGE_NS.load(Ordering::Relaxed), LARGE_B.load(Ordering::Relaxed)),
+        );
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} attention {a:.1} norm+quant {n:.1} accounted {total:.1}"
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1}",
+            s.0, s.1, s.2
         )
     }
 }
@@ -390,6 +408,148 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 /// `out += w * src`, vectorised; the second half of the attention inner loop.
 #[inline]
+
+/// f32 to f16 and back, in software so the crate keeps zero dependencies. Used for the KV
+/// cache: one token reads about 44 MB of KV at 192 positions, twice the cost of storing it
+/// in half the bytes, and f16 is the normal precision for a cache like this.
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let man = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let man = man | 0x0080_0000;
+        let shift = 14 - exp;
+        let mut half = (man >> shift) as u16;
+        if (man >> (shift - 1)) & 1 == 1 {
+            half += 1;
+        }
+        return sign | half;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    let mut half = ((exp as u32) << 10) as u16 | (man >> 13) as u16;
+    if man & 0x1000 != 0 {
+        half += 1;
+    }
+    sign | half
+}
+
+#[inline]
+fn f16_to_f32_scalar(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            // subnormal: scale up by 2^14 and re-read
+            let mut e = -1i32;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            let e = (e + 15 + 127) as u32;
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Store f32 values as f16.
+pub fn store_f16(dst: &mut [u16], src: &[f32]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = f32_to_f16(*s);
+    }
+}
+
+pub fn dot_f16(a: &[f32], b: &[u16]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot_f16_avx2(a, b) };
+        }
+    }
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x * f16_to_f32_scalar(*y))
+        .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f16_avx2(a: &[f32], b: &[u16]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().add(i) as *const __m128i));
+        acc = _mm256_fmadd_ps(x, y, acc);
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(acc);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    let mut s = _mm_cvtss_f32(q);
+    while i < n {
+        s += *a.get_unchecked(i) * f16_to_f32_scalar(*b.get_unchecked(i));
+        i += 1;
+    }
+    s
+}
+
+pub fn axpy_f16(out: &mut [f32], w: f32, src: &[u16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { axpy_f16_avx2(out, w, src) };
+            return;
+        }
+    }
+    for (o, s) in out.iter_mut().zip(src) {
+        *o += w * f16_to_f32_scalar(*s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f16_avx2(out: &mut [f32], w: f32, src: &[u16]) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(src.len());
+    let wv = _mm256_set1_ps(w);
+    let mut i = 0;
+    while i + 8 <= n {
+        let o = _mm256_loadu_ps(out.as_ptr().add(i));
+        let s = _mm256_cvtph_ps(_mm_loadu_si128(src.as_ptr().add(i) as *const __m128i));
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_fmadd_ps(wv, s, o));
+        i += 8;
+    }
+    while i < n {
+        *out.get_unchecked_mut(i) += w * f16_to_f32_scalar(*src.get_unchecked(i));
+        i += 1;
+    }
+}
+
 pub fn axpy_f32(out: &mut [f32], w: f32, src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -474,8 +634,10 @@ fn softmax_inplace(s: &mut [f32]) {
 
 /// KV cache for all layers, f32, laid out layer-major.
 pub struct KvCache {
-    pub k: Vec<f32>,
-    pub v: Vec<f32>,
+    /// Half precision: a token reads the whole cache once per layer, and f16 is what every
+    /// other engine stores here.
+    pub k: Vec<u16>,
+    pub v: Vec<u16>,
     pub len: usize,
     pub ctx: usize,
     pub kv_dim: usize,
@@ -484,8 +646,8 @@ pub struct KvCache {
 impl KvCache {
     pub fn new(layers: usize, ctx: usize, kv_dim: usize) -> KvCache {
         KvCache {
-            k: vec![0f32; layers * ctx * kv_dim],
-            v: vec![0f32; layers * ctx * kv_dim],
+            k: vec![0u16; layers * ctx * kv_dim],
+            v: vec![0u16; layers * ctx * kv_dim],
             len: 0,
             ctx,
             kv_dim,
@@ -686,7 +848,20 @@ impl Model {
             if timed {
                 let ns = t0.elapsed().as_nanos();
                 phase::add(&phase::MATMUL, ns);
-                phase::BYTES.fetch_add(m.read_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+                let bytes = m.read_bytes();
+                phase::BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                phase::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let rows = m.rows();
+                if rows < 1500 {
+                    phase::add(&phase::SMALL_NS, ns);
+                    phase::SMALL_B.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                } else if rows < 4000 {
+                    phase::add(&phase::MED_NS, ns);
+                    phase::MED_B.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    phase::add(&phase::LARGE_NS, ns);
+                    phase::LARGE_B.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 match m {
                     Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
                     Mat::Q6K(_) | Mat::Q6KV2(_) => phase::add(&phase::Q6, ns),
@@ -741,8 +916,8 @@ impl Model {
 
             // append to cache
             let base = li * kv.ctx * kv_dim + pos * kv_dim;
-            kv.k[base..base + kv_dim].copy_from_slice(&k);
-            kv.v[base..base + kv_dim].copy_from_slice(&v);
+            store_f16(&mut kv.k[base..base + kv_dim], &k);
+            store_f16(&mut kv.v[base..base + kv_dim], &v);
             if li + 1 == self.layers.len() {
                 kv.len = pos + 1;
             }
@@ -758,14 +933,14 @@ impl Model {
                 let inv = 1.0 / (c.head_dim as f32).sqrt();
                 for t in 0..=pos {
                     let kb = li * kv.ctx * kv_dim + t * kv_dim + kvh * c.head_dim;
-                    scores[t] = dot_f32(qh, &kv.k[kb..kb + c.head_dim]) * inv;
+                    scores[t] = dot_f16(qh, &kv.k[kb..kb + c.head_dim]) * inv;
                 }
                 softmax_inplace(&mut scores[..pos + 1]);
                 let out = &mut attn[hh * c.head_dim..(hh + 1) * c.head_dim];
                 for t in 0..=pos {
                     let w = scores[t];
                     let vb = li * kv.ctx * kv_dim + t * kv_dim + kvh * c.head_dim;
-                    axpy_f32(out, w, &kv.v[vb..vb + c.head_dim]);
+                    axpy_f16(out, w, &kv.v[vb..vb + c.head_dim]);
                 }
             }
 
