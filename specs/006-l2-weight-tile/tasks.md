@@ -44,3 +44,16 @@ formulation with `maddubs`/`madd` on pre-scaled integers rather than widening ea
 That is a different kernel than this spec describes, and it should be measured with MAC per
 instruction on a cache resident matrix first, exactly as `kernel_probe` already does for the
 256-bit path.
+
+## Corrected plan
+
+| # | Task | State |
+|---|---|---|
+| A | zmm variant of `row_ptrs`: `_mm512_maddubs_epi16` + `_mm512_madd_epi16`, 64 values per pair, behind `LLM_RS_Q4K_ZMM` | open |
+| B | Measure MAC per instruction for both variants on a cache resident matrix, and first-token time on the model | open |
+| C | Compare logits against the AVX2 path: integer dot products are exact, so agreement should be a bit match on the integer sums and a tolerance on the f32 fold | open |
+
+Order matters: A before C, because until the zmm kernel exists there is nothing to compare, and B
+before promoting, because the AVX-512 downclock can eat the width. The probe that rejected AVX-512
+in spec 004 measured a memory bound loop; this one is compute bound, and that difference is the
+whole reason to try again.
