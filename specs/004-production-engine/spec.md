@@ -203,13 +203,15 @@ which means reading fewer bytes or amortising the activation load across rows.
 | Q4_K with AVX-512 VNNI (`vpdpbusd`, 64 values per instruction, four independent accumulators) | 20.5 GB/s, same as AVX2; 46.3 tok/s on one thread | the instruction count really did fall and the time did not move: the kernel is limited by how many bytes it reads at 26 GB/s real, not by instruction issue. Removed, recorded so nobody tries it a third time |
 | Biasing the activation by 128 to remove two sign instructions per 32 value group | error 1.8e2 against the reference path | the correction term `128 × Σ scale × Σ weight` came out with the wrong sign against the kernel; two attempts, still off, reverted to the correct version |
 | `env::var` inside the per matrix loop while debugging | 45.3 → 2.8 tok/s | read environment variables once per process |
+| Two rows per pass in the Q4_K v2 kernel, to share the activation loads | 95 instructions per row against 105, no spills (`mov` 9), yet the kernel went from 5.2–5.5 ms to 8.0–8.7 ms per pass and one thread fell from 51 to 44 tok/s | fewer instructions and slower: the two row streams cost more in memory than the shared activation saves, and the accumulator chains no longer overlap. Reverted |
 | Box noise: same binary, same flags, six runs spanning 62.9 – 87.9 tok/s | | every kernel claim now needs ≥ 20 interleaved rounds, or a `nohup` run on an idle box |
 
 ## Next, in order of measured value
 
-1. **Two rows per pass in the kernels.** The activation block is loaded again for every row,
-   although rows share it. Two rows at a time halves those loads and gives the core two
-   independent chains to interleave, without adding registers the way two *blocks* did. Target
-   is the 34 GB/s T1 needs, and it is measurable with `objdump` plus `q4kstream`.
+1. **Find the stall, do not guess at it.** Three kernel rewrites this session (VNNI, two
+   blocks interleaved, two rows interleaved) all ended neutral or worse, and instruction
+   counts did not predict the outcome either way. The next step is `perf stat` on one thread
+   for IPC, L1 misses, DRAM stalls and stalled cycles per instruction, then pick the change
+   the counters point at.
 2. **Fewer bytes per token.** `token_embd` is 127 MB of Q6_K, 31% of everything a token reads,
    purely to produce logits. A smaller type there buys the most per byte given up.
