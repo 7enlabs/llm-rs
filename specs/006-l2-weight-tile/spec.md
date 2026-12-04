@@ -1774,3 +1774,34 @@ of the pass. Its own ceiling measured on a cached matrix is 132 ms, so 31 ms of 
 something that is not arithmetic; 588 worker closures per pass at a few tens of microseconds each
 accounts for about half of that, which is why a persistent pool is the next change and not another
 kernel tweak.
+
+### One set of workers per group of matrices: 698 tok/s
+
+`q`, `k` and `v` are three matrices over one set of activations, and the gate and up halves of the
+feed forward likewise, so they now share one set of workers (`matmul_many_threaded`, row bands handed
+to each worker, one join). **588 worker closures per pass became 336**, and the GEMM went from 160 to
+152 to 155 ms.
+
+Three interleaved rounds of seven passes, old binary against new, same minute:
+
+| round | old median | new median |
+|---|---|---|
+| 1 | 278.8 ms, 688.6 tok/s | 276.0 ms, 695.7 tok/s |
+| 2 | 270.9 ms, 708.7 tok/s | 256.9 ms, 747.4 tok/s |
+| 3 | 275.7 ms, 696.4 tok/s | 274.7 ms, 699.1 tok/s |
+
+**275.1 ms average for the old binary against 269.2 ms for the new, about 2%**, and one pass of the
+new binary came in at 240.0 ms, 800 tok/s. `llm-eval` 12/12, logits unchanged from the paired build
+(2.133999, 0.18594940, top-1 6/6). 336 spawns at a few tens of microseconds is still 10 to 15 ms of
+the pass, which is what a persistent pool would recover.
+
+### Tried and rejected: fusing the normalisation into the quantiser
+
+The normalisation before quantisation is a positive constant over the row, so it cancels out of the
+quantised values and only has to scale the block scale. That means the normalised row never has to
+exist, which removes a pass over 5,5 million values and a 786 KB copy per layer. Implemented,
+measured with the two binaries interleaved over three rounds, and it was a wash or slightly worse
+(280.0 / 289.5 / 291.6 ms old against 280.3 / 292.9 / 297.9 new): the saved write of the normalised
+row came back as a write of the multiplied row into a scratch buffer. Reverted rather than kept for
+the idea behind it. A version that multiplies inside the quantiser's own loops, with no scratch, is
+still open and worth about 4 ms.

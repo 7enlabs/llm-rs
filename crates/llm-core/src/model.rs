@@ -2451,9 +2451,46 @@ impl Model {
                 }
                 GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
             };
-            run_into(&layer.wq, w.wq.as_ref(), &views, &acts, &mut q);
-            run_into(&layer.wk, w.wk.as_ref(), &views, &acts, &mut k);
-            run_into(&layer.wv, w.wv.as_ref(), &views, &acts, &mut v);
+            // The matrices that share one set of activations share one set of workers too: q, k and
+            // v arrive together, and so do the gate and up halves of the feed forward.
+            let run_many =
+                |items: &mut [(&Mat, Option<&crate::gemm_i8::Repacked>, &mut Vec<f32>)],
+                 views: &[crate::q4k_v2::ActView],
+                 acts: &[ActQ8]| {
+                    let mut done = false;
+                    if threads > 1 && items.iter().all(|(_, rep, _)| rep.is_some()) {
+                        for (m, _, out) in items.iter_mut() {
+                            let rows = m.rows();
+                            if out.len() != pad * rows {
+                                out.resize(pad * rows, 0.0);
+                            }
+                        }
+                        let band: Vec<(&crate::gemm_i8::Repacked, *mut f32, usize)> = items
+                            .iter()
+                            .map(|(m, rep, out)| (rep.unwrap(), out.as_ptr() as *mut f32, m.rows()))
+                            .collect();
+                        let t0 = std::time::Instant::now();
+                        unsafe {
+                            crate::gemm_i8::matmul_many_threaded(&band, views, threads);
+                        }
+                        GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
+                        done = true;
+                    }
+                    if !done {
+                        for (m, rep, out) in items.iter_mut() {
+                            run_into(m, *rep, views, acts, *out);
+                        }
+                    }
+                };
+            run_many(
+                &mut [
+                    (&layer.wq, w.wq.as_ref(), &mut q),
+                    (&layer.wk, w.wk.as_ref(), &mut k),
+                    (&layer.wv, w.wv.as_ref(), &mut v),
+                ],
+                &views,
+                &acts,
+            );
 
             // Head norms, rotation and the cache write, token by token.
             for b in 0..n {
@@ -2629,8 +2666,14 @@ impl Model {
             }
             quant_all(&h, embd, &mut acts, &mut wide);
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
-            run_into(&layer.gate, w.gate.as_ref(), &views, &acts, &mut gate);
-            run_into(&layer.up, w.up.as_ref(), &views, &acts, &mut up);
+            run_many(
+                &mut [
+                    (&layer.gate, w.gate.as_ref(), &mut gate),
+                    (&layer.up, w.up.as_ref(), &mut up),
+                ],
+                &views,
+                &acts,
+            );
             let hidden = layer.gate.rows();
             if scratch.len() != n * hidden {
                 scratch.resize(n * hidden, 0.0);

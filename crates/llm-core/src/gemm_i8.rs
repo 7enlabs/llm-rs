@@ -443,6 +443,11 @@ pub unsafe fn matmul_cols(
 /// How many worker closures the threaded driver has run, for diagnostics.
 pub static SPAWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The row band of several matrices at once, passed to the workers by pointer.
+struct Many<'a>(&'a [(&'a Repacked, *mut f32, usize)]);
+unsafe impl Send for Many<'_> {}
+unsafe impl Sync for Many<'_> {}
+
 struct Views<'a>(&'a [ActView]);
 unsafe impl Send for Views<'_> {}
 unsafe impl Sync for Views<'_> {}
@@ -457,6 +462,47 @@ impl Copy for Views<'_> {}
 ///
 /// # Safety
 /// Same contract as [`matmul`].
+
+/// Several matrices in one set of workers.
+///
+/// `q`, `k` and `v` are three matrices over the same activations, and `gate` and `up` likewise. One
+/// scope with three jobs per thread replaces three scopes, and the closures are counted at 588 per
+/// pass, so the joins are worth sharing.
+pub unsafe fn matmul_many_threaded(
+    mats: &[(&Repacked, *mut f32, usize)],
+    acts: &[ActView],
+    threads: usize,
+) {
+    let views = Views(acts);
+    if threads <= 1 {
+        for (rep, out, stride) in mats {
+            matmul(rep, views.0, *out, *stride);
+        }
+        return;
+    }
+    let fan_out = threads;
+    let mats = Many(mats);
+    std::thread::scope(|s| {
+        for w in 0..fan_out {
+            let views = &views;
+            let mats = &mats;
+            s.spawn(move || {
+                SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                for (rep, out, stride) in mats.0 {
+                    let chunks = rep.rows.div_ceil(16 * fan_out);
+                    let lo = w * chunks * 16;
+                    let hi = ((w + 1) * chunks * 16).min(rep.rows);
+                    let mut j = lo;
+                    while j + 16 <= hi {
+                        matmul_cols(rep, views.0, *out, *stride, j);
+                        j += 16;
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub unsafe fn matmul_threaded(
     rep: &Repacked,
     acts: &[ActView],
