@@ -1,7 +1,5 @@
 //! What this machine offers, and what the engine will use.
 
-use super::auto_workers;
-
 /// What this machine offers and what the engine will actually use.
 ///
 /// One entry today, the CPU. It exists as data rather than as a `cfg!` scattered through the
@@ -51,4 +49,60 @@ pub fn simd_level() -> &'static str {
     )))]
     let level = "scalar";
     level
+}
+
+pub fn auto_workers() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    auto_workers_for(cores)
+}
+
+/// Worker count for a job: the polite default, or what the caller asked for, clamped so
+/// that workers plus the calling thread never exceed the logical cores (FR-001).
+pub fn workers_for(cores: usize, requested: Option<usize>) -> usize {
+    let cores = cores.max(1);
+    match requested {
+        // A caller who asks for more than the machine has gets core count minus the
+        // caller. Asking for 0 keeps it single threaded.
+        Some(v) => v.min(cores.saturating_sub(1)),
+        // The polite default still has to leave room for the caller: on a one core
+        // box that means no workers at all.
+        None => auto_workers_for(cores).min(cores.saturating_sub(1)),
+    }
+}
+
+/// [`auto_workers`] for an explicit core count, so the policy is testable.
+pub fn auto_workers_for(cores: usize) -> usize {
+    // Measured on a 4 vCPU box with the batched path off: 1 worker gave 108,7 tok/s prefill,
+    // 2 gave 264,7 and 3 gave 305,3, with identical text at every thread count. One core per
+    // worker up to six cores, then half the cores, capped at eight. Two cores or fewer still
+    // stay single threaded, where synchronisation costs more than it buys.
+    if cores <= 2 {
+        return 1;
+    }
+    if cores <= 6 {
+        return cores - 1;
+    }
+    (cores / 2).clamp(1, 8)
+}
+
+/// Drop this thread below normal priority so the desktop stays responsive while
+/// a generation is running. Windows honors it; other platforms are left alone.
+pub fn lower_priority() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        }
+        // THREAD_PRIORITY_BELOW_NORMAL
+        const BELOW_NORMAL: i32 = -1;
+        // SAFETY: both calls take the current thread pseudo handle, which needs
+        // no cleanup.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), BELOW_NORMAL);
+        }
+    }
 }
