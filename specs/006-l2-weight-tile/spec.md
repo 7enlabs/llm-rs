@@ -1549,3 +1549,27 @@ So the path is set with numbers rather than hope: repack every Q4_K matrix once 
 grouped-four layout, quantise the activations for the whole prompt once, then run eight row by sixteen
 column tiles with the per-256-block scales applied at the block boundary. That is what closes the gap,
 and the ceiling says there is room to pass llama.cpp rather than merely reach it.
+
+## The batched int8 tile on a real matrix: 345 GFLOP/s on one core, 893 on three
+
+`gemm_i8` unpacked a real Q4_K matrix into the grouped layout and ran it over a 192 token batch.
+Repack costs 12 ms per matrix at load. Weights become one byte per value instead of half, which for
+this model is 596 MB rather than 372, and does not bind: a pass reads them once, not forty eight times.
+
+| threads, `blk.0.ffn_gate.weight`, 192 tokens | GFLOP/s | whole model at that rate |
+|---|---|---|
+| 1 | 345 | 287 tok/s |
+| 2 | 662 | 553 tok/s |
+| 3 | **893** | **749 tok/s** |
+| 4 | 775 | 649 tok/s |
+
+Three threads is the peak, four oversubscribes: the same shape as the four wide kernel, which also
+preferred three workers on four cores.
+
+The unit test `tile_matches_four_wide` holds the new tile against `row4_raw` on the same quantised
+inputs at under 2e-3 relative, and the observed gap is around 1e-7, so the arithmetic agrees and only
+the summation order changed.
+
+Against the target: this extrapolates to 749 tok/s against llama.cpp's 852, so the shape is right and
+the kernel is not yet good enough. From 296 tok/s that is already two and a half times, and the next
+work is kernel quality, not architecture.

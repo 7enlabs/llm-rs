@@ -13,6 +13,7 @@ pub mod config;
 pub mod dequant;
 pub mod formats;
 pub mod gemv;
+pub mod gemm_i8;
 pub mod gguf;
 pub mod model;
 pub mod packed;
