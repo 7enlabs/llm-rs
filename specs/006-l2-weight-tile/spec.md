@@ -1494,3 +1494,35 @@ bytes were never the constraint.
 Removed rather than kept behind a flag. The dispatch, the config field and the kernel are gone, the
 same way the two-row kernel and the wide AVX2 variant went, because a path nobody calls and that loses
 on this hardware is debt, not an option.
+
+## The hard target is llama.cpp, and it reads a prompt three times faster than this engine
+
+Both engines, one box, one model file, one prompt length, CPU only, llama.cpp built from source at
+`8b8de44` with the compiler's own target (so its AVX-512 paths are in):
+
+| engine | pp192 | tg32 |
+|---|---|---|
+| llama.cpp, four threads | **852,1 tok/s** | 121,5 tok/s |
+| llama.cpp, three threads | - | 109,4 tok/s |
+| this engine, three workers | **296 tok/s** | not built yet |
+
+That is a factor of **2,9** on the only number this engine was built for. The target is no longer 533
+tok/s; it is 852 and then some.
+
+Where llama.cpp's number comes from, in arithmetic: 192 tokens through a 596M parameter model is
+229 GFLOP, done in 0,225 s, so **1,02 TFLOP/s across four cores**, or 255 GFLOP/s per core. Float cannot
+do that here: Zen 4 issues a 512-bit float multiply-add as two 256-bit micro-ops, and the first-cut float
+GEMM in `gemm_ceiling` measured 40 to 46 GFLOP/s per core, which is 34 to 39 tok/s for the whole model.
+
+Integer can. `int8_ceiling`, a repacked eight row by sixteen column int8 GEMM using `vpdpbusd` measured
+**97 GFLOP/s per core**, twice the float figure, and the hardware peak is nearer 250 per core. llama.cpp
+sits at 255, so it is running at the integer ceiling of this machine.
+
+Which sets the shape of the work honestly: matching llama.cpp means writing an int8 GEMM and a repacked
+weight layout as good as theirs, and beating it means in addition doing something they do not, because
+at four cores there is no headroom left in instruction throughput.
+
+For the record on the other name in the target: `llm.asm` reads prompts one token at a time with a GEMV,
+and the published comparisons put its prompt reading at 119 tok/s against llama.cpp's 309 to 404 on a
+Xeon at eight threads. This engine already beats that on prompt reading, so `llm.asm` is a milestone
+that the batched path will pass on its way to llama.cpp, not a separate problem.
