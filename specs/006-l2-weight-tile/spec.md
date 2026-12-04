@@ -595,6 +595,13 @@ Both kernels are individually correct: `gemm_batch_q4_matches_four_gemv_calls` a
 test pass, and the AVX-512 row matches `row_scalar` to the last digit. The arithmetic is not the
 problem.
 
+**Correction, same day:** `model.rs:201` shows the per-token path calls `act.wide()` too, i.e. both
+paths share the folded per-256 representation. So `requantize` cannot be the cause of the 23 point
+drift; that earlier conclusion was wrong. What the folding does explain is the 9,3% error against an
+exact f32 dot, which is a property of both paths and therefore not a regression. The suspect is back
+to the AVX-512 four-activation kernel behaving differently on real weights than on synthetic ones:
+the parity tests use two distinct scale values and random nibbles, the model has neither.
+
 The problem is the activation representation. Q4_K stores a scale per 32 values; the AVX-512 batch
 kernel reads one scale pair per 256, so `requantize` folds eight sub-block scales into one. Against an
 exact f32 dot that folding costs up to **9,3% of the row magnitude**, measured by
@@ -604,3 +611,17 @@ token: `Paris.` at one thread, `is is` at two.
 So the fix is not to repair the kernel. It is either to give the batch kernel per-sub-block scales
 (the way llama.cpp's `dpbusd` path does) or to accept the drift. Until then `gemm_batch` returns
 `None` for `Mat::Q6KV2`, and the per-token path keeps the engine exact.
+
+### Portable build: what a Kaggle kernel or a plain VM gets
+
+Built without any host-specific flags, `RUSTFLAGS="-C target-cpu=x86-64-v2"`, so no AVX-512 and no
+AVX-512BW. That is the floor for Kaggle's x86 instances and for a stock cloud VM.
+
+```
+one thread      -> Paris.
+auto workers    -> Paris.
+prefill, 25 tok -> 270,0 / 221,7 / 288,5 tok/s (median 270,0), 4 vCPU
+```
+
+Against the native build's 310,2 tok/s that is 87%, and the runtime dispatch means the same binary is
+also the fallback on any CPU without AVX2.
