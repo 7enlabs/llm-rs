@@ -1136,3 +1136,36 @@ here went anywhere: every time a block got a counter, the guess about it turned 
 
 Also fixed while measuring: `Pool::new` now clamps the worker count to cores minus one, because the
 caller is a thread too and four workers plus a caller on four cores is five runnable threads.
+
+## `rest` has a name now: it is the caller waiting on the two big matmuls, and the workers are half idle
+
+Three counters (`kvstore`, `resid`, `attnq`) and one missing timer later, a 193 token prompt reads:
+
+| | ms | share |
+|---|---|---|
+| matmuls, caller waiting (`mm_batch`) | 424-462 | **68-70%** |
+| attention | 98 | 15% |
+| silu | 31 | 5% |
+| kvstore, f16 write of one token's k and v | 14-15 | 2% |
+| rope | 14 | 2% |
+| residual adds, both of them | 5,6-5,9 | 1% |
+| quantise the attention vector for `wo` | 5,7-5,9 | 1% |
+| **`rest`, still unnamed** | 140-172 | 22% |
+| prefill total | 620-660 | |
+
+So the three suspects were 25 ms between them, and the answer was somewhere else: `mm_batch_shared`,
+which dispatches q with k and v, and gate with up, **had no timer**. Its wait was in `rest` because only
+`mm_batch` was instrumented. One timer, and 140 ms of a 640 ms pass changed owner.
+
+**The number that matters is not in that table.** Worker time per thread is 340 ms against a 620 ms
+wall: three threads busy 340 each is 1020 thread-milliseconds inside 620 ms of clock, so on average
+**1,65 of the three workers are busy at any moment**. The matmuls cost 70% of the pass and use half the
+machine. That is the gap worth closing, and it is not a kernel problem or a crossing problem: four
+dispatches per layer, each one a barrier, means the last worker to finish a range stalls the next
+dispatch. Two ranges per matmul across three workers, and a token's work is not divisible by three.
+
+Which makes the next attempt obvious and cheap to test: **two chunks in flight**, so that while chunk k
+is in its serial attention the workers are already running chunk k+1's attention matmuls. Chunks are
+independent at matmul level; only the KV positions order them, and those are disjoint.
+
+Gate for that change, unchanged: **12/12** and `llm-logits-diff` **0,000000**.

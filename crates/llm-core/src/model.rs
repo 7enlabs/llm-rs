@@ -113,6 +113,12 @@ pub mod phase {
     pub static ROPE: AtomicU64 = AtomicU64::new(0);
     pub static SILU: AtomicU64 = AtomicU64::new(0);
     pub static ATTVEC: AtomicU64 = AtomicU64::new(0);
+    /// The three suspects that `rest` was made of, named so the remainder can be read as `rest` again.
+    /// `kvstore` is the f16 write of one token's keys and values into the cache, `resid` is the two
+    /// residual adds of a layer, and `attnq` is quantising a finished attention vector for `wo`.
+    pub static KVSTORE: AtomicU64 = AtomicU64::new(0);
+    pub static RESID: AtomicU64 = AtomicU64::new(0);
+    pub static ATTNQ: AtomicU64 = AtomicU64::new(0);
     /// Nanoseconds spent inside pool workers actually running kernels. `MATMUL` and `BATCH` both
     /// measure the caller's dispatch, which is why 51 ms of an 83 ms prompt pass had no name: the
     /// work was in the workers and no counter looked there.
@@ -166,6 +172,9 @@ pub mod phase {
         let rp = ROPE.load(Ordering::Relaxed) as f64 / 1e6;
         let sl = SILU.load(Ordering::Relaxed) as f64 / 1e6;
         let av = ATTVEC.load(Ordering::Relaxed) as f64 / 1e6;
+        let kv = KVSTORE.load(Ordering::Relaxed) as f64 / 1e6;
+        let rs = RESID.load(Ordering::Relaxed) as f64 / 1e6;
+        let aq = ATTNQ.load(Ordering::Relaxed) as f64 / 1e6;
         let workers = WORKERS.load(Ordering::Relaxed).max(1) as f64;
         let wk = WORKER.load(Ordering::Relaxed) as f64 / 1e6 / workers;
         let wq4 = WQ4.load(Ordering::Relaxed) as f64 / 1e6 / workers;
@@ -207,7 +216,7 @@ pub mod phase {
             ),
         );
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
             s.0,
             s.1,
             s.2,
@@ -1401,7 +1410,15 @@ impl Model {
             let mut done = false;
             if end - i >= 2 {
                 if let Some(p) = pool {
-                    if let Some(v) = p.gemm_batch(m, &wide[i..end]) {
+                    // This is where the two biggest matmuls of a layer are dispatched: q, k and v
+                    // together, and gate with up. They were the last unnamed wait in the pass, and
+                    // they were sitting in `rest` because only `mm_batch` had a timer.
+                    let t0 = phase::enabled().then(std::time::Instant::now);
+                    let got = p.gemm_batch(m, &wide[i..end]);
+                    if let Some(t) = t0 {
+                        phase::add(&phase::BATCH, t.elapsed().as_nanos());
+                    }
+                    if let Some(v) = got {
                         out.extend(v);
                         done = true;
                     }
@@ -1558,9 +1575,13 @@ impl Model {
                             phase::add(&phase::ROPE, t.elapsed().as_nanos());
                         }
                     }
+                    let t_kv = phase::enabled().then(std::time::Instant::now);
                     let base = li * kv.ctx * kv_dim + pos * kv_dim;
                     store_f16(&mut kv.k[base..base + kv_dim], k);
                     store_f16(&mut kv.v[base..base + kv_dim], &vs[b]);
+                    if let Some(t) = t_kv {
+                        phase::add(&phase::KVSTORE, t.elapsed().as_nanos());
+                    }
                     if li + 1 == self.layers.len() {
                         kv.len = pos + 1;
                     }
@@ -1612,12 +1633,20 @@ impl Model {
                     attns.push(attn);
                 }
 
+                let t_aq = phase::enabled().then(std::time::Instant::now);
                 let attn_acts: Vec<ActQ8> = attns.iter().map(|a| quantize(a)).collect();
+                if let Some(t) = t_aq {
+                    phase::add(&phase::ATTNQ, t.elapsed().as_nanos());
+                }
                 let aos = self.mm_batch(&layer.wo, &attn_acts, pool);
+                let t_rs = phase::enabled().then(std::time::Instant::now);
                 for b in 0..n {
                     for i in 0..c.n_embd {
                         x[b][i] += aos[b][i];
                     }
+                }
+                if let Some(t) = t_rs {
+                    phase::add(&phase::RESID, t.elapsed().as_nanos());
                 }
 
                 let t_nq2 = std::time::Instant::now();
@@ -1644,10 +1673,14 @@ impl Model {
                     phase::add(&phase::SILU, t.elapsed().as_nanos());
                 }
                 let downs = self.mm_batch(&layer.down, &mlp_acts, pool);
+                let t_rs2 = phase::enabled().then(std::time::Instant::now);
                 for b in 0..n {
                     for i in 0..c.n_embd {
                         x[b][i] += downs[b][i];
                     }
+                }
+                if let Some(t) = t_rs2 {
+                    phase::add(&phase::RESID, t.elapsed().as_nanos());
                 }
             }
 
