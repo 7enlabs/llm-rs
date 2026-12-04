@@ -1749,7 +1749,7 @@ between blocks; the change is kept because it costs nothing and removes the depe
 Activations were quantised with one scale per 32 values and then re-quantised that result with one
 scale per 256, walking every value twice and rounding it twice. Both steps only ever produced the
 structure the tile reads, so `q4k_v2::quantize_k` writes it directly, and the per-32 form is now built
-only when a matrix actually needs it (`iell_back > 0`; zero for this model). The gate half of that is
+only when a matrix actually needs it (`fell_back > 0`; zero for this model). The gate half of that is
 `one_pass_quantiser_matches_the_two_pass_one`.
 
 **283.1 ms, 678.1 tok/s, spread 4.6%, `llm-eval` 12/12.** Quantisation went from 24 ms to 14 ms; the
@@ -1757,3 +1757,20 @@ pass gained 23 ms more than that, which is the allocator work of the intermediat
 exists.
 
 Where the 283 ms sits now: GEMM 159, quantisation 14, attention 43, everything else 67.
+
+### Two queries against one cache row: 704 tok/s
+
+Attention fetched every cache row once per query. Pairing tokens so that one fetch serves two
+queries (`dot8x2_f16`, `axpy8x2_f16`, sixteen values per instruction) took attention from 43 ms to
+**31 ms** and the pass to **272.8 ms, 703.7 tok/s**, `llm-eval` 12/12, top-1 6/6, and the logit gap
+against the four wide path *fell* from 2.79 to 2.13 because the paired path sums the same terms in a
+slightly different order.
+
+The loop is now: pairs while two tokens remain, then one single token for an odd tail, with the
+second token's extra position (`pos1 = pos0 + 1`) handled outside the shared loop.
+
+Where the 273 ms sits: GEMM 163, quantisation 14, attention 31, everything else 65. The GEMM is 60%
+of the pass. Its own ceiling measured on a cached matrix is 132 ms, so 31 ms of it is spent on
+something that is not arithmetic; 588 worker closures per pass at a few tens of microseconds each
+accounts for about half of that, which is why a persistent pool is the next change and not another
+kernel tweak.

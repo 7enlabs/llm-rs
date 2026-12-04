@@ -2494,40 +2494,115 @@ impl Model {
                 for (wi, chunk) in attn.chunks_mut(per * q_dim).enumerate() {
                     let lo = wi * per;
                     sc.spawn(move || {
-                        let mut sbuf = vec![0f32; ctx];
-                        for (bi, out) in chunk.chunks_mut(q_dim).enumerate() {
-                            let b = lo + bi;
-                            let pos = start + b;
+                        let mut sbuf0 = vec![0f32; ctx];
+                        let mut sbuf1 = vec![0f32; ctx];
+                        let mut done = 0usize;
+                        let mut rest = chunk;
+                        while rest.len() >= 2 * q_dim {
+                            let b0 = lo + done;
+                            let pos0 = start + b0;
+                            let pos1 = pos0 + 1;
+                            let (pair, tail) = rest.split_at_mut(2 * q_dim);
+                            let (o0, o1) = pair.split_at_mut(q_dim);
                             for hh in 0..n_head {
                                 let kvh = hh / group;
-                                let qh = &qref[b * qr + hh * hd..b * qr + hh * hd + hd];
                                 let base = layer_base0 + kvh * hd;
+                                let at = b0 * qr + hh * hd;
+                                let q0 = &qref[at..at + hd];
+                                let q1 = &qref[at + qr..at + qr + hd];
                                 let mut t = 0;
-                                while t + 8 <= pos + 1 {
-                                    let s8 = dot8_f16(qh, &kref[base..], kv_dim, t, hd);
-                                    sbuf[t..t + 8].copy_from_slice(&s8);
+                                while t + 8 <= pos0 + 1 {
+                                    let (s0, s1) =
+                                        unsafe { dot8x2_f16(q0, q1, &kref[base..], kv_dim, t, hd) };
+                                    sbuf0[t..t + 8].copy_from_slice(&s0);
+                                    sbuf1[t..t + 8].copy_from_slice(&s1);
                                     t += 8;
                                 }
-                                while t <= pos {
+                                while t <= pos0 {
                                     let kb = base + t * kv_dim;
-                                    sbuf[t] = dot_f16(qh, &kref[kb..kb + hd]);
+                                    sbuf0[t] = dot_f16(q0, &kref[kb..kb + hd]);
+                                    sbuf1[t] = dot_f16(q1, &kref[kb..kb + hd]);
                                     t += 1;
                                 }
-                                for sv in sbuf[..pos + 1].iter_mut() {
+                                let kb = base + pos1 * kv_dim;
+                                sbuf1[pos1] = dot_f16(q1, &kref[kb..kb + hd]);
+                                for sv in sbuf0[..pos0 + 1].iter_mut() {
                                     *sv *= inv;
                                 }
-                                softmax_inplace(&mut sbuf[..pos + 1]);
-                                let dst = &mut out[hh * hd..hh * hd + hd];
+                                for sv in sbuf1[..pos1 + 1].iter_mut() {
+                                    *sv *= inv;
+                                }
+                                softmax_inplace(&mut sbuf0[..pos0 + 1]);
+                                softmax_inplace(&mut sbuf1[..pos1 + 1]);
+                                let dst0 = &mut o0[hh * hd..hh * hd + hd];
+                                let dst1 = &mut o1[hh * hd..hh * hd + hd];
                                 let mut t = 0;
-                                while t + 8 <= pos + 1 {
-                                    let mut wv = [0f32; 8];
-                                    wv.copy_from_slice(&sbuf[t..t + 8]);
-                                    axpy8_f16(dst, wv, &vref[base..], kv_dim, t, hd);
+                                while t + 8 <= pos0 + 1 {
+                                    let mut w0 = [0f32; 8];
+                                    let mut w1 = [0f32; 8];
+                                    w0.copy_from_slice(&sbuf0[t..t + 8]);
+                                    w1.copy_from_slice(&sbuf1[t..t + 8]);
+                                    unsafe {
+                                        axpy8x2_f16(
+                                            dst0,
+                                            w0,
+                                            dst1,
+                                            w1,
+                                            &vref[base..],
+                                            kv_dim,
+                                            t,
+                                            hd,
+                                        )
+                                    };
                                     t += 8;
                                 }
-                                while t <= pos {
+                                while t <= pos0 {
                                     let vb = base + t * kv_dim;
-                                    axpy_f16(dst, sbuf[t], &vref[vb..vb + hd]);
+                                    axpy_f16(dst0, sbuf0[t], &vref[vb..vb + hd]);
+                                    axpy_f16(dst1, sbuf1[t], &vref[vb..vb + hd]);
+                                    t += 1;
+                                }
+                                let vb = base + pos1 * kv_dim;
+                                axpy_f16(dst1, sbuf1[pos1], &vref[vb..vb + hd]);
+                            }
+                            done += 2;
+                            rest = tail;
+                        }
+                        if rest.len() >= q_dim {
+                            let b0 = lo + done;
+                            let pos0 = start + b0;
+                            let o0 = &mut rest[..q_dim];
+                            for hh in 0..n_head {
+                                let kvh = hh / group;
+                                let base = layer_base0 + kvh * hd;
+                                let at = b0 * qr + hh * hd;
+                                let q0 = &qref[at..at + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos0 + 1 {
+                                    let s8 = dot8_f16(q0, &kref[base..], kv_dim, t, hd);
+                                    sbuf0[t..t + 8].copy_from_slice(&s8);
+                                    t += 8;
+                                }
+                                while t <= pos0 {
+                                    let kb = base + t * kv_dim;
+                                    sbuf0[t] = dot_f16(q0, &kref[kb..kb + hd]);
+                                    t += 1;
+                                }
+                                for sv in sbuf0[..pos0 + 1].iter_mut() {
+                                    *sv *= inv;
+                                }
+                                softmax_inplace(&mut sbuf0[..pos0 + 1]);
+                                let dst0 = &mut o0[hh * hd..hh * hd + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos0 + 1 {
+                                    let mut wv = [0f32; 8];
+                                    wv.copy_from_slice(&sbuf0[t..t + 8]);
+                                    axpy8_f16(dst0, wv, &vref[base..], kv_dim, t, hd);
+                                    t += 8;
+                                }
+                                while t <= pos0 {
+                                    let vb = base + t * kv_dim;
+                                    axpy_f16(dst0, sbuf0[t], &vref[vb..vb + hd]);
                                     t += 1;
                                 }
                             }
@@ -2581,6 +2656,97 @@ impl Model {
         SPLIT_US[1].store((t_attn * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         let last = quantize(&xf);
         Ok(self.tok_embd.gemv(&last))
+    }
+}
+
+/// Two tokens' scores against the same eight cache rows.
+///
+/// The cache row is the thing being fetched, so sharing it between two queries halves the loads the
+/// attention pass makes. Sixteen values per instruction, eight rows per call, the same shape as
+/// [`dot8_f16_avx512`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn dot8x2_f16(
+    q0: &[f32],
+    q1: &[f32],
+    k: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) -> ([f32; 8], [f32; 8]) {
+    use std::arch::x86_64::*;
+    let mut a0 = [_mm512_setzero_ps(); 8];
+    let mut a1 = [_mm512_setzero_ps(); 8];
+    let mut i = 0;
+    while i + 16 <= n {
+        let v0 = _mm512_loadu_ps(q0.as_ptr().add(i));
+        let v1 = _mm512_loadu_ps(q1.as_ptr().add(i));
+        for lane in 0..8 {
+            let src = k.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            a0[lane] = _mm512_fmadd_ps(v0, kv, a0[lane]);
+            a1[lane] = _mm512_fmadd_ps(v1, kv, a1[lane]);
+        }
+        i += 16;
+    }
+    let (mut o0, mut o1) = ([0f32; 8], [0f32; 8]);
+    for lane in 0..8 {
+        o0[lane] = _mm512_reduce_add_ps(a0[lane]);
+        o1[lane] = _mm512_reduce_add_ps(a1[lane]);
+    }
+    while i < n {
+        for lane in 0..8 {
+            let src = (base + lane) * stride + i;
+            let kv = f16_to_f32_scalar(k[src]);
+            o0[lane] += q0[i] * kv;
+            o1[lane] += q1[i] * kv;
+        }
+        i += 1;
+    }
+    (o0, o1)
+}
+
+/// The weighted sum for two tokens against the same eight cache rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn axpy8x2_f16(
+    out0: &mut [f32],
+    w0: [f32; 8],
+    out1: &mut [f32],
+    w1: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut s0 = [_mm512_setzero_ps(); 8];
+    let mut s1 = [_mm512_setzero_ps(); 8];
+    for lane in 0..8 {
+        s0[lane] = _mm512_set1_ps(w0[lane]);
+        s1[lane] = _mm512_set1_ps(w1[lane]);
+    }
+    let mut i = 0;
+    while i + 16 <= n {
+        let mut acc0 = _mm512_loadu_ps(out0.as_ptr().add(i));
+        let mut acc1 = _mm512_loadu_ps(out1.as_ptr().add(i));
+        for lane in 0..8 {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            acc0 = _mm512_fmadd_ps(s0[lane], kv, acc0);
+            acc1 = _mm512_fmadd_ps(s1[lane], kv, acc1);
+        }
+        _mm512_storeu_ps(out0.as_mut_ptr().add(i), acc0);
+        _mm512_storeu_ps(out1.as_mut_ptr().add(i), acc1);
+        i += 16;
+    }
+    while i < n {
+        for lane in 0..8 {
+            let kv = f16_to_f32_scalar(v[(base + lane) * stride + i]);
+            out0[i] += w0[lane] * kv;
+            out1[i] += w1[lane] * kv;
+        }
+        i += 1;
     }
 }
 
