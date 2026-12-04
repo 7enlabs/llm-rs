@@ -87,6 +87,51 @@ pub fn auto_workers_for(cores: usize) -> usize {
     (cores / 2).clamp(1, 8)
 }
 
+/// Pin the calling thread to one core, if the platform allows it.
+///
+/// `sched_setaffinity` is declared here rather than pulled in as a crate: `libc` is already linked
+/// by std, and adding a dependency for one symbol would mean a build that needs the network.
+/// `pid` 0 means "the calling thread", which is what a worker wants.
+///
+/// Returns false when the call fails, and the caller carries on unpinned: a machine with fewer
+/// cores than workers is a reason to stop pinning, not a reason to fail.
+#[cfg(target_os = "linux")]
+pub fn pin_current_thread(core: usize) -> bool {
+    extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> i32;
+    }
+    // 1024 bits, the kernel's CPU_SETSIZE.
+    let mut mask = [0u8; 128];
+    let byte = core / 8;
+    if byte >= mask.len() {
+        return false;
+    }
+    mask[byte] |= 1 << (core % 8);
+    // SAFETY: the mask is a live, correctly sized buffer for the duration of the call.
+    unsafe { sched_setaffinity(0, mask.len(), mask.as_ptr()) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_current_thread(_core: usize) -> bool {
+    false
+}
+
+/// Which core a worker should sit on: leave core 0 to whoever called, then one core each.
+///
+/// With more workers than cores the assignment wraps, which is worse than nothing on a machine
+/// that cannot hold them all, but it is still better than leaving the scheduler to migrate a
+/// worker mid matmul.
+pub fn worker_core(worker: usize, cores: usize) -> usize {
+    if cores <= 1 {
+        return 0;
+    }
+    if worker + 1 < cores {
+        worker + 1
+    } else {
+        worker % cores
+    }
+}
+
 /// Drop this thread below normal priority so the desktop stays responsive while
 /// a generation is running. Windows honors it; other platforms are left alone.
 pub fn lower_priority() {

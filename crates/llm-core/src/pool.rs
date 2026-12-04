@@ -246,13 +246,20 @@ impl Pool {
         let poison = std::sync::Arc::new(AtomicBool::new(false));
         let fault = std::sync::Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(n);
-        for slot in slots.iter() {
+        let cores = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let pin = crate::config::get().pin;
+        for (i, slot) in slots.iter().enumerate() {
             let slot = std::sync::Arc::clone(slot);
             let pending = std::sync::Arc::clone(&pending);
             let stop = std::sync::Arc::clone(&stop);
             let poison = std::sync::Arc::clone(&poison);
             let fault = std::sync::Arc::clone(&fault);
             let h = std::thread::spawn(move || {
+                if pin {
+                    devices::pin_current_thread(devices::worker_core(i, cores));
+                }
                 lower_priority();
                 let mut seen = 0u64;
                 loop {

@@ -241,3 +241,38 @@ fn devices_report_a_level_the_dispatch_uses() {
     );
     assert_eq!(d[0].simd, want);
 }
+
+// Pinning has to be a call the platform accepts, not a silent no-op, or the A/B runs would compare
+// two identical configurations and call the difference noise.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_accepts_a_pin_request() {
+    assert!(
+        super::devices::pin_current_thread(0),
+        "sched_setaffinity refused core 0"
+    );
+}
+
+// With four cores and three workers, nobody should land on the caller's core, and the mapping has
+// to stay inside the machine.
+#[test]
+fn worker_cores_leave_the_caller_alone() {
+    for cores in 2..=16usize {
+        for workers in 1..=8usize {
+            for w in 0..workers {
+                let c = super::devices::worker_core(w, cores);
+                assert!(c < cores, "core {c} of {cores} for worker {w}");
+                if cores > 1 && workers < cores {
+                    assert_ne!(c, 0, "worker {w} took the caller's core");
+                }
+            }
+            use std::collections::HashSet;
+            let used: HashSet<usize> = (0..workers)
+                .map(|w| super::devices::worker_core(w, cores))
+                .collect();
+            if workers < cores {
+                assert_eq!(used.len(), workers, "two workers share a core");
+            }
+        }
+    }
+}

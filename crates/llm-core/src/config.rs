@@ -16,6 +16,11 @@ pub struct Config {
     pub force_raw: bool,
     /// `LLM_RS_NO_REPACK`: keep the plain per-row Q8_0 layout, for A/B runs.
     pub repack: bool,
+    /// `LLM_RS_NO_PIN`: leave worker threads where the scheduler put them, for A/B runs.
+    ///
+    /// On a shared box the same binary ranged from 285 to 325 tok/s of prefill depending on what
+    /// else was running. Pinning each worker to its own core removes most of that spread.
+    pub pin: bool,
     /// Q4_K with integer scales and one activation scale per 256 values.
     pub q4k_v2: bool,
     /// Q6_K with integer block scales, against a per 256 activation scale.
@@ -45,6 +50,7 @@ fn read() -> Config {
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
+        pin: std::env::var("LLM_RS_NO_PIN").is_err(),
         // v2 reads 25% fewer bytes (i16 scales instead of f32) and measured faster in
         // every paired round, so it is the default; `LLM_RS_Q4K_V1` brings the old one back.
         q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),

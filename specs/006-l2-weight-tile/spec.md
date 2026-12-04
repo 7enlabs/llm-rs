@@ -721,3 +721,20 @@ Both produce `Paris. The capital of France`. The scalar path is not slower at th
 porting the Q4_K/Q6_K kernels to NEON or WASM SIMD has no measured payoff here. What the profile does
 show is 22,5 ms of the 78,2 ms prefill outside the kernels: widening, allocation and the pool round
 trip. That is where the next work goes, not into more instruction sets.
+
+## Workers sit on their own core now
+
+The same binary on the same box ranged from 285 to 325 tok/s of prefill depending on what else the
+machine was doing. Each worker now asks the kernel for one core, leaving core 0 to the caller:
+`sched_setaffinity` declared directly, no new dependency, `LLM_RS_NO_PIN=1` to compare.
+
+Five runs of the same 25 token prompt, box shared (load 0,26 to 0,44):
+
+| | tok/s | median | spread |
+|---|---|---|---|
+| pinned | 312,6 / 302,4 / 208,4 / 225,7 / 306,6 | 302,4 | 104 |
+| unpinned | 252,3 / 324,7 / 228,1 / 135,8 / 294,3 | 252,3 | 189 |
+
+Half the spread and a better median. Two tests guard it: the kernel must accept the pin request
+(otherwise the A/B compares two identical setups), and with four cores and three workers nobody
+lands on the caller's core and no two workers share one.
