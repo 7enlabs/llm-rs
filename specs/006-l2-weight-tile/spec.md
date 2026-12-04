@@ -1630,3 +1630,37 @@ Correctness after all of it: `llm-eval 24` at **12/12**, top-1 agreement **6/6**
 What is left, with its measured cost: `ffn_down` still costs about 126 ms a pass in the fallback and
 would cost about 90 ms in a kernel that understood six bit blocks; attention and the activation
 quantisation account for the 283 ms outside the GEMM timer, and attention alone is roughly half of it.
+
+## Every matrix in the tile, and the fallback disappears: 436 tok/s
+
+Two changes, both aimed at the 283 ms that sat outside the GEMM timer.
+
+`ffn_down` and `wo` arrive as Q6_K, so the four bit tile could not take them and each layer ran one
+matrix per token on the calling thread. They are now expanded once at load by `Repacked::from_f32`:
+eight bits per value, one scale per thirty two, and because `vpdpbusd` wants an unsigned weight the
+signed value is stored as `q + 128` with the missing 128 taken back exactly the way Q4_K takes back its
+minimum, `dmin = 128 * d` and `mn` set to the sub-block scale. `fell_back` went from 28 to 0 and the
+repacked total from 238 MB to 304 MB.
+
+Attention runs the token range on all threads instead of one token at a time.
+
+| pass, 192 tokens, three threads | median | tok/s |
+|---|---|---|
+| four wide pooled | 713.9 ms | 268.9, spread 22.7% |
+| tile, one matrix per layer still per token | 538.6 ms | 356.5 |
+| tile for every matrix, attention threaded | **440.4 ms** | **435.9, spread 3.2%** |
+
+`llm-eval 24` **12/12**, top-1 **6/6**, largest logit gap 2.79, which is the six bit matrices now
+passing through an eight bit quantiser.
+
+Of the 440 ms, 166 ms is GEMM, which is 169 GFLOP at **1030 GFLOP/s** and therefore at the kernel's hot
+ceiling. The 274 ms outside it is attention first, activation quantisation and the residual stream
+second. A pass over eight tokens takes 48.7 ms with 29 ms of GEMM, so about 20 ms is fixed cost and
+the rest of the outside-GEMM time grows the way an attention cost grows.
+
+### A change that lost, and why it is written down
+
+Widening the f16 cache to f32 once per prefill, so attention dots would be plain f32, looked obvious
+and measured 364 tok/s against 458: doubling the bytes each dot reads off the cache cost more than the
+half precision conversion it removed, and the naive accumulate loop did not vectorise. Reverted. The
+cache stays f16 and `dot8_f16` stays the inner loop until it is replaced by something measured faster.

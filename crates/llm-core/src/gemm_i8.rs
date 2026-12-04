@@ -23,6 +23,8 @@ const COLS: usize = 16;
 
 /// One matrix, unpacked into the grouped layout the integer kernel wants.
 pub struct Repacked {
+    /// Four when the weights arrived as Q4_K, eight when a six bit matrix was expanded at load.
+    pub bits: u8,
     pub rows: usize,
     pub cols: usize,
     pub bpr: usize,
@@ -91,6 +93,75 @@ impl Repacked {
             }
         }
         Self {
+            bits: 4,
+            rows,
+            cols,
+            bpr,
+            w4,
+            sc,
+            mn,
+            d,
+            dmin,
+        }
+    }
+
+    /// A matrix from plain values: eight bit per value, one scale per thirty two, taken back from
+    /// the unsigned range the way Q4_K takes back its minimum.
+    ///
+    /// `vpdpbusd` multiplies an unsigned weight by a signed activation, so a signed value is stored
+    /// as `q + 128` and the missing 128 has to come back out. The four bit epilogue computes
+    /// `d * sc * q - dmin * mn`, so with `dmin = 128 * d` the subtraction is exact when `mn` equals
+    /// the sub-block scale, and `d` is chosen small enough that the scale fits in the byte `mn` is.
+    /// One scale per 256 values instead would be a coarser quantiser than the block it replaces.
+    pub fn from_f32(w: &[f32], rows: usize, cols: usize) -> Self {
+        let bpr = cols / QK_K;
+        let tiles = rows.div_ceil(16);
+        let groups = cols / 4;
+        let sub = bpr * SUB;
+        let mut d = vec![0f32; bpr * rows];
+        let mut dmin = vec![0f32; bpr * rows];
+        let mut sc = vec![0i16; sub * rows];
+        let mut mn = vec![1u8; sub * rows];
+        let mut q = vec![0u8; cols * rows];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let base = r * cols + b * QK_K;
+                let mut hi = [0f32; SUB];
+                for (s, h) in hi.iter_mut().enumerate() {
+                    for k in 0..32 {
+                        *h = h.max(w[base + s * 32 + k].abs());
+                    }
+                }
+                let top = hi.iter().cloned().fold(0f32, f32::max);
+                let d_b = if top > 0.0 {
+                    top / 127.0 / 255.0
+                } else {
+                    1e-30
+                };
+                d[b * rows + r] = d_b;
+                dmin[b * rows + r] = d_b * 128.0;
+                for (s, h) in hi.iter().enumerate() {
+                    // Floor, so the step never exceeds the sub-block's own scale and nothing clips.
+                    let s_i = ((255.0 * *h / top.max(1e-30)).floor().clamp(1.0, 255.0)) as i16;
+                    sc[(b * SUB + s) * rows + r] = s_i;
+                    mn[(b * SUB + s) * rows + r] = s_i as u8;
+                    let step = d_b * s_i as f32;
+                    for k in 0..32 {
+                        let v = w[base + s * 32 + k] / step;
+                        q[base + s * 32 + k] = (v.round().clamp(-127.0, 127.0) as i32 + 128) as u8;
+                    }
+                }
+            }
+        }
+        let mut w4 = vec![0u8; tiles * groups * 64];
+        for r in 0..rows {
+            for v in 0..cols {
+                let at = ((r / 16) * groups + v / 4) * 64 + (r % 16) * 4 + (v % 4);
+                w4[at] = q[r * cols + v];
+            }
+        }
+        Self {
+            bits: 8,
             rows,
             cols,
             bpr,
@@ -152,7 +223,12 @@ unsafe fn tile(
             )));
             for g in 0..8 {
                 let t = b * 64 + sub * 8 + g;
-                let w = unpack(rep.w4.as_ptr().add(((j0 / 16) * (rep.cols / 4) + t) * 32));
+                let base = (j0 / 16) * (rep.cols / 4) + t;
+                let w = if rep.bits == 4 {
+                    unpack(rep.w4.as_ptr().add(base * 32))
+                } else {
+                    _mm512_loadu_si512(rep.w4.as_ptr().add(base * 64) as *const __m512i)
+                };
                 for q in 0..ROWS {
                     let av = _mm512_set1_epi32(*(acts[i0 + q].q.add(t * 4) as *const i32));
                     ip[q] = _mm512_dpbusd_epi32(ip[q], w, av);
@@ -237,6 +313,41 @@ mod tests {
     /// The tile must agree with the four wide kernel on the same quantised inputs. Not bit for bit,
     /// because the scale lands once per 32 values here and once per 256 there.
     #[test]
+    /// A matrix expanded from plain values has to reproduce the dot product it was made from,
+    /// otherwise the only thing the tile bought is speed.
+    #[test]
+    fn expanded_matrix_matches_the_six_bit_gemv() {
+        let (rows, cols) = (32usize, 512usize);
+        let vals: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37) % 211) as f32 - 105.0) / 29.0)
+            .collect();
+        let rep = Repacked::from_f32(&vals, rows, cols);
+        let mut acts = Vec::new();
+        let mut raw = Vec::new();
+        for t in 0..8 {
+            let a: Vec<f32> = (0..cols)
+                .map(|i| (((i * 13 + t * 7) % 97) as f32 - 48.0) / 31.0)
+                .collect();
+            acts.push(crate::q4k_v2::requantize(&crate::quant::quantize(&a)));
+            raw.push(a);
+        }
+        let views: Vec<ActView> = acts.iter().map(|a| a.view()).collect();
+        let mut out = vec![0f32; 8 * rows];
+        unsafe { matmul(&rep, &views, out.as_mut_ptr(), rows) };
+        for (t, a) in raw.iter().enumerate() {
+            for r in 0..rows {
+                let want: f32 = vals[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(a.iter())
+                    .map(|(w, x)| w * x)
+                    .sum();
+                let got = out[t * rows + r];
+                let rel = (got - want).abs() / want.abs().max(1e-3);
+                assert!(rel < 3e-2, "t{t} r{r}: want {want}, got {got}, rel {rel}");
+            }
+        }
+    }
+
     fn tile_matches_four_wide() {
         if !(std::is_x86_feature_detected!("avx512vnni")
             && std::is_x86_feature_detected!("avx512bw")

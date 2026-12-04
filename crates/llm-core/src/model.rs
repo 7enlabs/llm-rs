@@ -231,6 +231,31 @@ pub mod phase {
 }
 
 impl Mat {
+    /// The variant name, for the messages that explain why a matrix took a fallback.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Mat::Q8(_) => "Q8",
+            Mat::Q8x4(_) => "Q8x4",
+            Mat::Q4K(_) => "Q4K",
+            Mat::Q4KV2(_) => "Q4KV2",
+            Mat::Q6KV2(_) => "Q6KV2",
+            Mat::Q6K(_) => "Q6K",
+            Mat::Q5K(_) => "Q5K",
+            Mat::F32 { .. } => "F32",
+            Mat::Raw { .. } => "Raw",
+        }
+    }
+
+    /// The whole matrix as f32, for the paths that want to requantise it themselves.
+    pub fn to_f32(&self) -> Option<Vec<f32>> {
+        match self {
+            Mat::Q6K(p) => Some(crate::q6k::to_f32(p)),
+            Mat::Q6KV2(p) => Some(crate::q6k_v2::to_f32(p)),
+            Mat::F32 { data, .. } => Some(data.clone()),
+            _ => None,
+        }
+    }
+
     pub fn rows(&self) -> usize {
         match self {
             Mat::Q8(p) => p.rows,
@@ -2080,7 +2105,21 @@ impl I8Weights {
         fn one(mat: &Mat) -> Option<crate::gemm_i8::Repacked> {
             match mat {
                 Mat::Q4KV2(p) => Some(crate::gemm_i8::Repacked::new(p)),
-                _ => None,
+                // Six bit matrices are expanded once here rather than run per token at every pass.
+                other => {
+                    let f = other.to_f32().map(|w| {
+                        crate::gemm_i8::Repacked::from_f32(&w, other.rows(), other.cols())
+                    });
+                    if f.is_none() {
+                        eprintln!(
+                            "int8: no expansion for {} ({}x{})",
+                            other.kind_name(),
+                            other.rows(),
+                            other.cols()
+                        );
+                    }
+                    f
+                }
             }
         }
         let mut bytes = 0;
@@ -2186,8 +2225,6 @@ impl Model {
         let mut attn = vec![0f32; n * q_dim];
         let mut gate = Vec::new();
         let mut up = Vec::new();
-        let mut scores = vec![0f32; kv.ctx];
-
         for (li, layer) in self.layers.iter().enumerate() {
             let w = &i8.layers[li];
 
@@ -2269,43 +2306,62 @@ impl Model {
             let qr = layer.wq.rows();
             // The head sums accumulate into the buffer, so it starts from zero for every layer.
             attn.fill(0f32);
-            for b in 0..n {
-                let pos = start + b;
-                for hh in 0..c.n_head {
-                    let kvh = hh / group;
-                    let qh = &q[b * qr + hh * c.head_dim..b * qr + hh * c.head_dim + c.head_dim];
-                    let layer_base = li * kv.ctx * kv_dim + kvh * c.head_dim;
-                    let mut t = 0;
-                    while t + 8 <= pos + 1 {
-                        let s8 = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, c.head_dim);
-                        scores[t..t + 8].copy_from_slice(&s8);
-                        t += 8;
-                    }
-                    while t <= pos {
-                        let kb = layer_base + t * kv_dim;
-                        scores[t] = dot_f16(qh, &kv.k[kb..kb + c.head_dim]);
-                        t += 1;
-                    }
-                    for sv in scores[..pos + 1].iter_mut() {
-                        *sv *= inv;
-                    }
-                    softmax_inplace(&mut scores[..pos + 1]);
-                    let out = &mut attn
-                        [b * q_dim + hh * c.head_dim..b * q_dim + hh * c.head_dim + c.head_dim];
-                    let mut t = 0;
-                    while t + 8 <= pos + 1 {
-                        let mut wv = [0f32; 8];
-                        wv.copy_from_slice(&scores[t..t + 8]);
-                        axpy8_f16(out, wv, &kv.v[layer_base..], kv_dim, t, c.head_dim);
-                        t += 8;
-                    }
-                    while t <= pos {
-                        let vb = layer_base + t * kv_dim;
-                        axpy_f16(out, scores[t], &kv.v[vb..vb + c.head_dim]);
-                        t += 1;
-                    }
+            // The token range is split across threads: a token only reads cache positions up to its
+            // own, which are all written by now, so the ranges never touch a value being written and
+            // the whole block needs no unsafe and no shared scratch.
+            let kref: &[u16] = &kv.k;
+            let vref: &[u16] = &kv.v;
+            let qref: &[f32] = &q;
+            let ctx = kv.ctx;
+            let per = n.div_ceil(threads.max(1));
+            let hd = c.head_dim;
+            let n_head = c.n_head;
+            let layer_base0 = li * ctx * kv_dim;
+            std::thread::scope(|sc| {
+                for (wi, chunk) in attn.chunks_mut(per * q_dim).enumerate() {
+                    let lo = wi * per;
+                    sc.spawn(move || {
+                        let mut sbuf = vec![0f32; ctx];
+                        for (bi, out) in chunk.chunks_mut(q_dim).enumerate() {
+                            let b = lo + bi;
+                            let pos = start + b;
+                            for hh in 0..n_head {
+                                let kvh = hh / group;
+                                let qh = &qref[b * qr + hh * hd..b * qr + hh * hd + hd];
+                                let base = layer_base0 + kvh * hd;
+                                let mut t = 0;
+                                while t + 8 <= pos + 1 {
+                                    let s8 = dot8_f16(qh, &kref[base..], kv_dim, t, hd);
+                                    sbuf[t..t + 8].copy_from_slice(&s8);
+                                    t += 8;
+                                }
+                                while t <= pos {
+                                    let kb = base + t * kv_dim;
+                                    sbuf[t] = dot_f16(qh, &kref[kb..kb + hd]);
+                                    t += 1;
+                                }
+                                for sv in sbuf[..pos + 1].iter_mut() {
+                                    *sv *= inv;
+                                }
+                                softmax_inplace(&mut sbuf[..pos + 1]);
+                                let dst = &mut out[hh * hd..hh * hd + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos + 1 {
+                                    let mut wv = [0f32; 8];
+                                    wv.copy_from_slice(&sbuf[t..t + 8]);
+                                    axpy8_f16(dst, wv, &vref[base..], kv_dim, t, hd);
+                                    t += 8;
+                                }
+                                while t <= pos {
+                                    let vb = base + t * kv_dim;
+                                    axpy_f16(dst, sbuf[t], &vref[vb..vb + hd]);
+                                    t += 1;
+                                }
+                            }
+                        }
+                    });
                 }
-            }
+            });
 
             quant_all(&attn, q_dim, &mut acts, &mut wide);
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
