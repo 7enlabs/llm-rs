@@ -216,3 +216,32 @@ Three things this buys:
 
 What it does not do: it does not make an approximate `exp` acceptable. That one also moved answers,
 and the fix there was to stop approximating, not to measure how much.
+
+## Margins: is a rejected change a real move, or a coin toss?
+
+A pass or fail hides whether a case was decided by two logits or by a hair. The harness now prints the
+first token's margin, top minus runner up, next to each case:
+
+```
+capital-france   2,622717
+arithmetic       7,786932
+sky-colour       0,019728   <- the only tight one
+translate-french 0,736546
+prime-nine       0,088858
+largest-ocean    0,211683
+cpu-count        6,199974
+```
+
+This settles a hypothesis I put in this file two sections ago and got wrong. I wrote that the case the
+approximations kept breaking, `largest-ocean`, was probably sitting on a decision boundary, and that
+rejecting a change on its word might be measuring noise. It is not: the first token there is 0,21 of a
+logit clear of the runner up, and the divergence the logits diff found is at step 5 with a 0,39 gap.
+
+So the three rejections stand as they were: four bit `v`, four bit `down` and an approximate `exp`
+each moved the logits enough to cross a 0,2 to 0,4 logit gap, which is a real move and not a tie. My
+guess was wrong and the number corrected it, which is the reason to print the number.
+
+What the margins do change: `sky-colour` at 0,0197 cannot tell two builds apart, and `prime-nine` at
+0,089 is close to the same. Those two are the cases where a small arithmetic change may flip the score
+without the model being any worse. Any future change that moves the score by one has to say **which**
+case moved, and whether that case had a margin bigger than the change could plausibly cause.

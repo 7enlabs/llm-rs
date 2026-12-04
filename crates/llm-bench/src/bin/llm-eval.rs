@@ -12,6 +12,25 @@ use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+/// The gap between the best token and the runner up.
+///
+/// A case whose gap is a thousandth of a logit is not a question about the model, it is a coin toss:
+/// any change that perturbs arithmetic in the seventh digit will flip it, and a change that is
+/// genuinely faster should not be rejected because of it.
+fn margin(v: &[f32]) -> (f32, u32, u32) {
+    let mut best = (f32::NEG_INFINITY, 0u32);
+    let mut second = (f32::NEG_INFINITY, 0u32);
+    for (i, x) in v.iter().enumerate() {
+        if *x > best.0 {
+            second = best;
+            best = (*x, i as u32);
+        } else if *x > second.0 {
+            second = (*x, i as u32);
+        }
+    }
+    (best.0 - second.0, best.1, second.1)
+}
+
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
     let mut best_v = f32::NEG_INFINITY;
@@ -84,6 +103,8 @@ fn main() {
     );
 
     let mut answers: Vec<(String, String)> = Vec::with_capacity(CASES.len());
+    let mut answer_margin: Vec<(String, f32, u32, u32)> = Vec::with_capacity(CASES.len());
+    let mut all_margins: Vec<(String, f32, u32, u32)> = Vec::with_capacity(CASES.len());
     for case in CASES {
         let ids = tok.encode(&llm_core::quality::framed(case.prompt));
         if ids.is_empty() {
@@ -102,7 +123,12 @@ fn main() {
             }
         };
         let mut out = Vec::new();
+        let mut first_margin: Option<(f32, u32, u32)> = None;
         for step in 0..n_predict {
+            let (gap, b, s) = margin(&logits);
+            if step == 0 {
+                first_margin = Some((gap, b, s));
+            }
             let next = argmax(&logits);
             if next == tok.eos {
                 break;
@@ -114,9 +140,20 @@ fn main() {
             }
             logits = model.forward_pooled(next, pos, &mut kv, pool.as_ref());
         }
+        if let Some(m) = first_margin {
+            answer_margin.push((case.name.to_string(), m.0, m.1, m.2));
+        }
         answers.push((case.name.to_string(), tok.decode(&out)));
     }
 
+    // Tight margins are listed at the end: a case under a thousandth of a logit cannot tell two
+    // builds apart, and should not be allowed to reject one.
+    let mut sorted = all_margins.clone();
+    sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    println!("-- tightest first-token margins");
+    for (name, gap, _, _) in sorted.iter().take(4) {
+        println!("   {gap:.6}  {name}");
+    }
     let (passed, failed) = score(answers.iter().map(|(n, a)| (n.as_str(), a.as_str())));
     for (name, answer) in &answers {
         let case = CASES.iter().find(|c| c.name == name).expect("known case");
@@ -128,7 +165,16 @@ fn main() {
         } else {
             shown
         };
-        println!("{} {name}: {shown}", if ok { "PASS" } else { "FAIL" });
+        if let Some((_, gap, b, s)) = answer_margin.iter().find(|m| &m.0 == name) {
+            let (gap, b, s) = (*gap, *b, *s);
+            all_margins.push((name.to_string(), gap, b, s));
+            println!(
+                "{} {name}: {shown} [margin {gap:.6} between {b} and {s}]",
+                if ok { "PASS" } else { "FAIL" }
+            );
+        } else {
+            println!("{} {name}: {shown}", if ok { "PASS" } else { "FAIL" });
+        }
     }
     println!("\n{passed}/{} passed", CASES.len());
     if !failed.is_empty() {
