@@ -27,14 +27,15 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          # macOS joined on 2026-12-03, once the account had runner access. `macos-14` is arm64 and
-          # `macos-13` is x86_64 on GitHub's fleet, which is why the two mac entries name different
-          # labels rather than one label and two targets.
+          # macOS joined once the account had runner access, and the label matters: the versioned
+          # ones fail instantly here (`macos-14` never reached a step, `macos-13` sat queued for
+          # fifteen minutes with no runner), while `macos-latest` runs. Both apple targets use that
+          # label; the arm64 SDK builds the x86_64 slice too.
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-latest
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
