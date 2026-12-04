@@ -1190,3 +1190,28 @@ What this buys is not speed, it is the right to write the next change at all:
 Without groups, "two chunks in flight" is a comment. With them it is a change that can be written and
 tested, and the gate is the one that has not moved all session: **12/12** and `llm-logits-diff`
 **0,000000**.
+
+## Two dispatches in flight, proved on a matmul before it is proved on a prompt
+
+`gemm_batch` allocated its output buffer, handed the pointers to the workers, waited and returned a
+copy. That shape cannot overlap anything: the buffer dies at the end of the call. It is now split into
+`gemm_batch_dispatch(wait)` plus a slice, and the public surface has `gemm_batch_begin(group, ...)` and
+`gemm_batch_end(group)`. A dispatched batch parks its buffer in the pool, which is sound because moving
+a `Vec` does not move its heap allocation, so the pointers the jobs hold stay valid while it waits.
+
+`two_batches_can_be_in_flight` dispatches one batch into group 1 and another into group 0, collects
+both, and compares every element against a blocking call: identical, 77 tests green.
+
+Behaviour of the engine is unchanged, by construction and by measurement: **12/12**, and prefill
+315,3 and 217,2 tok/s on two runs, which is the same band this box has produced all session.
+
+So the lever is complete and still unused: groups give the two waits, begin/end give the two
+dispatches. What is left is the surgery the lever was for, and it is model side only:
+
+1. a `ChunkState` holding `x`, the per token buffers and the four activation vectors of a chunk;
+2. the layer body cut into four stages (q,k,v / wo / gate,up / down), each a dispatch plus the caller
+   work that consumes it;
+3. two states one stage apart, alternating groups, with `wait_group` on the state whose results are
+   about to be read;
+4. the gate that has not moved: **12/12** and `llm-logits-diff` **0,000000**, then one interleaved
+   measurement of the two variants in one session.

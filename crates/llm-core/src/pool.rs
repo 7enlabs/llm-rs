@@ -135,6 +135,15 @@ fn effective_threads(requested: usize, cores: usize) -> usize {
     requested.max(1).min(ceiling)
 }
 
+/// A batch that has been dispatched and not yet collected. The heap buffer behind `out` does not move
+/// when the `Vec` does, so the pointers the jobs hold stay valid while it waits here.
+struct Parked {
+    group: u8,
+    out: Vec<f32>,
+    rows: usize,
+    n: usize,
+}
+
 /// How many separate waits can be outstanding at once. Two is all a prompt pass needs, four leaves
 /// room for a second caller-side stage without changing the type.
 const GROUPS: usize = 4;
@@ -148,6 +157,8 @@ pub struct Pool {
     pending: std::sync::Arc<Vec<AtomicUsize>>,
     /// Which wait the next dispatch belongs to; see `set_group` and `wait_group`.
     group: AtomicU8,
+    /// Batches dispatched without waiting, collected by `gemm_batch_end`.
+    parking: std::sync::Mutex<Vec<Parked>>,
     stop: std::sync::Arc<AtomicBool>,
     poison: std::sync::Arc<AtomicBool>,
     /// Only the test hook writes it, and the worker reads it through its own clone, so nothing
@@ -384,6 +395,7 @@ impl Pool {
             slots,
             handles,
             group,
+            parking: std::sync::Mutex::new(Vec::new()),
             pending,
             stop,
             poison,
@@ -625,6 +637,61 @@ impl Pool {
     /// unpacked once per four tokens and the round trip is one per four tokens. Returns `None`
     /// for any matrix the batched kernel does not cover, so the caller keeps its fallback.
     pub fn gemm_batch(&self, m: &Mat, acts: &[crate::q4k_v2::ActQ8K]) -> Option<Vec<Vec<f32>>> {
+        let (out, rows, n, group) = self.gemm_batch_dispatch(m, acts, true)?;
+        let _ = group;
+        Some(
+            (0..n)
+                .map(|k| out[k * rows..(k + 1) * rows].to_vec())
+                .collect(),
+        )
+    }
+
+    /// Dispatch a four-wide batch and do not wait: the caller collects it with `gemm_batch_end`.
+    pub fn gemm_batch_begin(&self, group: u8, m: &Mat, acts: &[crate::q4k_v2::ActQ8K]) -> bool {
+        let saved = self.group.load(Ordering::Relaxed);
+        self.set_group(group);
+        let got = self.gemm_batch_dispatch(m, acts, false);
+        self.set_group(saved);
+        match got {
+            Some((out, rows, n, group)) => {
+                self.parking.lock().unwrap().push(Parked {
+                    group,
+                    out,
+                    rows,
+                    n,
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wait for `group` and take back everything parked in it, in dispatch order.
+    pub fn gemm_batch_end(&self, group: u8) -> Vec<Vec<f32>> {
+        self.wait_group(group);
+        let mut parked = self.parking.lock().unwrap();
+        let mut taken = Vec::new();
+        let mut keep = Vec::with_capacity(parked.len());
+        for p in parked.drain(..) {
+            if p.group == group {
+                taken.push(p);
+            } else {
+                keep.push(p);
+            }
+        }
+        *parked = keep;
+        taken
+            .into_iter()
+            .flat_map(|p| (0..p.n).map(move |k| p.out[k * p.rows..(k + 1) * p.rows].to_vec()))
+            .collect()
+    }
+
+    fn gemm_batch_dispatch(
+        &self,
+        m: &Mat,
+        acts: &[crate::q4k_v2::ActQ8K],
+        wait: bool,
+    ) -> Option<(Vec<f32>, usize, usize, u8)> {
         let n = acts.len();
         if !(2..=4).contains(&n) {
             return None;
@@ -695,12 +762,11 @@ impl Pool {
                     }
                 }
                 self.sent.fetch_add(sent, Ordering::Relaxed);
-                self.finish(sent);
-                return Some(
-                    (0..n)
-                        .map(|k| out[k * rows..(k + 1) * rows].to_vec())
-                        .collect(),
-                );
+                let group = self.group.load(Ordering::Relaxed);
+                if wait {
+                    self.wait_group(group);
+                }
+                return Some((out, rows, n, group));
             }
         }
         let Mat::Q4KV2(pack) = m else {
@@ -774,12 +840,11 @@ impl Pool {
                 }
             }
             self.sent.fetch_add(sent, Ordering::Relaxed);
-            self.finish(sent);
-            Some(
-                (0..n)
-                    .map(|k| out[k * rows..(k + 1) * rows].to_vec())
-                    .collect(),
-            )
+            let group = self.group.load(Ordering::Relaxed);
+            if wait {
+                self.wait_group(group);
+            }
+            Some((out, rows, n, group))
         }
     }
 
@@ -1124,6 +1189,50 @@ mod group_tests {
                 (a - b).abs() < 1e-6,
                 "row {i}: group one said {b} and the default group said {a}"
             );
+        }
+    }
+
+    /// Two four-wide batches can be in flight at once and both come back with the numbers a blocking
+    /// call produces. This is the shape the two chunk pipeline needs: dispatch into one group, do
+    /// work for the other, then collect.
+    #[test]
+    fn two_batches_can_be_in_flight() {
+        let rows = 256;
+        let cols = 256;
+        let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
+            &(0..rows * cols)
+                .map(|i| ((i as f32) * 0.0007).sin())
+                .collect::<Vec<f32>>(),
+            rows,
+            cols,
+        ));
+        let pool = Pool::new(2);
+        let a1: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.01).sin()).collect();
+        let a2: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.02).cos()).collect();
+        let acts: Vec<crate::q4k_v2::ActQ8K> = [a1, a2]
+            .iter()
+            .map(|v| crate::q4k_v2::requantize(&quantize(v)))
+            .collect();
+
+        let want = pool.gemm_batch(&mat, &acts).expect("single batch");
+        assert!(pool.gemm_batch_begin(1, &mat, &acts));
+        assert!(pool.gemm_batch_begin(0, &mat, &acts));
+        let first = pool.gemm_batch_end(0);
+        let second = pool.gemm_batch_end(1);
+        assert_eq!(first.len(), want.len());
+        assert_eq!(second.len(), want.len());
+        for (i, (a, b)) in want
+            .iter()
+            .zip(first.iter())
+            .chain(want.iter().zip(second.iter()))
+            .enumerate()
+        {
+            for (j, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-6,
+                    "row {i} col {j}: blocking {x} against pipelined {y}"
+                );
+            }
         }
     }
 
