@@ -110,6 +110,12 @@ pub mod phase {
     pub static ROPE: AtomicU64 = AtomicU64::new(0);
     pub static SILU: AtomicU64 = AtomicU64::new(0);
     pub static ATTVEC: AtomicU64 = AtomicU64::new(0);
+    /// Nanoseconds spent inside pool workers actually running kernels. `MATMUL` and `BATCH` both
+    /// measure the caller's dispatch, which is why 51 ms of an 83 ms prompt pass had no name: the
+    /// work was in the workers and no counter looked there.
+    pub static WORKER: AtomicU64 = AtomicU64::new(0);
+    /// How many workers the pool runs, so a summed worker time can be compared with wall clock.
+    pub static WORKERS: AtomicU64 = AtomicU64::new(1);
     static ON: AtomicU64 = AtomicU64::new(u64::MAX);
 
     pub fn enabled() -> bool {
@@ -145,6 +151,8 @@ pub mod phase {
         let rp = ROPE.load(Ordering::Relaxed) as f64 / 1e6;
         let sl = SILU.load(Ordering::Relaxed) as f64 / 1e6;
         let av = ATTVEC.load(Ordering::Relaxed) as f64 / 1e6;
+        let workers = WORKERS.load(Ordering::Relaxed).max(1) as f64;
+        let wk = WORKER.load(Ordering::Relaxed) as f64 / 1e6 / workers;
         let rate = |ns: u64, b: u64| {
             if ns == 0 {
                 0.0
@@ -167,11 +175,11 @@ pub mod phase {
             ),
         );
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} outside {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} worker/thread {wk:.1} rest {}",
             s.0,
             s.1,
             s.2,
-            pf - m - a - n - rp - sl - av
+            pf - wk - a - n - rp - sl - av
         )
     }
 }

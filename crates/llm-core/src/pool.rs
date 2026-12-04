@@ -226,6 +226,7 @@ unsafe fn row_of(
 /// fewer than 8 logical processors stay single threaded.
 impl Pool {
     pub fn new(n: usize) -> Pool {
+        crate::model::phase::WORKERS.store(n.max(1) as u64, Ordering::Relaxed);
         let n = n.max(1);
         let slots: std::sync::Arc<Vec<std::sync::Arc<Slot>>> = std::sync::Arc::new(
             (0..n)
@@ -284,6 +285,7 @@ impl Pool {
                         let mut q = slot.jobs.lock().unwrap();
                         q.drain(..).collect()
                     };
+                    let t_work = crate::model::phase::enabled().then(std::time::Instant::now);
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         for job in &batch {
                             // Fault injection for the deadlock test: a panic in a kernel is the
@@ -297,6 +299,12 @@ impl Pool {
                             }
                         }
                     }));
+                    if let Some(t) = t_work {
+                        crate::model::phase::add(
+                            &crate::model::phase::WORKER,
+                            t.elapsed().as_nanos(),
+                        );
+                    }
                     if ran.is_err() {
                         poison.store(true, Ordering::Release);
                     }

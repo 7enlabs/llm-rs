@@ -864,3 +864,30 @@ Two consequences, both of which change what to do next:
   re-testing with the new counter.
 
 Rope stays a real win regardless: 10,3 to 1,8 ms, measured in the caller, unaffected by any of this.
+
+## The worker counter: kernels are 52 of the 66 ms, the earlier reading was backwards
+
+Timed `run_items` inside the worker and divided the summed work by the worker count, so it can be
+compared with wall clock. Five runs of the 25 token prompt, load 0,12 to 0,30:
+
+```
+prefill 66,2 / 66,4 / 69,6 / 76,2 / 92,6 ms
+worker/thread 53,9 / 52,8 / 53,8 / 51,8 / 52,4 ms      rest 4,0 / 5,4 / 7,4 / 16,1 / 32,0 ms
+```
+
+Read it as: a prompt pass is **52 ms of kernel work per thread**, 9 ms of measured elementwise and
+attention (rope 1,8 + silu 4,2 + norm 1,8 + attention 0,9), and 4 to 8 ms of everything else in the
+best runs. The remainder that this file spent two sections chasing was never overhead and never
+51 ms of "outside"; it was worker time that no counter looked at.
+
+So the correction to the correction: **the kernels are 78% of the prompt pass**, which is the
+opposite of what `mm_batch 22,7` suggested. The four negative kernel experiments (lô 8, packed 4,
+8 accumulators, 512 bit) were judged end to end, so their numbers stand, but they were never proof
+that the kernel was not the bottleneck. It is.
+
+Also visible and not yet explained: 52 ms of per thread work with a 66 ms wall means the workers
+idle roughly 20% of the pass waiting for the next batch, which caps speedup at 4 workers no matter
+how fast the kernel becomes.
+
+Next, in order: (1) shrink the 20% idle by pipelining the three matrices of a layer into one batch,
+(2) only then another kernel width, because 52 ms of kernel time is where the pass actually goes.
