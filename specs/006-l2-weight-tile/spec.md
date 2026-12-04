@@ -1399,3 +1399,37 @@ ruler. The wide loss was big enough to survive, the pair result was not a result
 Recorded, not fixed: peak throughput on this box is about **270 tok/s at two workers**, which is 2,3x
 one core and flat after that. Whatever closes the gap to 533 has to be per-core work, because there is
 no fourth core to buy.
+
+## Judged again with the fine instrument: the third worker is worth eight percent, the pair kernel is not
+
+Every configuration below is `llm-prefill`, median of twelve passes per invocation, repeated five to
+nine times. Between invocations the median moves about two percent, so a difference under three is not
+a difference.
+
+| change | 2 workers | 3 workers |
+|---|---|---|
+| baseline, four activations per dispatch | **264,5** | **296,0** |
+| eight activations per dispatch | 233,4 | 246,9 |
+| sixteen activations per dispatch | 235,6 | - |
+| two rows per kernel call | 264,5 vs 262,7 | 280,2 vs **296,0** |
+
+Three things fall out.
+
+**The third worker is worth eight percent** (264,5 to 296,0), which the engine A/B had called flat
+because a thirty percent ruler cannot see eight. The default already uses three workers on four cores,
+so nothing to change, but the earlier reading was wrong and this is the corrected one.
+
+**More activations per weight read loses again, now at both widths and both thread counts**, and the
+fine instrument makes it fifteen percent instead of a guess. Eight and sixteen are the same number
+(246,9 and 235,6 at their own thread counts), which means the loss is not the count but the shape: a
+job that covers more activations is a longer job, and with three workers plus the caller on four cores
+the tail of every dispatch grows. That is now three independent measurements saying the same thing, so
+the idea is dead rather than unproven.
+
+**The pair kernel is worse, not neutral.** At two workers it won five of five by less than one percent,
+which was noise read as a signal. At three workers, which is what the engine actually uses, it loses
+eight of nine pairs and 5,6% of throughput, because pairing doubles the work per call and the caller is
+one of the four threads. Removed.
+
+Which leaves the honest peak of this engine as measured: **296 tok/s at three workers**, 2,5x one core.
+Against a target of 533 that is a factor of 1,8, and there is no fourth core to buy it with.
