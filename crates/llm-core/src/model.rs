@@ -1570,6 +1570,7 @@ impl Model {
                     if let Some(t) = t_av {
                         phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
                     }
+                    let t_attn = phase::enabled().then(std::time::Instant::now);
                     for hh in 0..c.n_head {
                         let kvh = hh / group;
                         let qh = &q[hh * hd..(hh + 1) * hd];
@@ -1604,6 +1605,9 @@ impl Model {
                             axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
                             t += 1;
                         }
+                    }
+                    if let Some(tt) = t_attn {
+                        phase::add(&phase::ATTN, tt.elapsed().as_nanos());
                     }
                     attns.push(attn);
                 }

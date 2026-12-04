@@ -1027,3 +1027,30 @@ Where this leaves the file: seven experiments with numbers, three of them in thi
 alone, and none of them beat the two real wins (thread pinning, the rope table). The one line that
 still holds from all this: the prompt pass is 54 ms of kernels that are at the memory ceiling, and the
 next thing worth doing is not in this crate.
+
+## Where 660 ms of a 193 token prompt actually goes
+
+The prefill report had a line called `rest` and no name for the attention loop, so the largest serial
+block in the prompt pass was invisible. It now has a counter (`attention`), and this is the breakdown
+of the same prompt before and after that one line:
+
+| | 25 tokens | 193 tokens | share |
+|---|---|---|---|
+| worker matmuls | 52 | 338 | 51% |
+| attention (caller, serial over heads) | — | 98 | 15% |
+| silu (caller, scalar) | 4,2 | 34 | 5% |
+| norm and quantise | 1,8 | 14 | 2% |
+| rope | 1,8 | 13 | 2% |
+| attention buffer bookkeeping | 0,1 | 0,9 | — |
+| `rest`, which is waiting on the pool | 36 | 163 | 25% |
+
+Two things this settles.
+
+**Scaling stops at two threads, measured not guessed.** Same prompt, prefill only, three runs each:
+two threads 251 tok/s, three 262, four 245. Everything inside 7%. On this box the fourth worker buys
+nothing, and the reason is in the table: half the wall is not the matmuls.
+
+**The caller is the second largest machine in the pass.** silu, rope, norm and attention are 159 ms of
+660, all of it serial and all of it elementwise. Parallelising exactly those four, with no approximation
+and no change to any arithmetic, would bring the wall to about 540 ms, a 1,2x. That is an estimate from
+the table, not a measurement, and it is the next thing to earn.
