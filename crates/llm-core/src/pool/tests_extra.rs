@@ -102,11 +102,13 @@ fn pool_matches_single_thread_q6k_v2() {
 #[test]
 fn gemm_batch_matches_four_gemv_calls() {
     use crate::dequant::Q6_K_SIZE;
-    for (rows, cols, workers) in [
-        (4096usize, 512usize, 2usize),
-        (8192, 1024, 3),
-        (151936, 256, 3),
+    let nact_marker = ();
+    for (rows, cols, workers, nact) in [
+        (4096usize, 512usize, 2usize, 4usize),
+        (8192, 1024, 3, 2),
+        (151936, 256, 3, 3),
     ] {
+        let nact: usize = nact;
         let bpr = cols / 256;
         let mut raw = Vec::with_capacity(rows * bpr * Q6_K_SIZE);
         for i in 0..rows * bpr {
@@ -119,7 +121,7 @@ fn gemm_batch_matches_four_gemv_calls() {
             raw.extend(b);
         }
         let pack = crate::q6k_v2::pack(&raw, rows, cols);
-        let wide: Vec<crate::q4k_v2::ActQ8K> = (0..4)
+        let wide: Vec<crate::q4k_v2::ActQ8K> = (0..nact)
             .map(|k| {
                 let x: Vec<f32> = (0..cols)
                     .map(|i| ((i as f32) * 0.07 + k as f32).sin())
@@ -132,7 +134,7 @@ fn gemm_batch_matches_four_gemv_calls() {
         let pool = Pool::new(workers);
         let m = Mat::Q6KV2(pack);
         let four = pool.gemm_batch(&m, &acts).expect("batch path");
-        for k in 0..4 {
+        for k in 0..nact {
             for i in 0..rows {
                 assert!(
                     (one[k][i] - four[k][i]).abs() < 1e-3,
@@ -189,4 +191,52 @@ fn row4_matches_scalar_on_the_same_row() {
             out[0]
         );
     }
+}
+
+// The Q4_K four-activation path was never compared against four `gemv` calls; only Q6 was.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn gemm_batch_q4_matches_four_gemv_calls() {
+    let (rows, cols, workers) = (1024usize, 512usize, 2usize);
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.05)
+        .collect();
+    let pack = crate::q4k_v2::pack_f32(&w, rows, cols);
+    let wides: Vec<crate::q4k_v2::ActQ8K> = (0..4)
+        .map(|k| {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.07 + k as f32).sin())
+                .collect();
+            crate::q4k_v2::requantize(&quantize(&x))
+        })
+        .collect();
+    let one: Vec<Vec<f32>> = wides
+        .iter()
+        .map(|a| pool_gemv(&pack, a, &w, rows, cols))
+        .collect();
+    let pool = Pool::new(workers);
+    let four = pool
+        .gemm_batch(&Mat::Q4KV2(pack), &wides)
+        .expect("batch path");
+    for k in 0..4 {
+        for i in 0..rows {
+            assert!(
+                (one[k][i] - four[k][i]).abs() < 1e-3,
+                "act {k} row {i}: {} vs {}",
+                one[k][i],
+                four[k][i]
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pool_gemv(
+    p: &crate::q4k_v2::PackedQ4KV2,
+    a: &crate::q4k_v2::ActQ8K,
+    _w: &[f32],
+    _rows: usize,
+    _cols: usize,
+) -> Vec<f32> {
+    crate::q4k_v2::gemv(p, a)
 }
