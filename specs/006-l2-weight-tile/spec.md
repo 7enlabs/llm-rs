@@ -950,3 +950,34 @@ Which means the honest conclusion for item 2 is the uncomfortable one:
 So the next change is not a kernel. It is either a repack that shaves bytes off the 30 ms half, or a
 different quantisation for `gate`/`up`, measured on the same counters. Everything else has been tried
 and has a number.
+
+## Why both requested changes were rejected, and what the numbers said instead
+
+Asked for: (1) repack Q4_K to read fewer bytes, (2) requantise `gate`/`up`. Neither survives its own
+arithmetic, and finding that out named a bigger item.
+
+**(1) Repack Q4_K.** The block already stores 128 qs + 16 scale bytes + 8 min bytes + 8 of `d`/`dmin`
+= 160, against a theoretical 144 for the format. The bytes that could go are the 8 min bytes, and
+dropping them changes what the kernel computes, not how it reads. Ceiling 5% of the 28,6 ms half,
+before any risk. Not worth a rewrite of the packer and the kernel together.
+
+**(2) Requantise `gate`/`up`.** This is a quality decision, not a speed one: it needs a quantiser for
+a format we do not pack, plus an evaluation that says the model still answers. We have neither, and
+this pass has 61 unit tests and no quality harness. Doing it blind would trade a number we can measure
+for one we cannot.
+
+**What the same runs did show.** Prefill with one token against 25 tokens, same command:
+
+```
+1 token : prefill 24,6 ms   worker/thread 20,5   [q4k 4,9 (11,6 GB/s) q6k 1,1 (11,4 GB/s) other 14,5]
+25 token: prefill 84,1 ms   worker/thread 55,1   [q4k 32,2 (10,6 GB/s) q6k 11,4 (6,7 GB/s) other 11,4]
+```
+
+`other` is **constant** at 11 to 14 ms whether the prompt is 1 token or 25. That is the output
+projection: 151936 rows, one activation, `Kind::Q4KV2` single (not the x4 kernel), split across the
+pool. It is 59% of a one token prompt and 12 ms on the first token of every answer, and it moves
+105 MB at 10,7 GB/s aggregate while the same four workers move 48 GB/s on the batched path.
+
+That is the item worth doing next, and unlike (1) and (2) it is pure upside: same weights, same
+output, three times the bandwidth if the row loop stops being latency bound. No quality trade, no
+repack, measurable by the `other` counter that found it.
