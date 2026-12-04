@@ -442,3 +442,30 @@ and the conservative policy stands: below eight logical cores, one worker.
 Recorded so the next person does not read the thread table alone and lower the threshold on evidence
 that cannot carry it. The question needs a quiet machine or an instruction-count measure, which is
 the same conclusion as the section above.
+
+### Decode, measured for the first time, and why VNNI is not the next step
+
+Decode had no number attached to it. Five runs, 48 tokens, three threads, same model:
+
+| run | tok/s |
+|---|---|
+| 1 | 112.7 |
+| 2 | 131.7 |
+| 3 | 140.7 |
+| 4 | 126.3 |
+| 5 | 123.3 |
+
+Median **126.3 tok/s**. The model is 396.7 MB and every token reads all of it, so 126.3 tok/s means
+about **50 GB/s of aggregate bandwidth**, which is what three cores reach on this box; the single-core
+kernel probe reading 26.8 GB/s is the same number divided by the cores. Decode is at the bandwidth
+wall, not at an arithmetic limit.
+
+**Why `avx512_vnni` does not help this kernel.** `dpbusd` accumulates a four-byte unsigned times
+signed dot straight into int32, which would replace the `maddubs` plus `madd` pair. But Q6_K scales are
+per **16** values, so the scale has to be applied after every group of four int32 lanes. That means
+`dpbusd`, then a `mullo` by the scale vector, then the add: three operations, exactly what the current
+`maddubs` + `madd` + add costs. The fusion buys nothing while the scale granularity stays at 16, and
+moving the scale into the multiply would change results.
+
+So the two remaining levers for prefill are structural, not instruction selection: fuse the Q4_K and
+Q6_K jobs of one layer into a single dispatch, or find a machine quiet enough to measure the change.
