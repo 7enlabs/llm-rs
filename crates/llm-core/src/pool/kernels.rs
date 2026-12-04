@@ -44,24 +44,21 @@ pub(super) unsafe fn run_items(job: &Job) {
                 aq[k] = v.q;
                 ad[k] = v.d;
             }
-            let mut col = [0f32; 4];
+            // Four activations against one row, four calls of the single-row kernel. The row stays
+            // in L1 across the four calls, so the weight bytes are paid for once, and the arithmetic
+            // is identical to the per-token path because it is that same code. `row_ptrs` takes the
+            // base of one row, not of the matrix: ql/qh/si/d all step by bpr per row.
             for row in job.start..job.end {
-                // SAFETY: row is inside the caller's matrix, views point at its activations.
-                unsafe {
-                    crate::q6k_v2::row4_ptrs(
-                        ql,
-                        qh,
-                        si,
-                        d,
-                        job.bpr,
-                        row,
-                        &aq[..job.n],
-                        &ad[..job.n],
-                        &mut col,
-                    );
-                }
-                for (k, v) in col[..job.n].iter().enumerate() {
-                    unsafe { *job.out.add(k * job.stride + row) = *v }
+                let ql0 = unsafe { ql.add(row * job.bpr * 128) };
+                let qh0 = unsafe { qh.add(row * job.bpr * 64) };
+                let si0 = unsafe { si.add(row * job.bpr * 16) };
+                let d0 = unsafe { d.add(row * job.bpr) };
+                for k in 0..job.n {
+                    // SAFETY: row is inside the caller's matrix, views point at its activations.
+                    let v = unsafe {
+                        crate::q6k_v2::row_ptrs(ql0, qh0, si0, d0, aq[k], ad[k], job.bpr)
+                    };
+                    unsafe { *job.out.add(k * job.stride + row) = v }
                 }
             }
         }

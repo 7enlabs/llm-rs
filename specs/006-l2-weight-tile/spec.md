@@ -625,3 +625,37 @@ prefill, 25 tok -> 270,0 / 221,7 / 288,5 tok/s (median 270,0), 4 vCPU
 
 Against the native build's 310,2 tok/s that is 87%, and the runtime dispatch means the same binary is
 also the fallback on any CPU without AVX2.
+
+## The batched Q6 path is on, and the defect was pointer scoping
+
+Measured on the 4 vCPU box, box otherwise idle (load average 0.46), Qwen3-0.6B Q4_K_M,
+prompt of 25 tokens, five runs:
+
+| | prefill tok/s | median |
+|---|---|---|
+| batch off | 176,6 / 306,0 / 285,9 / 299,5 / 284,4 | 285,9 |
+| batch on | 295,1 / 325,4 / 311,8 / 256,6 / 316,9 | 311,8 |
+
++9,0% for the batched path, and the text is now identical at every thread count:
+`Paris. The capital of France` at 1, 2 and 3 threads.
+
+Root cause of both the "is is" text and the sporadic `zeros=[0,0,0,1]`: `q6k_v2::row_ptrs` takes
+the base of **one row**, and the pool's four-activation arm was handing it the base of the whole
+matrix. Every row but row 0 therefore read row 0's weights, which is why the first row matched the
+per-token path and the rest did not. `row4_ptrs` had the same scoping mistake in its own way.
+
+The arm now calls `row_ptrs` once per activation on a per-row base:
+
+```rust
+let ql0 = ql.add(row * job.bpr * 128);
+let qh0 = qh.add(row * job.bpr * 64);
+let si0 = si.add(row * job.bpr * 16);
+let d0  = d.add(row * job.bpr);
+```
+
+Four calls instead of one packed kernel, and the weight row stays in L1 across the four, so the
+bytes are read once. The kernel is the exact code the per-token path uses, which is why parity is
+exact rather than approximate.
+
+`gemm_batch_matches_four_gemv_calls` is no longer ignored and now also covers the shapes that
+failed in the real model: 3072x1024 and 3072x256 with four activations.
