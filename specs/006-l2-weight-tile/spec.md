@@ -1367,3 +1367,35 @@ Reverted. Two consequences for whoever picks this up:
 2. The variance itself is worth one look, because a thirty percent spread on a fixed prompt usually
    means the run is sharing the box with something, or the CPU is throttling. Until that is ruled out,
    no small change can be trusted, in either direction.
+
+## The thirty percent was four runnable threads on four cores, and the fix is a bench that leaves one free
+
+The box is idle: load 1,01, steal 1% over five seconds, four EPYC cores at one thread each (not
+hyperthreading, which is what the thread scaling had suggested). So the spread is not a noisy
+neighbour, it is this process oversubscribing its own cores: three workers plus the caller is four
+runnable threads, and a pass of 192 tokens leaves no room for anything else the machine does.
+
+`llm-prefill` measures the pass inside one process, so process start, model load and first touch are
+outside the timed region. Min and max over twelve passes of the same binary:
+
+| shape | median tok/s | spread in one run |
+|---|---|---|
+| 3 workers + caller | 268,3 | **30,1%** |
+| 2 workers + caller | 265,3 | **10,7%** |
+| one core, workers unusable | 116,4 | **5,2%** |
+
+Leaving one core free costs about one percent and removes two thirds of the variance. And the third
+worker is worth nothing measurable: 265,3 against 268,3. Two cores of bandwidth is the ceiling; the
+fourth core does not exist for this workload.
+
+Repeatability of the metric itself, five separate invocations, two workers, median of twelve passes
+each: 266,4 / 265,8 / 264,8 / 268,2 / 271,2, so **2,4% between invocations**. That is the number the
+next change has to beat, and it is ten times finer than what the engine A/B could see.
+
+Which means the two reverts stand on weak ground and have to be re-judged with this instrument:
+`+0,9%` for the pair kernel and `-15%` for the wide dispatch were both measured with a thirty percent
+ruler. The wide loss was big enough to survive, the pair result was not a result at all.
+
+Recorded, not fixed: peak throughput on this box is about **270 tok/s at two workers**, which is 2,3x
+one core and flat after that. Whatever closes the gap to 533 has to be per-core work, because there is
+no fourth core to buy.
