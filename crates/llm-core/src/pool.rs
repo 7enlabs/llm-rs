@@ -580,14 +580,6 @@ impl Pool {
             // activations, but the rows still have to be shared, because the vocabulary projection
             // alone is 151936 rows and running it on one thread costs ten times what it saves.
             if let Mat::Q6KV2(pack) = m {
-                // OFF since 2026-12-04: `gemm_batch_matches_four_gemv_calls` shows this path
-                // returning -25.84 where four `gemv` calls give -1.66 on the first row, so the
-                // four-activation Q6 kernel is arithmetically wrong. Correct beats fast: fall back
-                // to the per-token path until the kernel is fixed.
-                let _ = pack;
-                return None;
-            }
-            if let Mat::Q6KV2(pack) = m {
                 let rows = pack.rows;
                 let bpr = pack.blocks_per_row();
                 let mut views = [ActView {

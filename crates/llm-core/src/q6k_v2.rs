@@ -327,19 +327,33 @@ pub unsafe fn row4_avx512(
         let mut iacc = [_mm512_setzero_si512(); 4];
 
         for s in 0..4usize {
-            let (qoff, hoff, sh) = ((s % 2) * 64, (s / 2) * 32, (s % 2) * 4);
+            // A 64-value slice takes its two high bits from qh as follows: for the low nibbles
+            // (s = 0, 1) both 32-lane halves read the same 32 bytes, shifted by 0 and 2; for the high
+            // nibbles (s = 2, 3) the halves read two different 32-byte blocks, both shifted by 4
+            // (s = 2) or 6 (s = 3). Getting this wrong mixes values 128..255 with 0..127.
+            let qoff = (s % 2) * 64;
+            let high = s >= 2;
+            let hoff = if high { 0 } else { (s % 2) * 32 };
+            let sh = if high { (s - 2) * 2 + 4 } else { 0 };
             let qv = _mm512_loadu_si512(lp.add(qoff) as *const __m512i);
             let nib = if s % 2 == 0 {
                 _mm512_and_si512(qv, m0f)
             } else {
                 _mm512_and_si512(_mm512_srli_epi16::<4>(qv), m0f)
             };
-            let h32 = _mm256_loadu_si256(hp.add(hoff) as *const __m256i);
-            // The shift amount is a const generic, so the two slices pick their own instantiation.
-            let (h0, h1) = if sh == 0 {
-                (_mm256_srli_epi16::<0>(h32), _mm256_srli_epi16::<2>(h32))
+            let h32a = _mm256_loadu_si256(hp.add(hoff) as *const __m256i);
+            let h32b = if high {
+                _mm256_loadu_si256(hp.add(hoff + 32) as *const __m256i)
             } else {
-                (_mm256_srli_epi16::<4>(h32), _mm256_srli_epi16::<6>(h32))
+                h32a
+            };
+            // The shift amount is a const generic, so each case picks its own instantiation.
+            let (h0, h1) = if sh == 0 {
+                (_mm256_srli_epi16::<0>(h32a), _mm256_srli_epi16::<2>(h32b))
+            } else if sh == 4 {
+                (_mm256_srli_epi16::<4>(h32a), _mm256_srli_epi16::<4>(h32b))
+            } else {
+                (_mm256_srli_epi16::<6>(h32a), _mm256_srli_epi16::<6>(h32b))
             };
             let h_lo = _mm256_slli_epi16(_mm256_and_si256(h0, m03), 4);
             let h_hi = _mm256_slli_epi16(_mm256_and_si256(h1, m03), 4);
@@ -348,9 +362,12 @@ pub unsafe fn row4_avx512(
 
             // 64 values cover four scale groups of 16, four int32 lanes each.
             let gb = s * 4;
-            let mut sv = [0i32; 16];
-            for lane in 0..16usize {
-                sv[lane] = *sp.add(gb + lane / 4) as i32;
+            // `madd_epi16` consumes 16-bit lanes, so the scale vector has to be 16-bit too: two
+            // lanes per int32 output, eight per group of sixteen values. Built as i32 it starved
+            // every other product and threw the row off by an order of magnitude.
+            let mut sv = [0i16; 32];
+            for lane in 0..32usize {
+                sv[lane] = *sp.add(gb + lane / 8) as i16;
             }
             let svv = _mm512_loadu_si512(sv.as_ptr() as *const __m512i);
             // 512-bit has no `sign_epi8`: take the absolute value of the weights and flip the sign

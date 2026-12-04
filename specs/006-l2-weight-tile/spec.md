@@ -531,3 +531,32 @@ with this path enabled. Re-measured on the corrected code, five runs each, promp
 
 Against llama.cpp at 809.9 tok/s that is **36.6%**, not the 42% claimed before. Decode is unaffected
 by this defect: it never used the batched path.
+
+### The Q6 four-activation kernel: scale vector built at the wrong width
+
+Root cause of the `gemm_batch` mismatch, found by comparing three implementations of the same row:
+`row_scalar`, `gemv` (AVX2 `row_ptrs`) and `row4_ptrs` (AVX-512).
+
+```
+scalar=-1.6639161   gemv=-1.6639156   row4=-25.840818
+```
+
+The kernel packed the sixteen Q6 scales into an `[i32; 16]` and fed it to `_mm512_madd_epi16`, which
+reads its operand as 32 lanes of 16 bits. Every second 16-bit lane was therefore zero, so half of
+each product pair was multiplied by nothing and the row came out an order of magnitude off. With the
+vector rebuilt as `[i16; 32]`, eight lanes per group of sixteen values, all three agree:
+
+```
+scalar=-1.6639161   gemv=-1.6639156   row4=-1.6639161
+```
+
+`gemm_batch_matches_four_gemv_calls` is now un-ignored and passes, and the batch path is on again.
+
+**But one defect remains.** Generation with the batch path on still differs by thread count:
+
+```
+threads=1 -> "Paris."     threads=2 -> "is is"     threads=3 -> "is is"
+```
+
+Row-level parity for the batched Q6 projection passes, so the second defect is not in that kernel.
+It is somewhere else in the parallel path, still unidentified.

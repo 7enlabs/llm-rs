@@ -98,7 +98,6 @@ fn pool_matches_single_thread_q6k_v2() {
 // Four activations through one batched dispatch, which is what prefill uses. The split is by rows,
 // so a chunk boundary that is not a multiple of four is the interesting case.
 #[cfg(target_arch = "x86_64")]
-#[ignore = "the Q6 four-activation kernel is wrong; the batch path is disabled until it is fixed"]
 #[test]
 fn gemm_batch_matches_four_gemv_calls() {
     use crate::dequant::Q6_K_SIZE;
@@ -147,4 +146,53 @@ fn gemm_batch_matches_four_gemv_calls() {
             );
         }
     }
+}
+
+// Probe, prints only: which of the two kernel bodies disagrees for the same row.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn probe_row4_against_row() {
+    use crate::dequant::Q6_K_SIZE;
+    let cols = 512;
+    let bpr = cols / 256;
+    let rows = 8;
+    let mut raw = Vec::new();
+    for i in 0..rows * bpr {
+        let mut b = vec![0u8; Q6_K_SIZE];
+        b[192..194].copy_from_slice(&0x3000i16.to_le_bytes());
+        b[208..210].copy_from_slice(&0x1c00u16.to_le_bytes());
+        for (j, slot) in b.iter_mut().enumerate().take(192) {
+            *slot = ((i * 31 + j * 17) % 256) as u8;
+        }
+        raw.extend(b);
+    }
+    let pack = crate::q6k_v2::pack(&raw, rows, cols);
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
+    let wide = crate::q4k_v2::requantize(&quantize(&x));
+    let scalar = crate::q6k_v2::row_scalar(&pack, 0, &wide);
+    let one = crate::q6k_v2::gemv(&pack, &wide)[0];
+    let mut out = [0f32; 4];
+    unsafe {
+        crate::q6k_v2::row4_ptrs(
+            pack.ql.as_ptr(),
+            pack.qh.as_ptr(),
+            pack.si.as_ptr(),
+            pack.d.as_ptr(),
+            bpr,
+            0,
+            &[wide.q.as_ptr()],
+            &[wide.d.as_ptr()],
+            &mut out,
+        );
+    }
+    eprintln!(
+        "PROBE row0 scalar={scalar} gemv={one} row4={} f={} vl={} bw={} avx2={} fma={}",
+        out[0],
+        std::is_x86_feature_detected!("avx512f"),
+        std::is_x86_feature_detected!("avx512vl"),
+        std::is_x86_feature_detected!("avx512bw"),
+        std::is_x86_feature_detected!("avx2"),
+        std::is_x86_feature_detected!("fma")
+    );
+    assert!((out[0] - one).abs() < 1e-3);
 }
