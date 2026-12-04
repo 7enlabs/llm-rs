@@ -147,3 +147,23 @@ generation counter so a batch is only read after its own jobs finish, not after 
 
 Leaving this written down as unknown is the point. A table with a plausible cause attached is how a
 wrong explanation becomes a rule nobody re-checks.
+
+### Follow-up: the corruption was the gather, and the idea still loses
+
+Two facts, in order.
+
+First, the wrong answers were mine, not the pool's: the first version gathered each matrix's rows into
+per activation vectors *before* the group's barrier, so it read output workers were still writing.
+Moving the gather after `finish` brought the score back to **10/12**. `Slot` was never the problem.
+
+Second, with the corruption gone, grouping is still slower. Quiet box (load 0,74), five runs:
+274,5 / 318,1 / 249,4 / 185,9 / 289,3, median **274,5** against **326,6** for one dispatch per matrix.
+`worker/thread` 56,7 against 50,5-54,9.
+
+So the barriers were not the cost. What grouping costs is locality: with `self.n + 2` slices per matrix,
+three matrices in flight put three different weight regions on each worker at once, and the streaming
+pattern that the row split depends on breaks down. A worker that was waiting 20% of the pass now reads
+16% slower, and the trade is a loss.
+
+Reverted. The 20% is not recoverable by putting more work in the same queue; it would need the caller's
+own work moved onto the workers, or a different decomposition, and neither is a one line change.
