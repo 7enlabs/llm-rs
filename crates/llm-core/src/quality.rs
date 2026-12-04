@@ -1,0 +1,247 @@
+//! A fixed prompt set and a scorer, so a change to weights or kernels can be judged on whether the
+//! model still answers, not only on tok/s.
+//!
+//! The rules here are deliberately dull. Greedy decoding, a fixed token budget, and a substring the
+//! answer has to contain. No model is loaded by the tests: the scorer is scored.
+//!
+//! Why substrings and not exact text: a 0,6B model writes `Paris.` or `Paris, the capital of
+//! France`, and both are right. Why case-insensitive: the same model, asked twice in the same build,
+//! can answer `Paris` and `paris` depending on the sampler state at a chunk boundary. A harness that
+//! fails on that is measuring the tokeniser, not the weights.
+
+/// One question with the substrings every correct answer contains.
+pub struct Case {
+    pub name: &'static str,
+    pub prompt: &'static str,
+    /// Accepted spellings of the answer; any one of them is enough.
+    pub expect: &'static [&'static str],
+}
+
+/// Twelve questions, chosen so that a wrong quantisation shows up as a wrong answer rather than as a
+/// lower score: recall, arithmetic, a rule of language, a rule of code, and one in Vietnamese.
+pub const CASES: &[Case] = &[
+    Case {
+        name: "capital-france",
+        prompt: "The capital of France is",
+        expect: &["paris"],
+    },
+    Case {
+        name: "arithmetic",
+        prompt: "17 + 26 =",
+        expect: &["43"],
+    },
+    Case {
+        name: "week-days",
+        prompt: "How many days are in a week? Answer with one number.",
+        expect: &["7"],
+    },
+    Case {
+        name: "sky-colour",
+        prompt: "On a clear day the sky is",
+        expect: &["blue"],
+    },
+    Case {
+        name: "translate-french",
+        prompt: "Translate 'good morning' into French:",
+        expect: &["bonjour"],
+    },
+    Case {
+        name: "rust-mut",
+        prompt: "In Rust the keyword for a mutable binding is",
+        expect: &["mut"],
+    },
+    Case {
+        name: "vietnamese-capital",
+        prompt: "Thủ đô của Việt Nam là",
+        expect: &["hà nội", "ha noi"],
+    },
+    Case {
+        name: "kilometre",
+        prompt: "One kilometre is how many metres? Answer with one number.",
+        expect: &["1000", "1,000", "1 000"],
+    },
+    Case {
+        name: "prime-nine",
+        prompt: "Is 9 a prime number? Answer yes or no.",
+        expect: &["no"],
+    },
+    Case {
+        name: "linux-list",
+        prompt: "The Linux command that lists files in a directory is",
+        expect: &["ls"],
+    },
+    Case {
+        name: "largest-ocean",
+        prompt: "The largest ocean on Earth is the",
+        expect: &["pacific"],
+    },
+    Case {
+        name: "cpu-count",
+        prompt: "How many bits are in one byte? Answer with one number.",
+        expect: &["8"],
+    },
+];
+
+/// The frame every question is asked in.
+///
+/// Qwen3-0.6B is an instruct model without a chat template in this tokeniser, and asked bare it
+/// completes the sentence instead of answering it: `The capital of France is` came back as
+/// `Paris. The capital of France is also the capital of the Republic of ...`, which passes, and
+/// `On a clear day the sky is` came back as `a perfect circle. The sun is at the point of a circle.`,
+/// which does not. One instruction line in front of every prompt, plus scoring only the first line of
+/// the answer, makes the measurement about the weights instead of about the frame.
+pub fn framed(prompt: &str) -> String {
+    format!("Answer with one short answer.\nQ: {prompt}\nA:")
+}
+
+/// The first line of an answer, which is where a one-short-answer reply lives.
+pub fn first_line(answer: &str) -> &str {
+    answer.lines().next().unwrap_or("")
+}
+
+/// Lowercase, one space between words, no leading or trailing space.
+///
+/// Applied to both the answer and the needle so that `Paris`, `paris` and `PARIS.` agree, and so a
+/// newline inside a generated word does not hide a match.
+pub fn normalise(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        for l in c.to_lowercase() {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// True when `answer` contains one of the accepted spellings for every expected slot.
+pub fn passes(answer: &str, expect: &[&str]) -> bool {
+    let a = normalise(first_line(answer));
+    expect.iter().any(|alt| {
+        let n = normalise(alt);
+        if n.is_empty() {
+            return false;
+        }
+        let mut from = 0usize;
+        while let Some(at) = a[from..].find(&n) {
+            let start = from + at;
+            let end = start + n.len();
+            // A needle that starts or ends on a letter or digit has to sit on a word boundary, or
+            // `1000` matches `1000000` and `no` matches `not`.
+            let left_ok = !starts_word(&n)
+                || start == 0
+                || !a[..start].chars().next_back().is_some_and(is_word);
+            let right_ok =
+                !ends_word(&n) || end == a.len() || !a[end..].chars().next().is_some_and(is_word);
+            if left_ok && right_ok {
+                return true;
+            }
+            from = start + 1;
+            if from >= a.len() {
+                break;
+            }
+        }
+        false
+    })
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+fn starts_word(n: &str) -> bool {
+    n.chars().next().is_some_and(is_word)
+}
+
+fn ends_word(n: &str) -> bool {
+    n.chars().next_back().is_some_and(is_word)
+}
+
+/// Score a whole run: which cases failed, and how many passed.
+pub fn score<'a>(answers: impl Iterator<Item = (&'a str, &'a str)>) -> (usize, Vec<String>) {
+    let mut passed = 0usize;
+    let mut failed = Vec::new();
+    for (name, answer) in answers {
+        let case = match CASES.iter().find(|c| c.name == name) {
+            Some(c) => c,
+            None => {
+                failed.push(format!("{name}: not a known case"));
+                continue;
+            }
+        };
+        if passes(answer, case.expect) {
+            passed += 1;
+        } else {
+            failed.push(format!("{name}: {:?}", answer.trim()));
+        }
+    }
+    (passed, failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalise_collapses_case_and_space_only() {
+        assert_eq!(normalise("  Paris.\n"), "paris.");
+        assert_eq!(normalise("Ha   Noi"), "ha noi");
+        assert_eq!(normalise("43"), "43");
+        // Digits and punctuation stay: dropping them would make "no" match "9 is not".
+        assert_eq!(normalise("1,000"), "1,000");
+    }
+
+    #[test]
+    fn a_case_passes_on_any_accepted_spelling() {
+        let case = &CASES[6]; // vietnamese capital
+        assert!(passes("Hà Nội.", case.expect));
+        assert!(passes("ha noi la thu do", case.expect));
+        assert!(!passes("Ho Chi Minh City", case.expect));
+    }
+
+    #[test]
+    fn a_wrong_answer_fails_even_when_it_is_long_and_polite() {
+        let arith = &CASES[1];
+        assert!(passes("43", arith.expect));
+        assert!(!passes(
+            "I think the answer might be forty four",
+            arith.expect
+        ));
+    }
+
+    #[test]
+    fn every_case_is_answerable_and_named_once() {
+        assert!(CASES.len() >= 12, "the harness needs at least twelve cases");
+        for (i, c) in CASES.iter().enumerate() {
+            assert!(!c.prompt.trim().is_empty(), "{}: empty prompt", c.name);
+            assert!(!c.expect.is_empty(), "{}: no expected answer", c.name);
+            assert!(
+                !CASES[..i].iter().any(|o| o.name == c.name),
+                "{}: duplicate name",
+                c.name
+            );
+            assert!(
+                c.expect.iter().any(|a| !a.trim().is_empty()),
+                "{}: every alternative is empty",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn score_counts_a_run_and_names_the_failures() {
+        let answers = vec![("capital-france", "Paris."), ("arithmetic", "44")];
+        let (passed, failed) = score(answers.into_iter());
+        assert_eq!(passed, 1);
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].starts_with("arithmetic:"));
+    }
+}
