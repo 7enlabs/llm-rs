@@ -318,7 +318,11 @@ impl Pool {
                                         );
                                         &crate::model::phase::WQ6
                                     }
-                                    _ => &crate::model::phase::WOTHER,
+                                    Kind::Q4KV2 { .. } | Kind::Q6KV2 { .. } => {
+                                        // Packed, but one activation: the output projection path.
+                                        &crate::model::phase::OSINGLE
+                                    }
+                                    _ => &crate::model::phase::OLEGACY,
                                 };
                                 crate::model::phase::add(slot, ns);
                             }

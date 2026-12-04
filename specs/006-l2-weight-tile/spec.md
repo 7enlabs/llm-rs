@@ -1001,3 +1001,29 @@ Why only 10%: prefetching hides latency, it does not raise the ceiling. The proj
 127 MB per call, so the floor at four workers is 127 MB / 30 GB/s = 4,2 ms, and the path is at 8,6.
 Half of the remaining gap is that a single activation cannot reuse an unpack four ways the way the
 batched path does.
+
+## Asking the projection four times: 8,9 ms to 6,8 ms, and the wall clock did not care
+
+I claimed above that four activations would buy back bandwidth on the output projection because the
+batched path showed 12 GB/s per worker against 3,7 for one activation. Tested it: the last token's
+hidden state is normalised four times, all four go through the packed four-activation kernel, and
+three answers are thrown away.
+
+```
+single activation  : other/single 8,6 - 9,4 ms
+four activations   : single 6,8 ms   (the projection moved into the q6k bucket: 6,9 ms at 6,7 GB/s)
+                     worker/thread 16,1 -> 19,1 ms, and one token prefill 0,02 - 0,05 s either way
+```
+
+So the projection itself did get faster per byte, and the pass got **slower** in total, because three
+extra multiplications of a 151936 x 1024 matrix cost more than the latency they hide. Reverted.
+
+The correction to the previous section: 12 GB/s for Q4_K and 6,7 GB/s for Q6_K are not "this kernel is
+more efficient", they are the same aggregate bandwidth measured with the model's own weight mix in
+front of it. Reading fewer bytes is still the only lever, and the projection is not a special case
+worth four times the arithmetic.
+
+Where this leaves the file: seven experiments with numbers, three of them in this session's tail
+alone, and none of them beat the two real wins (thread pinning, the rope table). The one line that
+still holds from all this: the prompt pass is 54 ms of kernels that are at the memory ceiling, and the
+next thing worth doing is not in this crate.
