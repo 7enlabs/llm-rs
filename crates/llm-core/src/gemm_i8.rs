@@ -277,14 +277,17 @@ pub unsafe fn matmul(rep: &Repacked, acts: &[ActView], out: *mut f32, stride: us
         0,
         "token rows must be a multiple of eight"
     );
-    let mut i0 = 0;
-    while i0 < acts.len() {
-        let mut j0 = 0;
-        while j0 + COLS <= rep.rows {
+    // Row tiles outside, token blocks inside: the weights of one row tile are read once and used
+    // for every block of tokens. With the loops the other way round the whole matrix was walked
+    // again for each block of eight tokens.
+    let mut j0 = 0;
+    while j0 + COLS <= rep.rows {
+        let mut i0 = 0;
+        while i0 < acts.len() {
             tile(rep, acts, i0, j0, out.add(i0 * stride), stride);
-            j0 += COLS;
+            i0 += ROWS;
         }
-        i0 += ROWS;
+        j0 += COLS;
     }
 }
 

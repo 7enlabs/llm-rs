@@ -1735,3 +1735,11 @@ box. Three stays.
 
 Where the 310 ms sits: GEMM 170, quantisation 24, attention 44, everything else 72. The GEMM is now
 55% of the pass and its own ceiling, measured on a cached matrix, is 132 ms, so the two are close.
+
+### Loop order in the tile
+
+`matmul` walked token blocks outside and row tiles inside, so the whole matrix was crossed once per
+block of eight tokens. Swapping the two loops, row tile outside and token blocks inside, lets one row
+tile's weights serve every block: **305.9 ms, 627.7 tok/s, spread 4.9%, `llm-eval` 12/12**. Smaller
+than the loop count suggests (about 1,5%), which says the matrix was already being served from L2
+between blocks; the change is kept because it costs nothing and removes the dependence on that luck.
