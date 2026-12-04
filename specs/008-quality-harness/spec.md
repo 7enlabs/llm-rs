@@ -167,3 +167,26 @@ pattern that the row split depends on breaks down. A worker that was waiting 20%
 
 Reverted. The 20% is not recoverable by putting more work in the same queue; it would need the caller's
 own work moved onto the workers, or a different decomposition, and neither is a one line change.
+
+## A faster `exp` in silu: 4,2 ms to 1,7 ms, and it says the Atlantic is the largest ocean
+
+`silu(g) * u` was 4,2 ms of a 25 token prompt, spent in `f32::exp` twice per element. Replaced the
+scalar loop with eight lanes of `2^k * poly(r)`, checked against the scalar formula in a test with a
+2e-5 relative bound (measured error about 1e-7).
+
+| | score | silu |
+|---|---|---|
+| scalar `exp` | **10/12** | 4,2 ms |
+| eight lane, 1e-7 accurate | **9/12** | 1,7 ms |
+
+The answer it broke is `largest-ocean`: the scalar build says Pacific, the approximate one says
+**Atlantic**, twice, deterministically. So 2,5 ms of a prompt pass buys a factual error. Reverted.
+
+Two experiments in a row, different in kind (four bit `attn_v`, and an `exp` that is wrong in the
+seventh digit), both flip that same case. Either it sits on a decision boundary, or the harness is
+doing exactly what it was built for: refusing to let a number that looks small in the profile decide
+what the model says.
+
+What this rules out, and it is the useful part: **no approximation in the activation path is safe on
+this model.** The remaining speed work has to be exact, which means fewer bytes or fewer passes, not
+faster arithmetic.
