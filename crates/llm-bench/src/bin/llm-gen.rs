@@ -20,10 +20,7 @@ fn main() {
     // One line saying what the engine actually chose: which instruction set the dispatch took and
     // how many workers. Without it a tok/s number cannot be compared between machines.
     for d in llm_core::pool::devices() {
-        eprintln!(
-            "[device {} simd={} workers={}]",
-            d.name, d.simd, d.workers
-        );
+        eprintln!("[device {} simd={} workers={}]", d.name, d.simd, d.workers);
     }
     // A typo in a number used to fall back to the default without a word, so `llm-gen m "p" 9б`
     // measured 32 tokens and reported it as a reading. This tool exists to produce numbers;
