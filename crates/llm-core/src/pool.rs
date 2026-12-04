@@ -951,6 +951,78 @@ mod tests {
         }
     }
 
+    /// Three matmuls in one round trip, which is how q, k and v are computed. A wrong completion
+    /// count here would let the caller read a buffer a worker is still writing.
+    #[test]
+    fn pool_group_matches_single_thread() {
+        let cols = 256;
+        for rows in [200usize, 1024, 5000] {
+            let ws: Vec<_> = (0..3)
+                .map(|k| {
+                    let w = weights(rows, cols);
+                    pack_q8_0(&w, rows, cols)
+                })
+                .collect();
+            let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.03 + 1.0).sin()).collect();
+            let act = quantize(&x);
+            let one: Vec<Vec<f32>> = ws
+                .iter()
+                .map(|p| crate::packed::gemv_fast(p, &act))
+                .collect();
+            let pool = Pool::new(2);
+            let mats: Vec<Mat> = ws.iter().map(|p| Mat::Q8(p.clone())).collect();
+            let group: Vec<&Mat> = mats.iter().collect();
+            let three = pool.gemv_group(&group, &act);
+            for k in 0..3 {
+                for i in 0..rows {
+                    assert!(
+                        (one[k][i] - three[k][i]).abs() < 1e-4,
+                        "rows {rows} matrix {k} row {i}: {} vs {}",
+                        one[k][i],
+                        three[k][i]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Q6_K through the pool at projection size, against the single threaded kernel. The real
+    /// matrices are the size of a vocabulary, not of a unit test.
+    #[test]
+    fn pool_matches_single_thread_q6k_v2() {
+        use crate::dequant::Q6_K_SIZE;
+        let cols = 512;
+        let bpr = cols / 256;
+        for rows in [200usize, 4096, 20000] {
+            let mut raw = Vec::with_capacity(rows * bpr * Q6_K_SIZE);
+            for i in 0..rows * bpr {
+                let mut b = vec![0u8; Q6_K_SIZE];
+                b[192..194].copy_from_slice(&0x3000i16.to_le_bytes());
+                b[208..210].copy_from_slice(&0x1c00u16.to_le_bytes());
+                for (j, slot) in b.iter_mut().enumerate().take(192) {
+                    *slot = ((i * 29 + j * 13) % 256) as u8;
+                }
+                raw.extend(b);
+            }
+            let p = crate::q6k_v2::pack(&raw, rows, cols);
+            let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.05).cos()).collect();
+            let act = quantize(&x);
+            let wide = act.wide();
+            let one = crate::q6k_v2::gemv(&p, &wide);
+            let pool = Pool::new(2);
+            let two = pool.gemv_mat(&Mat::Q6KV2(p), &act);
+            assert_eq!(one.len(), two.len());
+            for i in 0..rows {
+                assert!(
+                    (one[i] - two[i]).abs() < 1e-3,
+                    "rows {rows} row {i}: {} vs {}",
+                    one[i],
+                    two[i]
+                );
+            }
+        }
+    }
+
     /// The parallel path is the default one now, so it has to be checked against the
     /// single threaded kernel, not only against itself.
     #[cfg(target_arch = "x86_64")]
