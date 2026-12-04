@@ -23,6 +23,7 @@ pub mod q4k_v2;
 pub mod q6k;
 pub mod q6k_v2;
 pub mod quant;
+pub mod state;
 pub mod tokenizer;
 
 pub use gguf::Gguf;

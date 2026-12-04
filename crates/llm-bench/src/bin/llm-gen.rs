@@ -115,9 +115,47 @@ fn main() {
         ids
     );
 
+    // A session file turns the second turn into a sentence instead of a whole prompt: the tokens
+    // already past the model come back with the cache they own.
+    let state_path = std::env::var_os("LLM_RS_STATE").map(std::path::PathBuf::from);
+    let mut start = 0usize;
+    if let Some(p) = state_path.as_ref() {
+        match llm_core::state::load(p, ctx, cfg.n_head_kv * cfg.head_dim) {
+            Ok(saved) => {
+                // Longest shared prefix, not equality: the saved tokens usually carry text the
+                // model generated, which the next prompt does not repeat. Trimming the cache to
+                // the shared part keeps the positions that still describe this prompt.
+                let common = saved
+                    .tokens
+                    .iter()
+                    .zip(ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common > 0 {
+                    start = common;
+                    kv = saved.kv;
+                    kv.len = common;
+                    println!(
+                        "state: reusing {start} of {} saved tokens from {}",
+                        saved.tokens.len(),
+                        p.display()
+                    );
+                } else {
+                    println!("state: {} shares no prefix, ignoring", p.display());
+                }
+            }
+            Err(e) => println!("state: {} not loaded: {e}", p.display()),
+        }
+    }
+    // One position has to go through the model to produce logits, so a fully reused prompt still
+    // prefills its last token rather than nothing.
+    if start >= ids.len() {
+        start = ids.len().saturating_sub(1);
+    }
+
     let t1 = Instant::now();
     let batch = llm_core::config::get().prefill_batch;
-    let mut logits = match model.prefill(&ids, &mut kv, pool.as_ref(), batch) {
+    let mut logits = match model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch) {
         Ok(v) => v,
         Err(e) => {
             // A prompt the engine cannot take is a user error, not a crash: say what is wrong
@@ -192,10 +230,23 @@ fn main() {
     println!(
         "\nprefill {:.2} s for {} tokens ({:.1} tok/s), decode {} tokens",
         prefill_s,
-        ids.len(),
-        ids.len() as f64 / prefill_s.max(1e-9),
+        ids.len() - start,
+        (ids.len() - start) as f64 / prefill_s.max(1e-9),
         out_ids.len()
     );
+    if let Some(p) = state_path.as_ref() {
+        let mut all = ids.clone();
+        all.extend(out_ids.iter().copied());
+        all.truncate(kv.len);
+        match llm_core::state::save(p, &all, &kv) {
+            Ok(bytes) => println!(
+                "state: wrote {} tokens, {bytes} bytes to {}",
+                all.len(),
+                p.display()
+            ),
+            Err(e) => println!("state: {} not written: {e}", p.display()),
+        }
+    }
 }
 
 fn argmax(v: &[f32]) -> u32 {
