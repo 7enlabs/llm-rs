@@ -37,6 +37,8 @@ pub struct Config {
     pub q6_to_q4: Option<&'static str>,
     /// `LLM_RS_DOWN_Q5=1`: pack `ffn_down` into Q5_K blocks instead of Q6_K.
     pub down_q5: bool,
+    /// `LLM_RS_PIPE=1`: run the prompt pass with two chunks in flight, one stage apart.
+    pub pipe: bool,
     /// `LLM_RS_LOGITS_TWICE`: run the output matrix twice, to separate cold-start from slow.
     pub logits_twice: bool,
     /// `LLM_RS_MEM`: print peak RSS.
@@ -65,6 +67,7 @@ fn read() -> Config {
         embd_f32: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("f32"),
         embd_q4: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("q4"),
         down_q5: std::env::var("LLM_RS_DOWN_Q5").ok().as_deref() == Some("1"),
+        pipe: std::env::var("LLM_RS_PIPE").ok().as_deref() == Some("1"),
         q6_to_q4: match std::env::var("LLM_RS_Q6_TO_Q4").ok().as_deref() {
             Some("v") => Some("v"),
             Some("down") => Some("down"),

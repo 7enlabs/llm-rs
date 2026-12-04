@@ -914,6 +914,64 @@ impl KvCache {
     }
 }
 
+/// One chunk's worth of state while it is in flight.
+///
+/// A chunk is processed as four stages per layer, each one a dispatch followed by the caller work
+/// that consumes it. Two of these, one stage apart, are what the pipeline alternates between.
+struct St {
+    n: usize,
+    base: usize,
+    x: Vec<Vec<f32>>,
+    scores: Vec<f32>,
+    acts: Vec<ActQ8>,
+    qs: Vec<Vec<f32>>,
+    ks: Vec<Vec<f32>>,
+    vs: Vec<Vec<f32>>,
+    attn: Vec<Vec<f32>>,
+    attn_acts: Vec<ActQ8>,
+    aos: Vec<Vec<f32>>,
+    acts2: Vec<ActQ8>,
+    gates: Vec<Vec<f32>>,
+    ups: Vec<Vec<f32>>,
+    mlp: Vec<ActQ8>,
+    downs: Vec<Vec<f32>>,
+}
+
+/// Everything the pipeline's caller side needs that is not per chunk.
+struct PCtx<'a> {
+    kv: &'a mut KvCache,
+    rope: &'a [Vec<(f32, f32)>],
+    start: usize,
+    hd: usize,
+    kv_dim: usize,
+    q_dim: usize,
+    group: usize,
+    inv: f32,
+}
+
+impl St {
+    fn new(x: Vec<Vec<f32>>, base: usize, ctx: usize) -> St {
+        St {
+            n: x.len(),
+            base,
+            x,
+            scores: vec![0f32; ctx],
+            acts: Vec::new(),
+            qs: Vec::new(),
+            ks: Vec::new(),
+            vs: Vec::new(),
+            attn: Vec::new(),
+            attn_acts: Vec::new(),
+            aos: Vec::new(),
+            acts2: Vec::new(),
+            gates: Vec::new(),
+            ups: Vec::new(),
+            mlp: Vec::new(),
+            downs: Vec::new(),
+        }
+    }
+}
+
 impl Model {
     pub fn load(path: &str, force_raw: bool) -> io::Result<Model> {
         let g = Gguf::open(path)?;
@@ -1501,6 +1559,273 @@ impl Model {
         done
     }
 
+    /// Push one matmul over `acts` into `group`, four activations at a time, without waiting.
+    fn pipe_begin(&self, pool: &Pool, group: u8, m: &Mat, acts: &[ActQ8]) {
+        let wide: Vec<crate::q4k_v2::ActQ8K> = acts.iter().map(crate::q4k_v2::requantize).collect();
+        for sub in wide.chunks(4) {
+            if !pool.gemm_batch_begin(group, m, sub)
+                && std::env::var("LLM_RS_PIPE_DEBUG").is_ok()
+            {
+                eprintln!("pipe: a matmul of this type cannot be batched ({m:?})");
+            }
+        }
+    }
+
+    /// The matmul side of one stage: everything that can be handed to the workers without waiting.
+    fn pipe_dispatch(&self, st: &mut St, s: usize, pool: &Pool, group: u8) {
+        let li = s / 4;
+        let k = s % 4;
+        let layer = &self.layers[li];
+        let eps = self.cfg.eps;
+        match k {
+            0 => {
+                st.acts =
+                    st.x.iter()
+                        .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, eps)))
+                        .collect();
+                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() {
+                    eprintln!(
+                        "pipe d0: n {} x0 {:.4} {:.4} act_d {:.6} pool {}",
+                        st.n,
+                        st.x[0][0],
+                        st.x[0][1],
+                        st.acts[0].d[0],
+                        pool.size()
+                    );
+                }
+                self.pipe_begin(pool, group, &layer.wq, &st.acts);
+                self.pipe_begin(pool, group, &layer.wk, &st.acts);
+                self.pipe_begin(pool, group, &layer.wv, &st.acts);
+            }
+            1 => self.pipe_begin(pool, group, &layer.wo, &st.attn_acts),
+            2 => {
+                st.acts2 =
+                    st.x.iter()
+                        .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, eps)))
+                        .collect();
+                self.pipe_begin(pool, group, &layer.gate, &st.acts2);
+                self.pipe_begin(pool, group, &layer.up, &st.acts2);
+            }
+            _ => self.pipe_begin(pool, group, &layer.down, &st.mlp),
+        }
+    }
+
+    /// The caller side of one stage: wait for its group, then do the work only the caller can do.
+    fn pipe_finish(&self, st: &mut St, s: usize, pool: &Pool, group: u8, pc: &mut PCtx) {
+        let li = s / 4;
+        let k = s % 4;
+        let layer = &self.layers[li];
+        let c = &self.cfg;
+        let out = pool.gemm_batch_end(group);
+        match k {
+            0 => {
+                let n = st.n;
+                let mut flat = out.into_iter();
+                st.qs = (0..n).filter_map(|_| flat.next()).collect();
+                st.ks = (0..n).filter_map(|_| flat.next()).collect();
+                st.vs = (0..n).filter_map(|_| flat.next()).collect();
+                st.attn = Vec::with_capacity(n);
+                for b in 0..n {
+                    let pos = st.base + b;
+                    let q = &mut st.qs[b];
+                    let kk = &mut st.ks[b];
+                    for hh in 0..c.n_head {
+                        let sl = hh * pc.hd..(hh + 1) * pc.hd;
+                        rmsnorm_in_place(&mut q[sl.clone()], &layer.q_norm, c.eps);
+                        rope_with(&mut q[sl], &pc.rope[pos - pc.start]);
+                    }
+                    for hh in 0..c.n_head_kv {
+                        let sl = hh * pc.hd..(hh + 1) * pc.hd;
+                        rmsnorm_in_place(&mut kk[sl.clone()], &layer.k_norm, c.eps);
+                        rope_with(&mut kk[sl], &pc.rope[pos - pc.start]);
+                    }
+                    let base = li * pc.kv.ctx * pc.kv_dim + pos * pc.kv_dim;
+                    store_f16(&mut pc.kv.k[base..base + pc.kv_dim], kk);
+                    store_f16(&mut pc.kv.v[base..base + pc.kv_dim], &st.vs[b]);
+                    if li + 1 == self.layers.len() {
+                        pc.kv.len = pos + 1;
+                    }
+                    let mut attn = vec![0f32; pc.q_dim];
+                    for hh in 0..c.n_head {
+                        let kvh = hh / pc.group;
+                        let qh = &q[hh * pc.hd..(hh + 1) * pc.hd];
+                        let layer_base = li * pc.kv.ctx * pc.kv_dim + kvh * pc.hd;
+                        let mut t = 0;
+                        while t + 8 <= pos + 1 {
+                            let sc = dot8_f16(qh, &pc.kv.k[layer_base..], pc.kv_dim, t, pc.hd);
+                            st.scores[t..t + 8].copy_from_slice(&sc);
+                            t += 8;
+                        }
+                        while t <= pos {
+                            let kb = layer_base + t * pc.kv_dim;
+                            st.scores[t] = dot_f16(qh, &pc.kv.k[kb..kb + pc.hd]);
+                            t += 1;
+                        }
+                        for v in st.scores[..pos + 1].iter_mut() {
+                            *v *= pc.inv;
+                        }
+                        softmax_inplace(&mut st.scores[..pos + 1]);
+                        let dst = &mut attn[hh * pc.hd..(hh + 1) * pc.hd];
+                        let mut t = 0;
+                        while t + 8 <= pos + 1 {
+                            let mut w = [0f32; 8];
+                            for (j, wt) in w.iter_mut().enumerate() {
+                                *wt = st.scores[t + j];
+                            }
+                            axpy8_f16(dst, w, &pc.kv.v[layer_base..], pc.kv_dim, t, pc.hd);
+                            t += 8;
+                        }
+                        while t <= pos {
+                            let vb = layer_base + t * pc.kv_dim;
+                            axpy_f16(dst, st.scores[t], &pc.kv.v[vb..vb + pc.hd]);
+                            t += 1;
+                        }
+                    }
+                    st.attn.push(attn);
+                }
+                st.attn_acts = st.attn.iter().map(|a| quantize(a)).collect();
+                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() && li == 0 {
+                    eprintln!(
+                        "pipe k0: q {} {} k {} {} v {} {} attn {:?}",
+                        st.qs.len(),
+                        st.qs[0][0],
+                        st.ks.len(),
+                        st.ks[0][0],
+                        st.vs.len(),
+                        st.vs[0][0],
+                        st.attn[0].iter().take(2).collect::<Vec<_>>()
+                    );
+                }
+            }
+            1 => {
+                st.aos = out.into_iter().collect();
+                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() && li == 0 {
+                    let s: f32 = st.aos[0].iter().take(4).map(|v| *v).sum();
+                    eprintln!("pipe k1: aos {} first4 {:.6} x0 {:.6}", st.aos.len(), s, st.x[0][0]);
+                }
+                for b in 0..st.n {
+                    for i in 0..c.n_embd {
+                        st.x[b][i] += st.aos[b][i];
+                    }
+                }
+            }
+            2 => {
+                let n = st.n;
+                let mut flat = out.into_iter();
+                st.gates = (0..n).filter_map(|_| flat.next()).collect();
+                st.ups = (0..n).filter_map(|_| flat.next()).collect();
+                let mut buf = vec![0f32; st.gates[0].len()];
+                st.mlp = Vec::with_capacity(n);
+                for b in 0..n {
+                    for ((slot, g), u) in buf.iter_mut().zip(&st.gates[b]).zip(&st.ups[b]) {
+                        *slot = silu(*g) * u;
+                    }
+                    st.mlp.push(quantize(&buf));
+                }
+            }
+            _ => {
+                st.downs = out.into_iter().collect();
+                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() && li == 0 {
+                    let s: f32 = st.downs[0].iter().take(4).map(|v| *v).sum();
+                    eprintln!("pipe k3: down {} first4 {:.6} x0 {:.6}", st.downs.len(), s, st.x[0][0]);
+                }
+                for b in 0..st.n {
+                    for i in 0..c.n_embd {
+                        st.x[b][i] += st.downs[b][i];
+                    }
+                }
+            }
+        }
+    }
+
+    /// The prompt pass with two chunks in flight.
+    ///
+    /// Chunk A runs one stage ahead of chunk B, so while the workers compute B's matmuls the caller is
+    /// doing A's attention. The ordering is what makes it safe: A finishes stage `s` before B finishes
+    /// `s`, and B's attention at a layer only reads KV positions at or before its own, all of which A
+    /// has already written.
+    fn prefill_piped(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: &Pool,
+        batch: usize,
+    ) -> Result<Vec<f32>, String> {
+        Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        let start = kv.len;
+        let stages = self.layers.len() * 4;
+        let batch = (batch.max(4)) & !3;
+        let rope: Vec<Vec<(f32, f32)>> = (0..tokens.len())
+            .map(|i| rope_table(start + i, hd, c.rope_base))
+            .collect();
+        let mut pc = PCtx {
+            kv,
+            rope: &rope,
+            start,
+            hd,
+            kv_dim: c.n_head_kv * hd,
+            q_dim: c.n_head * hd,
+            group: c.n_head / c.n_head_kv,
+            inv: 1.0 / (hd as f32).sqrt(),
+        };
+        let emb = |from: usize, n: usize| -> Vec<Vec<f32>> {
+            tokens[from..from + n]
+                .iter()
+                .map(|t| self.tok_embd.row(*t as usize))
+                .collect()
+        };
+        let mut cursor = 0;
+        let mut logits: Vec<f32> = Vec::new();
+        while cursor < tokens.len() {
+            let n1 = batch.min(tokens.len() - cursor);
+            let mut a = St::new(emb(cursor, n1), start + cursor, pc.kv.ctx);
+            let n2 = batch.min(tokens.len() - cursor - n1);
+            pool.set_group(0);
+            self.pipe_dispatch(&mut a, 0, pool, 0);
+            if n2 >= 4 {
+                let mut b = St::new(emb(cursor + n1, n2), start + cursor + n1, pc.kv.ctx);
+                for s in 0..stages - 1 {
+                    self.pipe_dispatch(&mut b, s, pool, 1);
+                    self.pipe_finish(&mut a, s, pool, 0, &mut pc);
+                    self.pipe_dispatch(&mut a, s + 1, pool, 0);
+                    self.pipe_finish(&mut b, s, pool, 1, &mut pc);
+                }
+                self.pipe_finish(&mut a, stages - 1, pool, 0, &mut pc);
+                self.pipe_dispatch(&mut b, stages - 1, pool, 1);
+                self.pipe_finish(&mut b, stages - 1, pool, 1, &mut pc);
+                if cursor + n1 + n2 == tokens.len() {
+                    let xf = rmsnorm(&b.x[b.n - 1], &self.out_norm, c.eps);
+                    logits = self.mm1(&self.tok_embd, &quantize(&xf), Some(pool));
+                }
+                cursor += n1 + n2;
+            } else {
+                for s in 1..stages {
+                    self.pipe_finish(&mut a, s - 1, pool, 0, &mut pc);
+                    self.pipe_dispatch(&mut a, s, pool, 0);
+                }
+                self.pipe_finish(&mut a, stages - 1, pool, 0, &mut pc);
+                if cursor + n1 == tokens.len() {
+                    let xf = rmsnorm(&a.x[a.n - 1], &self.out_norm, c.eps);
+                    logits = self.mm1(&self.tok_embd, &quantize(&xf), Some(pool));
+                }
+                cursor += n1;
+            }
+        }
+        pool.set_group(0);
+        if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() {
+            let s: f32 = logits.iter().take(5).map(|v| *v).sum();
+            eprintln!(
+                "pipe: logits {} first5 {:.4} last x {:.4}",
+                logits.len(),
+                s,
+                logits.last().copied().unwrap_or(-1.0)
+            );
+        }
+        Ok(logits)
+    }
+
     fn prefill_inner(
         &self,
         tokens: &[u32],
@@ -1509,6 +1834,14 @@ impl Model {
         batch: usize,
     ) -> Result<Vec<f32>, String> {
         Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
+        if crate::config::get().pipe {
+            if let Some(p) = pool {
+                let unit = (batch.max(4)) & !3;
+                if tokens.len() % unit == 0 {
+                    return self.prefill_piped(tokens, kv, p, batch);
+                }
+            }
+        }
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;

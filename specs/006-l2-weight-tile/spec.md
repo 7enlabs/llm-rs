@@ -1215,3 +1215,39 @@ dispatches. What is left is the surgery the lever was for, and it is model side 
    about to be read;
 4. the gate that has not moved: **12/12** and `llm-logits-diff` **0,000000**, then one interleaved
    measurement of the two variants in one session.
+
+## The two chunk pipeline exists, is bit exact, and buys nothing
+
+The stages are written and gated. `LLM_RS_PIPE=1` runs the prompt pass with chunk A one stage ahead of
+chunk B: A's attention runs while the workers are on B's matmuls. 192 tokens, six logits steps:
+
+| | |
+|---|---|
+| `llm-logits-diff` against the sequential pass | **0,000000**, top-1 6/6 |
+| quality, both paths | **12/12** |
+| prefill, five interleaved rounds, median | off **300,3**, on **303,6** tok/s |
+
+**+1,1%, which is noise.** The hypothesis was that 140 ms of caller wait per prompt could be reclaimed
+by overlapping it with the other chunk's matmuls. The number says no, and it says something more
+useful: the wait was never idle because the caller had nothing to do. It was idle because the workers
+themselves stall, and putting a second chunk in flight does not un-stall them.
+
+That is consistent with the earlier measurement that has not moved all session: three workers busy
+**1,65 of 3** while wall time is 620 ms, with four barriers inside every layer. A second chunk adds
+parallel work for the same stalling workers, so it changes nothing.
+
+Two bugs were found and fixed on the way, and both are lessons rather than incident notes:
+
+- **A dispatch that returns cannot borrow its inputs.** The blocking path could borrow the caller's
+  activations because the call could not return before the matmul finished. `gemm_batch_begin` can
+  return at once, so the caller's frame was free to be reused while workers still read it. The parked
+  batch now owns its activations, and `many_batches_in_one_group_all_arrive` allocates and touches a
+  megabyte between dispatch and collection to keep it that way. The unit tests passed while the bug was
+  live, because nothing had overwritten the freed memory yet; only the engine, which allocates between
+  the two, showed it.
+- **A rope table indexed by absolute position reads the wrong row** on a continuation prompt, where
+  the cache starts non-empty. The pipeline now subtracts the start.
+
+So: the lever is real, the pipeline is correct, and the next measured step is not more concurrency. It
+is fewer barriers per dispatch, which is inside the pool, and it starts by counting how long each of
+the four waits in a layer actually costs.

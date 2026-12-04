@@ -139,6 +139,10 @@ fn effective_threads(requested: usize, cores: usize) -> usize {
 /// when the `Vec` does, so the pointers the jobs hold stay valid while it waits here.
 struct Parked {
     group: u8,
+    /// The activations the jobs read. They used to be borrowed from the caller's frame, which was
+    /// safe only while the call could not return before the matmul finished. A dispatch that returns
+    /// at once must own them.
+    acts: Vec<crate::q4k_v2::ActQ8K>,
     out: Vec<f32>,
     rows: usize,
     n: usize,
@@ -649,13 +653,15 @@ impl Pool {
     /// Dispatch a four-wide batch and do not wait: the caller collects it with `gemm_batch_end`.
     pub fn gemm_batch_begin(&self, group: u8, m: &Mat, acts: &[crate::q4k_v2::ActQ8K]) -> bool {
         let saved = self.group.load(Ordering::Relaxed);
+        let owned: Vec<crate::q4k_v2::ActQ8K> = acts.to_vec();
         self.set_group(group);
-        let got = self.gemm_batch_dispatch(m, acts, false);
+        let got = self.gemm_batch_dispatch(m, &owned, false);
         self.set_group(saved);
         match got {
             Some((out, rows, n, group)) => {
                 self.parking.lock().unwrap().push(Parked {
                     group,
+                    acts: owned,
                     out,
                     rows,
                     n,
@@ -1232,6 +1238,99 @@ mod group_tests {
                     (x - y).abs() < 1e-6,
                     "row {i} col {j}: blocking {x} against pipelined {y}"
                 );
+            }
+        }
+    }
+
+    /// The shape the pipeline actually uses: 1024 rows, four activations per dispatch, three mats.
+    #[test]
+    fn the_pipeline_shape_comes_back_whole() {
+        let rows = 1024;
+        let cols = 1024;
+        let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
+            &(0..rows * cols)
+                .map(|i| ((i as f32) * 0.00013).sin())
+                .collect::<Vec<f32>>(),
+            rows,
+            cols,
+        ));
+        let pool = Pool::new(3);
+        let acts: Vec<crate::q4k_v2::ActQ8K> = (0..4)
+            .map(|b| {
+                let v: Vec<f32> = (0..cols).map(|i| ((i + b) as f32 * 0.01).sin()).collect();
+                crate::q4k_v2::requantize(&quantize(&v))
+            })
+            .collect();
+
+        let want = pool.gemm_batch(&mat, &acts).expect("blocking batch");
+        for sub in acts.chunks(4) {
+            assert!(pool.gemm_batch_begin(0, &mat, sub));
+        }
+        let got = pool.gemm_batch_end(0);
+        assert_eq!(got.len(), want.len(), "rows came back");
+        for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
+            let d = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            assert!(d < 0.5, "row {i}: {d} apart, first {:.6} against {:.6}", a[0], b[0]);
+        }
+    }
+
+    /// The pipeline pushes three mats times sixteen sub groups into one wait before collecting any.
+    #[test]
+    fn many_batches_in_one_group_all_arrive() {
+        let rows = 1024;
+        let cols = 1024;
+        let mk = |seed: f32| {
+            crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
+                &(0..rows * cols)
+                    .map(|i| ((i as f32) * 0.00013 + seed).sin())
+                    .collect::<Vec<f32>>(),
+                rows,
+                cols,
+            ))
+        };
+        let mats = [mk(0.0), mk(1.0), mk(2.0)];
+        let acts: Vec<crate::q4k_v2::ActQ8K> = (0..64)
+            .map(|b| {
+                let v: Vec<f32> = (0..cols).map(|i| ((i + b) as f32 * 0.01).sin()).collect();
+                crate::q4k_v2::requantize(&quantize(&v))
+            })
+            .collect();
+        let pool = Pool::new(3);
+        let want: Vec<Vec<Vec<f32>>> = mats
+            .iter()
+            .map(|m| {
+                acts.chunks(4)
+                    .flat_map(|sub| pool.gemm_batch(m, sub).unwrap())
+                    .collect()
+            })
+            .collect();
+        for m in mats.iter() {
+            for sub in acts.chunks(4) {
+                assert!(pool.gemm_batch_begin(0, m, sub));
+            }
+        }
+        // Allocate and touch memory before collecting: a dispatch that returned at once used to keep
+        // pointers into the caller's activations, which this would have overwritten.
+        let mut churn: Vec<f32> = vec![7.0; 1 << 20];
+        for v in churn.iter_mut() {
+            *v = v.sin();
+        }
+        let got = pool.gemm_batch_end(0);
+        assert!(churn[0] > -2.0);
+        assert_eq!(got.len(), 3 * 64, "every row came back");
+        for (mi, w) in want.iter().enumerate() {
+            for (i, a) in w.iter().enumerate() {
+                let b = &got[mi * 64 + i];
+                let d = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                assert!(d < 0.5, "mat {mi} token {i}: {d} apart");
             }
         }
     }
