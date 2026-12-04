@@ -115,3 +115,30 @@ cycle, which is where the earlier probe in spec 004 pointed as well.
 The next honest experiment is not a wider tile but a shorter inner loop: 8 activations with 8
 accumulators in one register-resident pass, which is what `row4_avx512` was trying to be before it
 proved wrong. It needs a register budget written down before the code, and it is not a loop bound.
+
+## Task 2b result: eight accumulators do not fit in AVX2, and the number is brutal
+
+Parameterised the packed kernel from four to eight activations: `acc[8]` + `iacc[8]` = sixteen YMM
+registers, which is the entire AVX2 file, plus the unpack temporaries. Correct (parity green at
+n=8 on 1024x1024 and 3072x1024, and `Paris. The capital of France` at 1, 2 and 3 threads) and
+**seven times slower**:
+
+| packed kernel width | prefill, 5 runs |
+|---|---|
+| 4 activations | 302,4 tok/s median |
+| 8 activations | 43,9 / 52,4 / 41,8 / 50,2 / 41,3 — median 43,9 tok/s |
+
+That is register spilling, not arithmetic. Reverted. Written down because it settles the roadmap:
+on AVX2 the prompt pass cannot be widened by accumulators, since four activations already spend the
+register file. Options left, in order of honesty:
+
+1. **AVX-512**, 32 vector registers, one unpack against sixteen activations. This box reports
+   avx512f/bw/vl. The 512 bit body in this file was once wrong (it zeroed the fourth activation), so
+   this path starts with a parity harness, not with a benchmark.
+2. **Repack to 4x8 tiles** so the inner loop reads four weights as one load and keeps only four
+   accumulators live, which is llama.cpp's answer and does not need more registers.
+3. Nothing. Accept 302 tok/s of prefill on AVX2 and spend the effort on the 22,5 ms outside the
+   kernels, where there is a measured, reachable 10% and no unsafe code.
+
+The spec's target of 260 ms stays unproven, and after three experiments the honest reading is that
+it needs option 1 or 2, both multi-day, neither a loop bound and neither a repack-by-accident.
