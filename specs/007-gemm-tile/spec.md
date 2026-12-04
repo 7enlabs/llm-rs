@@ -142,3 +142,38 @@ register file. Options left, in order of honesty:
 
 The spec's target of 260 ms stays unproven, and after three experiments the honest reading is that
 it needs option 1 or 2, both multi-day, neither a loop bound and neither a repack-by-accident.
+
+## Task 3: the parity harness found the AVX-512 bug, and the fix is still slower
+
+Wrote the differential test the spec asked for before any benchmark: random packed Q6_K blocks,
+random activations, four shapes, `row4_avx512` against `row_scalar`, failing above 1e-4 relative.
+
+It failed immediately, and not on the fourth activation:
+
+```
+rows 4 bpr 2 n 4 row 0 act 0: 512 gives -152.27159 scalar gives -291.33908  rel 4.77e-01
+```
+
+So the old 512 body was 47,7% off on the **first** activation, on every activation. The
+`zeros=[0,0,0,1]` that showed up in the model was that error landing on a logit that happened to
+tie. The body derived its 64 value groups straight from the high bits with its own shift scheme; the
+64 values of a group take 16 bytes of `qh`, and the old code read 32 and shifted 16-bit lanes.
+
+Rewrote it the cheap way: build the 32 value groups with the proven 256 bit extraction, then join
+two neighbours into one 512 bit register and multiply there. Parity green on all four shapes and on
+n = 2, 3, 4, and `Paris. The capital of France` at 1, 2 and 3 threads.
+
+Then measured, seven runs, same prompt, four workers:
+
+| prompt pass | runs | median |
+|---|---|---|
+| per activation, 256 bit (what ships) | 302,4 baseline | **302,4** |
+| packed, 512 bit multiply | 240,5 / 262,4 / 245,8 / 341,0 / 208,4 / 259,6 / 285,1 | 259,6 |
+
+Slower by 14%. Two likely reasons, neither measured: 512 bit instructions downclock this part even
+in a VM, and the model's matrices are small enough that the doubled extraction plus the
+`inserti64x4` join costs more than the wider multiply saves. Reverted, body and test removed, since
+a kernel no run reaches is what spec 006 already deleted once.
+
+Status of the item: four experiments, four negatives, each with a number. The prompt pass stays at
+302 tok/s on this box, and the honest place for the next hour is not another kernel width.
