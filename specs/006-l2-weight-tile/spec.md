@@ -1664,3 +1664,40 @@ Widening the f16 cache to f32 once per prefill, so attention dots would be plain
 and measured 364 tok/s against 458: doubling the bytes each dot reads off the cache cost more than the
 half precision conversion it removed, and the naive accumulate loop did not vectorise. Reverted. The
 cache stays f16 and `dot8_f16` stays the inner loop until it is replaced by something measured faster.
+
+## The exponential was the second biggest cost: 490 tok/s
+
+A timer around the parts of the pass that are neither GEMM nor attention, written down rather than
+guessed, moved the target twice.
+
+| pass, 192 tokens, three threads | median | tok/s |
+|---|---|---|
+| four wide pooled | 792.2 ms | 242.4 |
+| tile, every matrix, attention threaded | 440.4 ms | 435.9 |
+| same, `silu` vectorised | **392.9 ms** | **488.6, spread 2.5%** |
+
+`llm-eval 24` **12/12** throughout.
+
+The gate half of the feed forward layer is 3072 wide over every token of every layer: **16,5 million
+`exp` calls** for a 192 token prompt, which was the largest block of work outside the GEMM and larger
+than attention. `silu_mul_in_place` replaces `exp` with `2^k * poly(r)` sixteen values per instruction
+and folds the multiply by `up` into the same pass, accurate to a few parts in 1e8 (checked against the
+scalar formula by `silu_mul_agrees_with_the_scalar_formula`).
+
+Where the 393 ms sits now, from the pass report:
+
+| part | ms |
+|---|---|
+| GEMM | 164 |
+| quantisation of activations | 25 |
+| attention | 45 |
+| everything else (norms, rope, cache stores, residuals, spawns) | 159 |
+
+Two notes on the GEMM figure. 169 GFLOP in 164 ms is **1030 GFLOP/s**, and the same kernel on a matrix
+that fits in cache reaches 1277 GFLOP/s, so the pass runs at about 80% of the kernel's own ceiling:
+what remains is cache misses, not instruction throughput. And the effective weight bandwidth is
+1.83 GB/s over the 304 MB, already above the 1.65 GB/s that llama.cpp needs at 852 tok/s, so this
+figure is no longer the place where the two implementations differ.
+
+Also removed: a zero fill of every output buffer before the kernel overwrote it, about 300 MB of
+memset per pass. It measured inside the noise, which is worth knowing before reaching for it again.

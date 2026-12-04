@@ -688,6 +688,13 @@ unsafe fn axpy_f16_avx2(out: &mut [f32], w: f32, src: &[u16]) {
 pub fn dot8_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+        {
+            return unsafe { dot8_f16_avx512(q, k, stride, base, n) };
+        }
         if std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("f16c")
@@ -747,6 +754,14 @@ unsafe fn dot8_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usi
 pub fn axpy8_f16(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+        {
+            unsafe { axpy8_f16_avx512(out, w, v, stride, base, n) };
+            return;
+        }
         if std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("f16c")
@@ -861,6 +876,68 @@ pub fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
 }
 
 #[inline]
+/// `silu(gate) * up` over the whole buffer, with an exponential written as instructions.
+///
+/// The gate half of the feed forward layer is 3072 wide over every token of every layer: 16,5
+/// million `exp` calls for a 192 token prompt, which is the single largest block of work outside
+/// the GEMM. `exp` is replaced by the usual reduction to `2^k * poly(r)`, sixteen values per
+/// instruction, accurate to a few parts in 1e8.
+pub fn silu_mul_in_place(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        unsafe { silu_mul_avx512(gate, up, out) };
+        return;
+    }
+    for ((o, g), u) in out.iter_mut().zip(gate.iter()).zip(up.iter()) {
+        *o = silu(*g) * *u;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn silu_mul_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = gate.len().min(up.len()).min(out.len());
+    let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+    // Split so the reduction keeps its bits: `k * ln2` alone loses them once k is large.
+    let ln2hi = _mm512_set1_ps(6.93145751953125e-1);
+    let ln2lo = _mm512_set1_ps(1.428606765330187e-6);
+    let one = _mm512_set1_ps(1.0);
+    let c2 = _mm512_set1_ps(0.5);
+    let c3 = _mm512_set1_ps(1.6666666e-1);
+    let c4 = _mm512_set1_ps(4.1666666e-2);
+    let c5 = _mm512_set1_ps(8.3333333e-3);
+    let lo = _mm512_set1_ps(-150.0);
+    let hi = _mm512_set1_ps(150.0);
+    let mut i = 0;
+    while i + 16 <= n {
+        let g = _mm512_loadu_ps(gate.as_ptr().add(i));
+        let u = _mm512_loadu_ps(up.as_ptr().add(i));
+        let t = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), g), hi), lo);
+        let k = _mm512_roundscale_ps::<0>(_mm512_mul_ps(t, log2e));
+        let r = _mm512_sub_ps(
+            _mm512_sub_ps(t, _mm512_mul_ps(k, ln2hi)),
+            _mm512_mul_ps(k, ln2lo),
+        );
+        let mut poly = _mm512_fmadd_ps(c5, r, c4);
+        poly = _mm512_fmadd_ps(poly, r, c3);
+        poly = _mm512_fmadd_ps(poly, r, c2);
+        poly = _mm512_fmadd_ps(poly, r, one);
+        poly = _mm512_fmadd_ps(poly, r, one);
+        let e = _mm512_scalef_ps(poly, k);
+        let s = _mm512_div_ps(one, _mm512_add_ps(one, e));
+        _mm512_storeu_ps(
+            out.as_mut_ptr().add(i),
+            _mm512_mul_ps(_mm512_mul_ps(g, s), u),
+        );
+        i += 16;
+    }
+    while i < n {
+        out[i] = silu(gate[i]) * up[i];
+        i += 1;
+    }
+}
+
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -2068,11 +2145,30 @@ mod tests {
     }
 
     #[test]
+    fn silu_mul_agrees_with_the_scalar_formula() {
+        let gate: Vec<f32> = (0..1027).map(|i| (i as f32 - 500.0) / 37.0).collect();
+        let up: Vec<f32> = (0..1027).map(|i| ((i % 19) as f32 - 9.0) / 4.0).collect();
+        let mut out = vec![0f32; gate.len()];
+        silu_mul_in_place(&gate, &up, &mut out);
+        for i in 0..gate.len() {
+            let want = silu(gate[i]) * up[i];
+            let tol = 1e-5 * up[i].abs().max(1.0);
+            assert!((out[i] - want).abs() < tol, "i{i}: {want} vs {}", out[i]);
+        }
+    }
+
+    #[test]
     fn silu_matches_formula() {
         assert!((silu(0.0) - 0.0).abs() < 1e-6);
         assert!((silu(1.0) - 0.7310586).abs() < 1e-4);
     }
 }
+
+/// Microseconds the last integer prefill spent quantising activations and in attention.
+pub static SPLIT_US: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
 
 thread_local! {
     /// Nanoseconds inside the batched GEMM calls of the current thread, for the prefill breakdown.
@@ -2223,6 +2319,7 @@ impl Model {
         let mut k = Vec::new();
         let mut v = Vec::new();
         let mut attn = vec![0f32; n * q_dim];
+        let (mut t_quant, mut t_attn) = (0f64, 0f64);
         let mut gate = Vec::new();
         let mut up = Vec::new();
         for (li, layer) in self.layers.iter().enumerate() {
@@ -2232,7 +2329,9 @@ impl Model {
             for b in 0..n {
                 rmsnorm_in_place(&mut h[b * embd..b * embd + embd], &layer.attn_norm, c.eps);
             }
+            let tq = std::time::Instant::now();
             quant_all(&h, embd, &mut acts, &mut wide);
+            t_quant += tq.elapsed().as_secs_f64();
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
 
             let run_into = |m: &Mat,
@@ -2241,8 +2340,11 @@ impl Model {
                             act: &[ActQ8],
                             out: &mut Vec<f32>| {
                 let rows = m.rows();
-                out.clear();
-                out.resize(pad * rows, 0.0);
+                // No `clear` and no zero fill: every row of the buffer is written below, so the
+                // memset was 300 MB of work per pass that nobody read.
+                if out.len() != pad * rows {
+                    out.resize(pad * rows, 0.0);
+                }
                 let t0 = std::time::Instant::now();
                 match rep {
                     Some(r) => unsafe {
@@ -2306,6 +2408,7 @@ impl Model {
             let qr = layer.wq.rows();
             // The head sums accumulate into the buffer, so it starts from zero for every layer.
             attn.fill(0f32);
+            let ta = std::time::Instant::now();
             // The token range is split across threads: a token only reads cache positions up to its
             // own, which are all written by now, so the ranges never touch a value being written and
             // the whole block needs no unsafe and no shared scratch.
@@ -2363,7 +2466,10 @@ impl Model {
                 }
             });
 
+            t_attn += ta.elapsed().as_secs_f64();
+            let tq = std::time::Instant::now();
             quant_all(&attn, q_dim, &mut acts, &mut wide);
+            t_quant += tq.elapsed().as_secs_f64();
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
             run_into(&layer.wo, w.wo.as_ref(), &views, &acts, &mut scratch);
             for b in 0..n {
@@ -2381,13 +2487,14 @@ impl Model {
             run_into(&layer.gate, w.gate.as_ref(), &views, &acts, &mut gate);
             run_into(&layer.up, w.up.as_ref(), &views, &acts, &mut up);
             let hidden = layer.gate.rows();
-            scratch.clear();
-            scratch.resize(n * hidden, 0.0);
-            for b in 0..n {
-                for i in 0..hidden {
-                    scratch[b * hidden + i] = silu(gate[b * hidden + i]) * up[b * hidden + i];
-                }
+            if scratch.len() != n * hidden {
+                scratch.resize(n * hidden, 0.0);
             }
+            silu_mul_in_place(
+                &gate[..n * hidden],
+                &up[..n * hidden],
+                &mut scratch[..n * hidden],
+            );
             quant_all(&scratch, hidden, &mut acts, &mut wide);
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
             run_into(&layer.down, w.down.as_ref(), &views, &acts, &mut gate);
@@ -2400,7 +2507,78 @@ impl Model {
         kv.len = start + n;
 
         let xf = rmsnorm(&x[(n - 1) * embd..n * embd], &self.out_norm, c.eps);
+        SPLIT_US[0].store((t_quant * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        SPLIT_US[1].store((t_attn * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         let last = quantize(&xf);
         Ok(self.tok_embd.gemv(&last))
+    }
+}
+
+/// Eight scores, sixteen values per instruction.
+///
+/// The AVX2 version converts eight halves per load; this one converts sixteen and holds eight full
+/// width accumulators, which halves the instruction count per value. With 128 wide heads the inner
+/// loop is eight iterations instead of sixteen.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn dot8_f16_avx512(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm512_setzero_ps(); 8];
+    let mut i = 0;
+    while i + 16 <= n {
+        let qv = _mm512_loadu_ps(q.as_ptr().add(i));
+        for (lane, a) in acc.iter_mut().enumerate() {
+            let src = k.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            *a = _mm512_fmadd_ps(qv, kv, *a);
+        }
+        i += 16;
+    }
+    let mut out = [0f32; 8];
+    for (lane, a) in acc.iter().enumerate() {
+        out[lane] = _mm512_reduce_add_ps(*a);
+    }
+    while i < n {
+        for (lane, o) in out.iter_mut().enumerate() {
+            let src = (base + lane) * stride + i;
+            *o += q[i] * f16_to_f32_scalar(k[src]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The same widening for the weighted sum over the cache.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn axpy8_f16_avx512(
+    out: &mut [f32],
+    w: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut wv = [_mm512_setzero_ps(); 8];
+    for (lane, x) in wv.iter_mut().enumerate() {
+        *x = _mm512_set1_ps(w[lane]);
+    }
+    let mut i = 0;
+    while i + 16 <= n {
+        let mut acc = _mm512_loadu_ps(out.as_ptr().add(i));
+        for (lane, wt) in wv.iter().enumerate() {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            acc = _mm512_fmadd_ps(*wt, kv, acc);
+        }
+        _mm512_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 16;
+    }
+    while i < n {
+        for (lane, wt) in w.iter().enumerate() {
+            out[i] += wt * f16_to_f32_scalar(v[(base + lane) * stride + i]);
+        }
+        i += 1;
     }
 }

@@ -128,8 +128,10 @@ fn main() {
         let g = llm_core::model::GEMM_NS.with(|c| c.get()) as f64 / 1e6;
         let sp = llm_core::gemm_i8::SPAWNED.swap(0, std::sync::atomic::Ordering::Relaxed);
         println!(
-            "pass {i}: {dt:.1} ms, {:.1} tok/s, gemm {g:.0} ms, {sp} spawns, {threads} threads",
-            n as f64 / (dt / 1000.0)
+            "pass {i}: {dt:.1} ms, {:.1} tok/s, gemm {g:.0} ms, {sp} spawns, {threads} threads, quant {q:.0} ms, attn {a:.0} ms",
+            n as f64 / (dt / 1000.0),
+            q = llm_core::model::SPLIT_US[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
+            a = llm_core::model::SPLIT_US[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
         );
     }
     let mut sorted = ms.clone();
