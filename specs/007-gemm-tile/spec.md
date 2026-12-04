@@ -1,0 +1,93 @@
+# 007: a weight tile that serves many activations
+
+Status: open. Written 2026-12-04, after spec 005 closed with "row blocking does not help".
+
+## Why this spec exists
+
+Spec 006 left the prompt pass at 315,7 tok/s and llama.cpp at 533,3 on the same box, same model,
+same 25 token prompt. Spec 005 tried to close that with four row blocking and falsified itself with
+a measurement: the batched kernel already streams a 37,7 MB matrix at 37,5 GB/s against a machine
+ceiling of 31-35 GB/s, so more rows in flight cannot be the answer.
+
+The arithmetic says what the answer is. The engine moves 400 MB of weights per **four** tokens.
+llama.cpp cannot do that and finish in 162 ms; it must hold a weight tile in cache and push many
+activations through it before the tile leaves. Every activation that joins a pass divides the weight
+traffic by one more factor.
+
+That, and nothing smaller, is the item. Two supporting facts, both measured here:
+
+* Widening the group from four to eight activations without changing the kernel made prefill
+  **slower** (181,0 against 302,4 tok/s) because the arm unpacks the block once per activation. A
+  tile is only worth it when the unpack is shared, which means a new kernel, not a new loop bound.
+* The prompt pass still spends 22,5 ms of 78,2 ms outside any kernel. Whatever the tile gains, it
+  also has to stop paying that.
+
+## Requirements
+
+**FR-001.** One unpack of a Q4_K or Q6_K block feeds at least eight activations and at least two
+weight rows in a single pass, with the accumulators held in registers rather than in memory. The
+kernel states its register budget and the probe that proved it.
+
+**FR-002.** The tiled path is bit-identical to the row path on the same input, element by element,
+on real shapes: 1024x1024, 3072x1024, 256x1024 and 151936x1024, at one, two and three workers. Where
+the arithmetic cannot be kept identical, the difference is measured and reported, and that is a
+decision, not a footnote.
+
+**FR-003.** Weights are repacked at load time only if the kernel needs a layout it cannot read in
+place; the repack reports bytes moved, milliseconds spent and peak memory, and the cost is paid back
+by prefill within the same run.
+
+**FR-004.** The engine chooses the path, not the caller. A format or a build the tile does not cover
+falls back to the row path, and everything that works today keeps working.
+
+**FR-005.** Decode does not regress: 32 generated tokens at four workers stay within 3% of the
+135,1 tok/s measured today, because the tile must not touch the single token path.
+
+**FR-006.** The prompt pass reports its own time and the comparison against llama.cpp's 533 tok/s is
+printed as an OPEN line in the production gate, never as a pass.
+
+## Acceptance
+
+Prefill of the 129 token prompt at four threads, best of five, box idle (load average under 0,5):
+480 ms today, target **260 ms**, with the parity and decode gates above green. A target that needs
+every remaining idea at once is the mistake spec 004 made with 200.
+
+## Out of scope
+
+* Multi-request batching, continuous batching, server mode.
+* GPU or non-x86 kernels. The tile can be written scalar-portable later; the first version is x86.
+* Training, model conversion, changes to the GGUF file on disk.
+
+## What would make this spec fail
+
+If a tile probe shows the kernel is already at the memory ceiling for one row, and widening to eight
+activations does not change bytes read per token, then the traffic is not where it looks and the gap
+is elsewhere. The probe runs before the kernel is written, and its number decides.
+
+## Task 1 result: the probe says the kernel is not DRAM bound
+
+`LLM_RS_PHASE=1`, three runs, 25 token prompt, four workers:
+
+```
+matmul 48,1 / 88,4 / 90,5 ms      bytes 4829 MB      large matrix rate 59,9 to 81,1 GB/s
+prefill 91,3 / 135,7 / 134,8 ms   mm_batch 23,0 to 25,0 ms
+```
+
+The logical rate is 53 to 100 GB/s against a DRAM ceiling measured at 27,4 to 31,7 GB/s. The kernel
+therefore serves most of its reads from cache, and the prompt pass is **not** bandwidth bound at four
+activations. That is the same thing the eight-wide experiment showed from the other side: halving the
+weight reads per token made prefill slower, because the arm unpacks the block once per activation and
+the unpack, not the memory, is what the time goes into.
+
+Consequences, recorded now so task 2 starts from the right place:
+
+* FR-003 (repack at load time) is **not** required. The kernel reads the existing row-major blocks
+  and the win comes from sharing an unpack it already does, so no second layout and no load cost.
+* The tile must be a kernel that unpacks one block and applies it to at least eight activations,
+  which is the shape `row4_avx2` had before spec 006 deleted it. Task 2 is that kernel with eight
+  accumulators, not a repack plus a GEMM.
+* The 22,5 ms outside the kernels stays on the list: `mm_batch` is 23 to 25 ms while `matmul` is 48
+  to 90 ms in the same runs, so the pool and the widening carry most of what is left.
+
+The acceptance target stays at 260 ms, but the expected path is now "share the unpack across eight
+activations" rather than "move fewer bytes from DRAM".
