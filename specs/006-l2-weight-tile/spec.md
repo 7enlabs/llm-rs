@@ -469,3 +469,32 @@ moving the scale into the multiply would change results.
 
 So the two remaining levers for prefill are structural, not instruction selection: fuse the Q4_K and
 Q6_K jobs of one layer into a single dispatch, or find a machine quiet enough to measure the change.
+
+## OPEN DEFECT: the parallel path returns wrong numbers
+
+Found 2026-12-04, and it invalidates every multi-thread performance number in this file until it is
+fixed. Same binary, greedy sampling, one prompt:
+
+```
+threads=1  "The capital of France is" -> Paris
+threads=2  "The capital of France is" -> All
+```
+
+Longer generations at two or three threads produce loops (`Gaines Gaines Gaines`) and replacement
+characters; one thread produces coherent text. Bisected with a worktree at `7789bb6`, before any of
+the Q6 batch work: **the defect is older than this file's Q6 section**.
+
+What is already ruled out:
+
+- The kernels are not the problem. `row4`/`row4_avx512` match `row_scalar` in the parity test, and
+  the pool tests `pool_matches_single_thread` (Q8) and `pool_matches_single_thread_q4k_v2` (Q4_K)
+  both pass with `Pool::new(2)` across 200 to 300 rows.
+- The scheduler touches only three call sites: `gemv_group` on q/k/v, `gemv_group` on gate/up, and
+  `gemm_batch` on the projection. Nothing else in the model runs in parallel.
+
+So the defect sits between a pool that passes its own tests and a model that does not. The next
+step is a test that drives `gemv_group` with three real matrices and compares all three outputs
+against single-threaded `gemv`, then the same for `gemm_batch`, then the layer.
+
+Until that is green, treat thread counts above one as unverified, and do not repeat the thread
+scaling table above as evidence of anything.
