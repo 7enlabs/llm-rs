@@ -1274,7 +1274,12 @@ mod group_tests {
                 .zip(b.iter())
                 .map(|(x, y)| (x - y).abs())
                 .fold(0f32, f32::max);
-            assert!(d < 0.5, "row {i}: {d} apart, first {:.6} against {:.6}", a[0], b[0]);
+            assert!(
+                d < 0.5,
+                "row {i}: {d} apart, first {:.6} against {:.6}",
+                a[0],
+                b[0]
+            );
         }
     }
 

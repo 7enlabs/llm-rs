@@ -1563,11 +1563,12 @@ impl Model {
     fn pipe_begin(&self, pool: &Pool, group: u8, m: &Mat, acts: &[ActQ8]) {
         let wide: Vec<crate::q4k_v2::ActQ8K> = acts.iter().map(crate::q4k_v2::requantize).collect();
         for sub in wide.chunks(4) {
-            if !pool.gemm_batch_begin(group, m, sub)
-                && std::env::var("LLM_RS_PIPE_DEBUG").is_ok()
-            {
-                eprintln!("pipe: a matmul of this type cannot be batched ({m:?})");
-            }
+            // A mat the pool cannot batch would silently shorten the row list and misalign every
+            // stage after it, so the pipeline only runs where this holds.
+            assert!(
+                pool.gemm_batch_begin(group, m, sub),
+                "the pipeline assumes every matmul can be batched"
+            );
         }
     }
 
@@ -1583,16 +1584,6 @@ impl Model {
                     st.x.iter()
                         .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, eps)))
                         .collect();
-                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() {
-                    eprintln!(
-                        "pipe d0: n {} x0 {:.4} {:.4} act_d {:.6} pool {}",
-                        st.n,
-                        st.x[0][0],
-                        st.x[0][1],
-                        st.acts[0].d[0],
-                        pool.size()
-                    );
-                }
                 self.pipe_begin(pool, group, &layer.wq, &st.acts);
                 self.pipe_begin(pool, group, &layer.wk, &st.acts);
                 self.pipe_begin(pool, group, &layer.wv, &st.acts);
@@ -1684,25 +1675,9 @@ impl Model {
                     st.attn.push(attn);
                 }
                 st.attn_acts = st.attn.iter().map(|a| quantize(a)).collect();
-                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() && li == 0 {
-                    eprintln!(
-                        "pipe k0: q {} {} k {} {} v {} {} attn {:?}",
-                        st.qs.len(),
-                        st.qs[0][0],
-                        st.ks.len(),
-                        st.ks[0][0],
-                        st.vs.len(),
-                        st.vs[0][0],
-                        st.attn[0].iter().take(2).collect::<Vec<_>>()
-                    );
-                }
             }
             1 => {
                 st.aos = out.into_iter().collect();
-                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() && li == 0 {
-                    let s: f32 = st.aos[0].iter().take(4).map(|v| *v).sum();
-                    eprintln!("pipe k1: aos {} first4 {:.6} x0 {:.6}", st.aos.len(), s, st.x[0][0]);
-                }
                 for b in 0..st.n {
                     for i in 0..c.n_embd {
                         st.x[b][i] += st.aos[b][i];
@@ -1725,10 +1700,6 @@ impl Model {
             }
             _ => {
                 st.downs = out.into_iter().collect();
-                if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() && li == 0 {
-                    let s: f32 = st.downs[0].iter().take(4).map(|v| *v).sum();
-                    eprintln!("pipe k3: down {} first4 {:.6} x0 {:.6}", st.downs.len(), s, st.x[0][0]);
-                }
                 for b in 0..st.n {
                     for i in 0..c.n_embd {
                         st.x[b][i] += st.downs[b][i];
@@ -1814,15 +1785,6 @@ impl Model {
             }
         }
         pool.set_group(0);
-        if std::env::var("LLM_RS_PIPE_DEBUG").is_ok() {
-            let s: f32 = logits.iter().take(5).map(|v| *v).sum();
-            eprintln!(
-                "pipe: logits {} first5 {:.4} last x {:.4}",
-                logits.len(),
-                s,
-                logits.last().copied().unwrap_or(-1.0)
-            );
-        }
         Ok(logits)
     }
 
