@@ -98,13 +98,15 @@ fn pool_matches_single_thread_q6k_v2() {
 // Four activations through one batched dispatch, which is what prefill uses. The split is by rows,
 // so a chunk boundary that is not a multiple of four is the interesting case.
 #[cfg(target_arch = "x86_64")]
-#[ignore = "batched Q6 is off: thread dependent output, see specs/006"]
+#[ignore = "batched Q6 is off: one row of one activation comes back as 0.0, see specs/006"]
 #[test]
 fn gemm_batch_matches_four_gemv_calls() {
     use crate::dequant::Q6_K_SIZE;
     let nact_marker = ();
     for (rows, cols, workers, nact) in [
-        (4096usize, 512usize, 2usize, 4usize),
+        (3072usize, 1024usize, 2usize, 4usize),
+        (3072, 256, 3, 4),
+        (4096, 512, 2, 4),
         (8192, 1024, 3, 2),
         (151936, 256, 3, 3),
     ] {
