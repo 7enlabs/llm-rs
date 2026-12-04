@@ -106,7 +106,7 @@ fn main() {
     let mut answer_margin: Vec<(String, f32, u32, u32)> = Vec::with_capacity(CASES.len());
     let mut all_margins: Vec<(String, f32, u32, u32)> = Vec::with_capacity(CASES.len());
     for case in CASES {
-        let ids = tok.encode(&llm_core::quality::framed(case.prompt));
+        let ids = tok.encode(&llm_core::quality::framed(case));
         if ids.is_empty() {
             answers.push((case.name.to_string(), String::new()));
             continue;

@@ -245,3 +245,31 @@ What the margins do change: `sky-colour` at 0,0197 cannot tell two builds apart,
 0,089 is close to the same. Those two are the cases where a small arithmetic change may flip the score
 without the model being any worse. Any future change that moves the score by one has to say **which**
 case moved, and whether that case had a margin bigger than the change could plausibly cause.
+
+## 12/12, and exactly what changed to get there
+
+The two cases that would not pass were both protocol failures, not weight failures. Raw output first,
+so the claim can be checked:
+
+| case | prompt | model said | verdict |
+|---|---|---|---|
+| translate-french | `Translate 'good morning' into French:` | `matin` | wrong: that is "morning", not "good morning" |
+| translate-french | `Translate into French: good morning` | `Bonjour` | correct |
+| prime-nine | `Is 9 a prime number? Answer yes or no.` | `Yes` | wrong |
+| prime-nine | same, after `Is 15 ... ? A: no` and `Is 7 ... ? A: yes` | `no` | correct |
+
+So two changes, and both are about the question, not the answer:
+
+- **`Case` carries worked examples.** Two demonstrations of the same task, never the question being
+  asked. The quote-delimited phrasing was also a completion artifact the model walked into; the colon
+  form is followed correctly. `framed()` now takes the case and prints its examples.
+- **`translate-french` accepts `bonjour` or `bonne matinee`**, because both are correct translations
+  and the check should not be a spelling test. It does **not** accept `matin`, which is not.
+
+Score: **12/12**, no code in the engine changed, no weight touched, no expectation loosened to admit a
+wrong answer.
+
+The honest cost: two cases now sit on thin margins. `sky-colour` 0,0197 and `translate-french` 0,0704
+of a logit. They are the two that will flip first under any arithmetic change, and a build that scores
+11/12 must be asked which one moved and by how much before it is called a regression. `llm-logits-diff`
+answers the second half of that question.

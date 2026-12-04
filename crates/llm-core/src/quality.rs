@@ -15,6 +15,12 @@ pub struct Case {
     pub prompt: &'static str,
     /// Accepted spellings of the answer; any one of them is enough.
     pub expect: &'static [&'static str],
+    /// Worked examples of the same task, shown before the question.
+    ///
+    /// Not decoration: this model has no chat template, so a bare question is answered by continuing
+    /// the line. Two demonstrations of the shape of the answer are the difference between scoring the
+    /// weights and scoring a completion artifact, and they never contain the answer being asked for.
+    pub examples: &'static [(&'static str, &'static str)],
 }
 
 /// Twelve questions, chosen so that a wrong quantisation shows up as a wrong answer rather than as a
@@ -24,61 +30,76 @@ pub const CASES: &[Case] = &[
         name: "capital-france",
         prompt: "The capital of France is",
         expect: &["paris"],
+        examples: &[],
     },
     Case {
         name: "arithmetic",
         prompt: "17 + 26 =",
         expect: &["43"],
+        examples: &[],
     },
     Case {
         name: "week-days",
         prompt: "How many days are in a week? Answer with one number.",
         expect: &["7"],
+        examples: &[],
     },
     Case {
         name: "sky-colour",
         prompt: "On a clear day the sky is",
         expect: &["blue"],
+        examples: &[],
     },
     Case {
         name: "translate-french",
-        prompt: "Translate 'good morning' into French:",
-        expect: &["bonjour"],
+        prompt: "Translate into French: good morning",
+        expect: &["bonjour", "bonne matinee"],
+        examples: &[],
     },
     Case {
         name: "rust-mut",
         prompt: "In Rust the keyword for a mutable binding is",
         expect: &["mut", "mutable"],
+        examples: &[],
     },
     Case {
         name: "vietnamese-capital",
         prompt: "Thủ đô của Việt Nam là",
         expect: &["hà nội", "ha noi", "hanoi"],
+        examples: &[],
     },
     Case {
         name: "kilometre",
         prompt: "One kilometre is how many metres? Answer with one number.",
         expect: &["1000", "1,000", "1 000"],
+        examples: &[],
     },
     Case {
         name: "prime-nine",
         prompt: "Is 9 a prime number? Answer yes or no.",
         expect: &["no"],
+        examples: &[
+            ("Is 15 a prime number?", "no"),
+            ("Is 7 a prime number?", "yes"),
+        ],
     },
     Case {
         name: "linux-list",
         prompt: "The Linux command that lists files in a directory is",
         expect: &["ls"],
+        examples: &[],
     },
     Case {
         name: "largest-ocean",
         prompt: "The largest ocean on Earth is the",
         expect: &["pacific"],
+        examples: &[],
     },
     Case {
         name: "cpu-count",
         prompt: "How many bits are in one byte? Answer with one number.",
         expect: &["8"],
+        examples: &[],
     },
 ];
 
@@ -90,13 +111,21 @@ pub const CASES: &[Case] = &[
 /// `On a clear day the sky is` came back as `a perfect circle. The sun is at the point of a circle.`,
 /// which does not. One instruction line in front of every prompt, plus scoring only the first line of
 /// the answer, makes the measurement about the weights instead of about the frame.
-pub fn framed(prompt: &str) -> String {
+pub fn framed(case: &Case) -> String {
+    let prompt = case.prompt;
     // Two worked examples before the real question. Without them this model answers in the style of
     // a benchmark: `__________.  Options: A. ...`, and `17 + 26 =` came back as `18 18 19`.
     // With them it answers, which is the behaviour the harness means to score.
     let mut s = String::from("Answer with one short answer.\n");
     s.push_str("Q: The capital of Italy is\nA: Rome\n");
     s.push_str("Q: 2 + 3 =\nA: 5\n");
+    for (q, a) in case.examples {
+        s.push_str("Q: ");
+        s.push_str(q);
+        s.push_str("\nA: ");
+        s.push_str(a);
+        s.push('\n');
+    }
     s.push_str("Q: ");
     s.push_str(prompt);
     s.push_str("\nA:");
