@@ -1387,11 +1387,12 @@ impl Model {
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
                     .collect();
-                let mut shared =
-                    self.mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, pool);
-                let vs = shared.pop().unwrap();
-                let mut ks = shared.pop().unwrap();
-                let mut qs = shared.pop().unwrap();
+                let mut shared = self
+                    .mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, pool)
+                    .into_iter();
+                let mut qs = shared.next().unwrap_or_default();
+                let mut ks = shared.next().unwrap_or_default();
+                let vs = shared.next().unwrap_or_default();
 
                 let mut attns = Vec::with_capacity(n);
                 for b in 0..n {
@@ -1470,9 +1471,11 @@ impl Model {
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
                     .collect();
-                let mut shared2 = self.mm_batch_shared(&[&layer.gate, &layer.up], &acts2, pool);
-                let ups = shared2.pop().unwrap();
-                let gates = shared2.pop().unwrap();
+                let mut shared2 = self
+                    .mm_batch_shared(&[&layer.gate, &layer.up], &acts2, pool)
+                    .into_iter();
+                let gates = shared2.next().unwrap_or_default();
+                let ups = shared2.next().unwrap_or_default();
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
                 for b in 0..n {
                     let act: Vec<f32> = gates[b]
