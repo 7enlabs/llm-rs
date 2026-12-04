@@ -424,3 +424,21 @@ four-thread numbers on it understate what the kernel does elsewhere.
 
 Which means the next prefill step has to be measured on a quiet machine, or on a per-thread basis
 (instructions retired, not wall clock), otherwise the effect of the change is smaller than the noise.
+
+### Why the worker-count policy is not being changed on this box
+
+The obvious reading of the thread table (three threads fastest) says `auto_workers` should stop
+retreating to one worker below eight cores. Two windows of measurement say otherwise:
+
+| window | setting | 25 token prefill |
+|---|---|---|
+| A | `LLM_RS_THREADS=3` | 336.6 tok/s median of seven |
+| B | default after the change, which is three workers | 105-110 tok/s, seven runs, none above 110 |
+
+Same binary, same model, same prompt, minutes apart. A three-fold swing between windows is not a
+policy effect, it is the sandbox: the box is shared, and its neighbours move. The change was reverted
+and the conservative policy stands: below eight logical cores, one worker.
+
+Recorded so the next person does not read the thread table alone and lower the threshold on evidence
+that cannot carry it. The question needs a quiet machine or an instruction-count measure, which is
+the same conclusion as the section above.
