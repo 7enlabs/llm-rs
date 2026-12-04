@@ -58,9 +58,9 @@ fn pool_group_matches_single_thread() {
 /// Q6_K through the pool at projection size, against the single threaded kernel. The real
 /// matrices are the size of a vocabulary, not of a unit test.
 // Q6_K has no portable path yet: the pool asserts "x86 only job on a portable build", so this
-    // comparison cannot run on the macOS arm64 runner.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
+// comparison cannot run on the macOS arm64 runner.
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn pool_matches_single_thread_q6k_v2() {
     use crate::dequant::Q6_K_SIZE;
     let cols = 512;
