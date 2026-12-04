@@ -1383,10 +1383,15 @@ impl Model {
             let mut head_buf = vec![0f32; hd];
 
             for (li, layer) in self.layers.iter().enumerate() {
+                // The half of the prompt pass that is not a kernel: rmsnorm, quantize and the
+                // allocation of the result. Measured separately so "outside the kernels" is a
+                // number with a name, not a remainder.
+                let t_nq = std::time::Instant::now();
                 let acts: Vec<ActQ8> = x
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
                     .collect();
+                phase::add(&phase::NORM_QUANT, t_nq.elapsed().as_nanos());
                 let mut shared = self
                     .mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, pool)
                     .into_iter();
@@ -1467,10 +1472,12 @@ impl Model {
                     }
                 }
 
+                let t_nq2 = std::time::Instant::now();
                 let acts2: Vec<ActQ8> = x
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
                     .collect();
+                phase::add(&phase::NORM_QUANT, t_nq2.elapsed().as_nanos());
                 let mut shared2 = self
                     .mm_batch_shared(&[&layer.gate, &layer.up], &acts2, pool)
                     .into_iter();

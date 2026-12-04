@@ -758,3 +758,29 @@ Widening only pays off with a kernel that unpacks a block once and applies it to
 which is what `row4_avx2` used to do and what llama.cpp's repack layout does for 4x8 and 8x8 tiles.
 That is the real content of the blocked GEMM item, and it is a kernel plus a second weight layout,
 not a loop bound.
+
+## Naming the remainder: norm+quant is 1,8 ms, and the rest is not 22,5
+
+Timed the two rmsnorm+quantize sites in `prefill_inner` and dumped three runs of the 25 token prompt:
+
+```
+prefill 83,5 / 111,4 / 116,7 ms
+mm_batch 22,2 / 28,2 / 29,8      attention 0,9 / 0,9 / 0,9      norm+quant 1,6 / 1,7 / 1,8
+matmul 12,7 / 31,8 / 14,8 (calls 254)     bytes 646 MB
+```
+
+Two things fall out, and the second one invalidates an earlier note in this file:
+
+1. rmsnorm and quantize together are **1,8 ms**, not a meaningful share of the prompt pass. Fusing
+   them was worth checking and is now answered: not worth it.
+2. With the batched path counted separately, `matmul` only records the non-batched calls (254 of
+   them, 646 MB), while the batched dispatch lands in `mm_batch` (22 ms). That leaves roughly **58 ms
+   of an 83,5 ms pass with no name**: elementwise work (rope, silu*mul, residual adds), the
+   allocation of `x`, `qs`, `ks`, `vs`, `attns` per layer per chunk, and the pool round trip.
+
+The earlier line in spec 004 that "22,5 ms sits outside the kernels" was arithmetic from three
+buckets that did not add up to the whole. The remainder is larger, and it is the largest single item
+in the prompt pass now that no kernel width helps.
+
+Next: split that 58 ms with four counters of its own (rope, elementwise, allocation, pool wait) before
+touching any code. Anything else is guessing at which of the four it is.
