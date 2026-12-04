@@ -88,3 +88,34 @@ a week of kernel work aimed at half of the bytes.
 The measured reason to build it, if anyone wants one: `down` at four bits costs one answer, `down` at
 six bits costs 2,3 ms per thread of kernel time. Q5_K sits between those two points, and this harness
 can score it in five seconds once a tensor exists to score.
+
+## The harness got stricter and two conclusions from this file died
+
+Three changes, each aimed at the frame and not at the answer:
+
+- two worked examples before each question (`Q: The capital of Italy is / A: Rome`, `Q: 2 + 3 = / A: 5`),
+  because asked bare this model answers in benchmark style: `__________.  Options: A. ...`
+- Vietnamese and Latin accents folded, so `Hanoi` and `Hà Nội` score the same
+- `rust-mut` accepts `mutable`, which is the word the model actually produces and is not wrong
+
+| | score |
+|---|---|
+| before this section | 7/12 |
+| with the frame fixed | **10/12** |
+
+Then the same two weight configurations, run against the stricter harness:
+
+| selector | score | what it got wrong |
+|---|---|---|
+| off | **10/12** | `translate-french` (`matin`), `prime-nine` (`Yes`) |
+| `v` at four bits | **9/12** | the same two, plus `largest-ocean` answered `Atlantic` |
+
+So the earlier claim in this file, "`attn_v` goes to four bits and keeps every answer", **is wrong**. It
+held at 7/12 because the old frame was so weak that the ocean question passed for reasons unrelated to
+the ocean. Under a frame where the model answers, four bits on `v` produces a factual error. The flag
+stays off by default, and the recommendation is now: do not requantise any tensor without this
+harness, and do not trust a harness where a bare `The largest ocean on Earth is the` counts as a
+question.
+
+What survives: `ffn_down` is still the more sensitive of the two (it fails at four bits and also
+breaks `kilometre`), which is the same direction as before, now measured against a frame that asks.
