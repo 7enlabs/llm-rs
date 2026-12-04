@@ -267,3 +267,19 @@ fn requantize_does_not_move_the_dot() {
     eprintln!("REQ worst relative error vs f32 dot: {worst:.6}");
     assert!(worst < 0.15, "requantize moved the dot by {worst}");
 }
+
+// The device list is what a tok/s number is measured against, so it has to name a level this build
+// actually dispatches to.
+#[test]
+fn devices_report_a_level_the_dispatch_uses() {
+    let d = crate::pool::devices();
+    assert_eq!(d.len(), 1, "only the CPU is wired up");
+    assert_eq!(d[0].name, "cpu");
+    assert!(d[0].workers >= 1);
+    let want = crate::pool::simd_level();
+    assert!(
+        ["avx512", "avx2", "scalar", "neon", "simd128"].contains(&want),
+        "unexpected level {want}"
+    );
+    assert_eq!(d[0].simd, want);
+}
