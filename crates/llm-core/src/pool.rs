@@ -530,6 +530,7 @@ impl Pool {
             // Q6_K goes through the same row split as Q4_K: the kernel unpacks a block once for four
             // activations, but the rows still have to be shared, because the vocabulary projection
             // alone is 151936 rows and running it on one thread costs ten times what it saves.
+            #[cfg(target_arch = "x86_64")]
             if let Mat::Q6KV2(pack) = m {
                 let rows = pack.rows;
                 let bpr = pack.blocks_per_row();

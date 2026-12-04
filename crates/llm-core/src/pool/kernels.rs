@@ -36,6 +36,9 @@ pub(super) unsafe fn run_items(job: &Job) {
                 }
             }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        Kind::Q6KV2x4 { .. } => unreachable!("x86 only job on a portable build"),
+        #[cfg(target_arch = "x86_64")]
         Kind::Q6KV2x4 { ql, qh, si, d } => {
             let views = &job.views[..job.n];
             let mut aq = [std::ptr::null(); 4];
