@@ -14,7 +14,7 @@
 //! sequence counter for a short while before parking, and the caller spins on a completion
 //! counter instead of blocking on a channel.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::dequant::QK8_0;
 use crate::model::Mat;
@@ -81,6 +81,10 @@ enum Kind {
 }
 
 struct Job {
+    /// Which wait this job belongs to. A prompt pass wants two things in flight: the matmuls of the
+    /// chunk being worked on and the matmuls of the chunk behind it, and the caller must be able to
+    /// wait for the first without waiting for the second.
+    group: u8,
     kind: Kind,
     aq: *const i8,
     ad: *const f32,
@@ -131,13 +135,19 @@ fn effective_threads(requested: usize, cores: usize) -> usize {
     requested.max(1).min(ceiling)
 }
 
+/// How many separate waits can be outstanding at once. Two is all a prompt pass needs, four leaves
+/// room for a second caller-side stage without changing the type.
+const GROUPS: usize = 4;
+
 /// Spin rounds before a worker parks or the caller yields.
 const SPIN_ROUNDS: u32 = 20_000;
 
 pub struct Pool {
     slots: std::sync::Arc<Vec<std::sync::Arc<Slot>>>,
     handles: Vec<std::thread::Thread>,
-    pending: std::sync::Arc<AtomicUsize>,
+    pending: std::sync::Arc<Vec<AtomicUsize>>,
+    /// Which wait the next dispatch belongs to; see `set_group` and `wait_group`.
+    group: AtomicU8,
     stop: std::sync::Arc<AtomicBool>,
     poison: std::sync::Arc<AtomicBool>,
     /// Only the test hook writes it, and the worker reads it through its own clone, so nothing
@@ -261,7 +271,9 @@ impl Pool {
                 })
                 .collect(),
         );
-        let pending = std::sync::Arc::new(AtomicUsize::new(0));
+        let group = AtomicU8::new(0);
+        let pending =
+            std::sync::Arc::new((0..GROUPS).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         // A worker that panics never reports, and `finish` used to spin on `pending` forever:
         // one bad kernel turned a crash into a hang with no message. The worker now catches the
@@ -361,7 +373,9 @@ impl Pool {
                         poison.store(true, Ordering::Release);
                     }
                     // Reported even after a panic, or the caller waits forever.
-                    pending.fetch_sub(batch.len(), Ordering::Release);
+                    for job in &batch {
+                        pending[job.group as usize].fetch_sub(1, Ordering::Release);
+                    }
                 }
             });
             handles.push(h.thread().clone());
@@ -369,6 +383,7 @@ impl Pool {
         Pool {
             slots,
             handles,
+            group,
             pending,
             stop,
             poison,
@@ -381,7 +396,7 @@ impl Pool {
 
     /// Hand one job to worker `idx` and make sure it is awake.
     fn push(&self, idx: usize, job: Job) {
-        self.pending.fetch_add(1, Ordering::Release);
+        self.pending[job.group as usize].fetch_add(1, Ordering::Release);
         self.slots[idx].jobs.lock().unwrap().push_back(job);
         self.slots[idx].seq.fetch_add(1, Ordering::Release);
         self.handles[idx].unpark();
@@ -414,6 +429,7 @@ impl Pool {
         let mut out = vec![0f32; items * per_item];
         if items < 64 {
             let job = Job {
+                group: self.group.load(Ordering::Relaxed),
                 kind,
                 aq: act.q.as_ptr(),
                 ad: act.d.as_ptr(),
@@ -450,6 +466,7 @@ impl Pool {
             let end = (start + chunk).min(rows);
             if i + 1 < parts {
                 let job = Job {
+                    group: self.group.load(Ordering::Relaxed),
                     kind,
                     aq: act.q.as_ptr(),
                     ad: act.d.as_ptr(),
@@ -477,6 +494,7 @@ impl Pool {
             }
             // the caller computes its own range
             let job = Job {
+                group: self.group.load(Ordering::Relaxed),
                 kind,
                 aq: act.q.as_ptr(),
                 ad: act.d.as_ptr(),
@@ -517,8 +535,25 @@ impl Pool {
         if sent == 0 {
             return;
         }
+        self.wait_group(0);
+    }
+
+    /// Send the next dispatch to wait `g` instead of the default wait.
+    ///
+    /// A prompt pass can then keep two things in flight: the matmuls it is working on, and the
+    /// matmuls of the chunk behind it that are still running while the caller does attention. The
+    /// caller waits on the first group, and the buffer for the second is only touched when its own
+    /// group has been waited on.
+    pub fn set_group(&self, g: u8) {
+        self.group
+            .store(g.min((GROUPS - 1) as u8), Ordering::Relaxed);
+    }
+
+    /// Block until every job dispatched into group `g` has finished.
+    pub fn wait_group(&self, g: u8) {
+        let g = (g as usize).min(GROUPS - 1);
         let mut spins = 0u32;
-        while self.pending.load(Ordering::Acquire) != 0 {
+        while self.pending[g].load(Ordering::Acquire) != 0 {
             if spins < SPIN_ROUNDS {
                 std::hint::spin_loop();
                 spins += 1;
@@ -629,6 +664,7 @@ impl Pool {
                     }
                     let end = (start + chunk).min(rows);
                     let job = Job {
+                        group: self.group.load(Ordering::Relaxed),
                         kind: Kind::Q6KV2x4 {
                             ql: pack.ql.as_ptr(),
                             qh: pack.qh.as_ptr(),
@@ -706,6 +742,7 @@ impl Pool {
                 }
                 let end = (start + chunk).min(rows);
                 let job = Job {
+                    group: self.group.load(Ordering::Relaxed),
                     kind: Kind::Q4KV2x4 {
                         qs: pack.qs.as_ptr(),
                         sc: pack.sc.as_ptr(),
@@ -1050,6 +1087,63 @@ mod tests_workers;
 
 #[cfg(test)]
 mod tests_extra;
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use crate::quant::quantize;
+
+    fn weights(rows: usize, cols: usize) -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| ((i as f32) * 0.0011).sin())
+            .collect()
+    }
+
+    /// A dispatch sent to group 1 is waited on by `wait_group(1)` and produces the same numbers as a
+    /// single thread. This is the plumbing the two chunk pipeline needs; the speed it buys is a
+    /// separate claim that only a prompt pass can make.
+    #[test]
+    fn a_group_waits_for_its_own_jobs() {
+        let rows = 32;
+        let cols = 256;
+        let w = weights(rows, cols);
+        let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(&w, rows, cols));
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.05).cos()).collect();
+        let act = quantize(&x);
+        let pool = Pool::new(2);
+
+        let want = pool.gemv_mat(&mat, &act);
+        pool.set_group(1);
+        let got = pool.gemv_mat(&mat, &act);
+        pool.wait_group(1);
+        pool.set_group(0);
+
+        assert_eq!(want.len(), got.len());
+        for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "row {i}: group one said {b} and the default group said {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_group_is_zero_and_a_group_index_is_clamped() {
+        let pool = Pool::new(1);
+        pool.set_group(9);
+        let rows = 32;
+        let cols = 256;
+        let mat =
+            crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(&weights(rows, cols), rows, cols));
+        let act = quantize(&[0.5f32; 256]);
+        // Clamped into range, so this dispatch still completes and can be waited on.
+        let _ = pool.gemv_mat(&mat, &act);
+        pool.set_group((GROUPS - 1) as u8);
+        pool.wait_group((GROUPS - 1) as u8);
+        pool.set_group(0);
+        pool.wait_group(0);
+    }
+}
 
 #[cfg(test)]
 mod thread_tests {

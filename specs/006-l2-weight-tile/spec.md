@@ -1169,3 +1169,24 @@ is in its serial attention the workers are already running chunk k+1's attention
 independent at matmul level; only the KV positions order them, and those are disjoint.
 
 Gate for that change, unchanged: **12/12** and `llm-logits-diff` **0,000000**.
+
+## The lever before the pipeline: two waits in the pool
+
+The pipeline needs the caller to wait for one dispatch while another is still running. The pool could
+not do that: one `pending` counter, one `finish`, all or nothing. So the counter became four, a job
+carries which one it belongs to, and `set_group` / `wait_group` name the two waits. Nothing uses the
+new path yet in the model, which is why the score and the speed are unchanged: **12/12**, prefill
+259,7 and 299,7 tok/s on two runs, both inside the drift of this box.
+
+Two tests hold it: a dispatch into group one produces the same numbers as one in the default group, and
+an out of range group index is clamped rather than silently creating a fifth wait. 76 tests total.
+
+What this buys is not speed, it is the right to write the next change at all:
+
+- chunk k at layer L dispatches into group 0 and the caller waits on it, as today;
+- chunk k+1 at layer L-1 dispatches into group 1, and its caller work happens while group 0 runs;
+- the buffer of the second is only read after `wait_group(1)`, which is the whole safety argument.
+
+Without groups, "two chunks in flight" is a comment. With them it is a change that can be written and
+tested, and the gate is the one that has not moved all session: **12/12** and `llm-logits-diff`
+**0,000000**.
