@@ -921,3 +921,32 @@ was: the whole 512 bit experiment in this file was aimed at the 12 ms half.
 Status: four negative experiments, one negative slicing attempt, two real wins (pinning, rope table),
 and a prompt pass that is now 54 ms of kernels with names, 9 ms of measured elementwise and 4-8 ms of
 everything else.
+
+## GB/s per format: the Q4_K kernel is already saturated, and that changes the plan
+
+Milliseconds per format cannot separate "slower kernel" from "more weights", so the worker counters
+now also count the bytes each job actually reads (152 per Q4_K block of 256, 210 per Q6_K block):
+
+```
+worker/thread 50,5 - 54,9
+  q4k 28,2 - 28,7 ms  (11,9 - 12,1 GB/s)
+  q6k 11,5 - 11,7 ms  (6,6 - 6,7 GB/s)
+  other 9,8 - 14,4 ms
+```
+
+Q4_K moves 1,8x more bytes per millisecond than Q6_K, and at four workers that is roughly 48 GB/s of
+aggregate weight traffic, above the 27 to 32 GB/s the DRAM probe measured on this box (the weights are
+reused across the four activations and across chunks, so cache is doing part of the work, which is
+exactly why the earlier "the kernel is not bandwidth bound" probe was misleading: it measured the
+caller's logical bytes, not what the workers pull).
+
+Which means the honest conclusion for item 2 is the uncomfortable one:
+
+* The Q4_K kernel is at the memory ceiling. Another width, another accumulator count, another slicing
+  scheme will not move it. The five negative experiments in this file are consistent with that.
+* The remaining lever is **reading fewer bytes**, not computing faster: repacking to a smaller
+  layout, or a smaller quantisation for the matrices that can afford it.
+
+So the next change is not a kernel. It is either a repack that shaves bytes off the 30 ms half, or a
+different quantisation for `gate`/`up`, measured on the same counters. Everything else has been tried
+and has a number.

@@ -301,9 +301,23 @@ impl Pool {
                             }
                             if let Some(t) = t_mat {
                                 let ns = t.elapsed().as_nanos();
+                                let rows = job.end - job.start;
                                 let slot = match job.kind {
-                                    Kind::Q4KV2x4 { .. } => &crate::model::phase::WQ4,
-                                    Kind::Q6KV2x4 { .. } => &crate::model::phase::WQ6,
+                                    Kind::Q4KV2x4 { .. } => {
+                                        // 128 qs + 8 scales + 8 mins + 8 of d/dmin per block of 256.
+                                        crate::model::phase::WQ4_BYTES.fetch_add(
+                                            (rows * job.bpr * 152) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        &crate::model::phase::WQ4
+                                    }
+                                    Kind::Q6KV2x4 { .. } => {
+                                        crate::model::phase::WQ6_BYTES.fetch_add(
+                                            (rows * job.bpr * 210) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        &crate::model::phase::WQ6
+                                    }
                                     _ => &crate::model::phase::WOTHER,
                                 };
                                 crate::model::phase::add(slot, ns);
