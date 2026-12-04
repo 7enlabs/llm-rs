@@ -159,8 +159,8 @@ fn row4_matches_scalar_on_the_same_row() {
     let mut raw = Vec::new();
     for i in 0..rows * bpr {
         let mut b = vec![0u8; Q6_K_SIZE];
-        b[192..194].copy_from_slice(&0x3000i16.to_le_bytes());
-        b[208..210].copy_from_slice(&0x1c00u16.to_le_bytes());
+        b[192..194].copy_from_slice(&((0x2600i16).wrapping_add((i as i16) * 37)).to_le_bytes());
+        b[208..210].copy_from_slice(&((0x0400u16).wrapping_add((i as u16) * 91)).to_le_bytes());
         for (j, slot) in b.iter_mut().enumerate().take(192) {
             *slot = ((i * 31 + j * 17) % 256) as u8;
         }
