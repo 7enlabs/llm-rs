@@ -981,3 +981,23 @@ pool. It is 59% of a one token prompt and 12 ms on the first token of every answ
 That is the item worth doing next, and unlike (1) and (2) it is pure upside: same weights, same
 output, three times the bandwidth if the row loop stops being latency bound. No quality trade, no
 repack, measurable by the `other` counter that found it.
+
+## Prefetch on the output projection: 9,8 ms to 8,6-9,3 ms, and that is all it claims
+
+Added a software prefetch four rows ahead in the single activation row loop (the batched path did not
+need it, it touches four rows per unpack). Three runs, one token prompt, `other` bucket:
+
+| | other |
+|---|---|
+| before | 9,8 ms (and 14,5 ms on the run where the prompt was one word) |
+| after | 8,6 / 8,8 / 9,3 ms |
+
+About 10% on that path, which is 2 ms of a one token prompt and not separable from box noise on wall
+clock: five runs of the same command gave 0,03 / 0,04 / 0,05 / 0,05 / 0,06 s. Kept because prefetch
+cannot change results and the counter moved in the right direction, but this is not a win to brag
+about, and the next measurement should either confirm it or drop it.
+
+Why only 10%: prefetching hides latency, it does not raise the ceiling. The projection still reads
+127 MB per call, so the floor at four workers is 127 MB / 30 GB/s = 4,2 ms, and the path is at 8,6.
+Half of the remaining gap is that a single activation cannot reuse an unpack four ways the way the
+batched path does.

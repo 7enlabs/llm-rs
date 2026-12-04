@@ -5,6 +5,28 @@
 
 use super::*;
 
+/// Pull the next rows of a weight matrix into L2 while the current one is being multiplied.
+///
+/// The output projection reads 127 MB in one call, spread over four workers, at 10,7 GB/s while the
+/// batched path on the same workers reaches 48 GB/s. The difference is that the batched path touches
+/// four rows per unpack, and the single activation path walks rows one at a time with nothing in
+/// flight: a row is 2 KB, so every row is a fresh set of cache misses.
+#[cfg(target_arch = "x86_64")]
+unsafe fn prefetch_row(kind: Kind, row: usize, bpr: usize) {
+    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T1};
+    let base = match kind {
+        Kind::Q6KV2 { ql, .. } => ql.add(row * bpr * 128) as *const i8,
+        Kind::Q4KV2 { qs, .. } => qs.add(row * bpr * 128) as *const i8,
+        _ => return,
+    };
+    let bytes = bpr * 128;
+    let mut off = 0;
+    while off < bytes {
+        _mm_prefetch(base.add(off), _MM_HINT_T1);
+        off += 64;
+    }
+}
+
 pub(super) unsafe fn run_items(job: &Job) {
     match job.kind {
         Kind::Q8x4 { w, scales } => {
@@ -66,7 +88,16 @@ pub(super) unsafe fn run_items(job: &Job) {
             }
         }
         _ => {
+            // Four rows ahead: enough to cover the latency of a row of 64 byte lines without
+            // pushing the current row out of L1.
+            const AHEAD: usize = 4;
             for row in job.start..job.end {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    if row + AHEAD < job.end {
+                        prefetch_row(job.kind, row + AHEAD, job.bpr);
+                    }
+                }
                 *job.out.add(row) = row_of(
                     job.kind, row, job.cols, job.bpr, job.aq, job.ad, job.wq, job.wd, job.wb,
                 );
