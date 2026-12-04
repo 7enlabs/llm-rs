@@ -1007,6 +1007,18 @@ impl Model {
                     }
                     // Stream the tensor: `token_embd` alone is 127 MB and holding the raw
                     // copy next to the packed one is what pushed peak memory over the line.
+                    if crate::config::get().q6_to_q4 {
+                        // Six bits to four: the same tensor, a third fewer bytes, and the harness
+                        // says whether the answers survive. Not applied to `token_embd`, which has
+                        // its own switches and is measured on its own.
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let f = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::Q4KV2(crate::q4k_v2::pack_f32(&f, rows, cols)),
+                        );
+                        continue;
+                    }
                     let m = if crate::config::get().q6k_v2 {
                         let mut r = g.tensor_reader(path, &t.name)?;
                         Mat::Q6KV2(crate::q6k_v2::pack_stream(&mut r, rows, cols)?)

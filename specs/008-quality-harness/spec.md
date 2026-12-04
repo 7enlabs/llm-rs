@@ -32,3 +32,25 @@ rather than to soften the needles: a harness tuned until the model passes measur
 
 No logit-based scoring, no comparison against a reference model, no per-token probability. Those come
 after a quantisation change asks for them.
+
+## First weight experiment: six bits to four on v and down, and why it was rejected
+
+`LLM_RS_Q6_TO_Q4=1` requantises every Q6_K matrix except the output projection to four bits, through
+the same packing the Q4_K path uses. Same model, same build, two runs each:
+
+| | score | prefill tok/s |
+|---|---|---|
+| 6 bit (default) | **7/12** | 282,7 / 316,8 / 224,8 |
+| 4 bit | **6/12** | 323,1 / 402,4 / 222,3 |
+
+So about 14% more prefill speed, and one answer lost. What was lost is the part that matters: asked
+`Is 9 a prime number?`, the 6 bit build says no, the 4 bit build says **yes**, and keeps saying it.
+`kilometre` also went from 1000 to a single underscore.
+
+Rejected. A 14% gain on a prompt pass is not worth a build that calls 9 prime: that is a factual error
+a user can see, and it is exactly the class of change this harness exists to catch before it ships.
+The flag stays, off by default, because it is the lever the next experiment pulls with a smaller
+step: four bits for `v` only, keeping `down` at six, or Q5_K for both.
+
+What this proves about the harness: it pays for itself on its first use. Speed alone would have shipped
+the second row of that table.
