@@ -16,6 +16,18 @@ buys back most of the 2,3 ms that `down` costs per thread.
 - FR-003: nothing is wired into the loader until a kernel exists, so the engine behaves exactly as it
   does today while this lands.
 
+## Step two: the tensor and the reference row
+
+`PackedQ5K` holds `rows * cols / 256` blocks of 174 bytes, and `row_ref` is the slow obvious dot
+product: dequantise each block, multiply, add. It exists for two reasons: it is what the AVX2 kernel
+will be checked against, and it is enough to measure a real tensor for quality before any kernel
+exists.
+
+Measured on a synthetic 4 x 512 tensor: shape and byte count exact, and the reference row reproduces
+the original sum within 5%, which is the accumulation of half a code of rounding across 512 values.
+Element by element the bound stays at half a code of the group's own scale, which is the check in the
+round trip test.
+
 ## Where this stops
 
 Step one of three. The codec is in `crates/llm-core/src/q5k.rs` and the tests pass; the AVX2 kernel

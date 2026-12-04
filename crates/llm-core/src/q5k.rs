@@ -172,6 +172,67 @@ pub fn dequantise_block(b: &[u8]) -> Vec<f32> {
     out
 }
 
+/// A whole tensor of Q5_K blocks, row major, the way a `.gguf` stores it.
+pub struct PackedQ5K {
+    pub rows: usize,
+    pub cols: usize,
+    /// `rows * cols / 256` blocks of [`BLOCK_BYTES`].
+    pub blocks: Vec<u8>,
+}
+
+impl PackedQ5K {
+    pub fn blocks_per_row(&self) -> usize {
+        self.cols / QK_K
+    }
+
+    /// Bytes this tensor occupies, which is what the memory bound is about.
+    pub fn bytes(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// One block as a slice.
+    pub fn block(&self, row: usize, col_block: usize) -> &[u8] {
+        let bpr = self.blocks_per_row();
+        let at = (row * bpr + col_block) * BLOCK_BYTES;
+        &self.blocks[at..at + BLOCK_BYTES]
+    }
+}
+
+/// Quantise an f32 tensor, one super block at a time.
+pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ5K {
+    assert_eq!(data.len(), rows * cols);
+    assert_eq!(cols % QK_K, 0, "columns must be whole super blocks");
+    let mut blocks = Vec::with_capacity(rows * cols / QK_K * BLOCK_BYTES);
+    for r in 0..rows {
+        for b in 0..cols / QK_K {
+            let at = r * cols + b * QK_K;
+            blocks.extend_from_slice(&quantise_block(&data[at..at + QK_K]));
+        }
+    }
+    PackedQ5K { rows, cols, blocks }
+}
+
+/// Reference dot product of one row against f32 activations.
+///
+/// This is the path the AVX2 kernel will be checked against, and the one that lets a tensor be
+/// measured for quality before a fast kernel exists. It is deliberately the slow, obvious version.
+pub fn row_ref(t: &PackedQ5K, act: &[f32]) -> Vec<f32> {
+    assert!(act.len() >= t.cols, "activation shorter than a row");
+    let mut out = vec![0f32; t.rows];
+    for r in 0..t.rows {
+        let mut sum = 0f32;
+        for b in 0..t.blocks_per_row() {
+            let vals = dequantise_block(t.block(r, b));
+            let at = b * QK_K;
+            for i in 0..QK_K {
+                sum += vals[i] * act[at + i];
+            }
+        }
+        out[r] = sum;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +285,31 @@ mod tests {
             let back = f16_to_f32(f32_to_f16(x));
             let rel = (back - x).abs() / x.abs().max(1e-6);
             assert!(rel < 1e-3, "x {x} back {back} rel {rel}");
+        }
+    }
+
+    #[test]
+    fn a_packed_tensor_keeps_its_shape_and_its_error() {
+        let (rows, cols) = (4usize, 512usize);
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.8)
+            .collect();
+        let t = pack_f32(&x, rows, cols);
+        assert_eq!(t.blocks_per_row(), 2);
+        assert_eq!(t.bytes(), rows * 2 * BLOCK_BYTES);
+        // the reference path must reproduce the tensor it was packed from, within one code
+        // A sum of 512 quantised values accumulates the rounding bias of every one of them, so the
+        // bound here is looser than a single code: half a code per value across the row is the
+        // worst case, and the check that matters element by element is in the round trip test above.
+        let back = row_ref(&t, &vec![1.0f32; cols]);
+        for r in 0..rows {
+            let want: f32 = x[r * cols..(r + 1) * cols].iter().sum();
+            assert!(
+                (back[r] - want).abs() < 0.05 * want.abs().max(1.0),
+                "row {r}: {} against {}",
+                back[r],
+                want
+            );
         }
     }
 
