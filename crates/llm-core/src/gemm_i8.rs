@@ -336,14 +336,17 @@ mod tests {
         unsafe { matmul(&rep, &views, out.as_mut_ptr(), rows) };
         for (t, a) in raw.iter().enumerate() {
             for r in 0..rows {
-                let want: f32 = vals[r * cols..(r + 1) * cols]
-                    .iter()
-                    .zip(a.iter())
-                    .map(|(w, x)| w * x)
-                    .sum();
+                let row = &vals[r * cols..(r + 1) * cols];
+                let want: f32 = row.iter().zip(a.iter()).map(|(w, x)| w * x).sum();
+                // Against the sum of absolute products, not the sum itself: a row whose terms
+                // cancel has a small total and any quantisation noise looks huge beside it.
+                let l1: f32 = row.iter().zip(a.iter()).map(|(w, x)| (w * x).abs()).sum();
                 let got = out[t * rows + r];
-                let rel = (got - want).abs() / want.abs().max(1e-3);
-                assert!(rel < 3e-2, "t{t} r{r}: want {want}, got {got}, rel {rel}");
+                assert!(
+                    (got - want).abs() < 1e-2 * l1,
+                    "t{t} r{r}: want {want}, got {got}, band {}",
+                    1e-2 * l1
+                );
             }
         }
     }
