@@ -51,7 +51,15 @@ impl Repacked {
                         let byte = p.qs[base + i];
                         let lo_v = b * QK_K + c * 64 + i;
                         let hi_v = lo_v + 32;
-                        let at = |v: usize| ((v / 4) * rows + r) * 4 + (v % 4);
+                        // Layout: one contiguous block per tile of sixteen output rows, and inside it
+                        // the four values of a group at the tile row's offset. A tile then reads a
+                        // single sequential stream, which is what the DRAM wants; the naive
+                        // `[group][row]` order jumped 4096 bytes per load and ran at 1.3 GB/s.
+                        let tiles = rows.div_ceil(16);
+                        let groups = cols / 4;
+                        let at =
+                            |v: usize| ((r / 16) * groups + v / 4) * 64 + (r % 16) * 4 + (v % 4);
+                        let _ = tiles;
                         w[at(lo_v)] = byte & 0x0f;
                         w[at(hi_v)] = byte >> 4;
                     }
@@ -115,7 +123,7 @@ unsafe fn tile(
             for g in 0..8 {
                 let t = b * 64 + sub * 8 + g;
                 let w = _mm512_loadu_si512(
-                    rep.w.as_ptr().add((t * rep.rows + j0) * 4) as *const __m512i
+                    rep.w.as_ptr().add(((j0 / 16) * (rep.cols / 4) + t) * 64) as *const __m512i,
                 );
                 for q in 0..ROWS {
                     let av = _mm512_set1_epi32(*(acts[i0 + q].q.add(t * 4) as *const i32));
@@ -283,4 +291,54 @@ pub unsafe fn matmul_cols(
         tile(rep, acts, i0, j0, out.add(i0 * stride), stride);
         i0 += ROWS;
     }
+}
+
+/// The views are raw pointers into buffers that live for the whole pass and are never written while
+/// workers read them, so handing them across threads is safe even though the compiler cannot know.
+/// How many worker closures the threaded driver has run, for diagnostics.
+pub static SPAWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Views<'a>(&'a [ActView]);
+unsafe impl Send for Views<'_> {}
+unsafe impl Sync for Views<'_> {}
+impl Clone for Views<'_> {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+impl Copy for Views<'_> {}
+
+/// Every token row against every output row, split across threads by output rows.
+///
+/// # Safety
+/// Same contract as [`matmul`].
+pub unsafe fn matmul_threaded(
+    rep: &Repacked,
+    acts: &[ActView],
+    out: &mut [f32],
+    stride: usize,
+    threads: usize,
+) {
+    if threads <= 1 || rep.rows < 32 {
+        matmul(rep, acts, out.as_mut_ptr(), stride);
+        return;
+    }
+    let views = Views(acts);
+    let out_ptr = out.as_mut_ptr() as usize;
+    let chunks = rep.rows.div_ceil(16 * threads);
+    std::thread::scope(|s| {
+        for w in 0..threads {
+            let views = &views;
+            s.spawn(move || {
+                SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let lo = w * chunks * 16;
+                let hi = ((w + 1) * chunks * 16).min(rep.rows);
+                let mut j = lo;
+                while j + 16 <= hi {
+                    matmul_cols(rep, views.0, out_ptr as *mut f32, stride, j);
+                    j += 16;
+                }
+            });
+        }
+    });
 }

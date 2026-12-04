@@ -25,6 +25,8 @@ pub struct Config {
     pub q4k_v2: bool,
     /// Q6_K with integer block scales, against a per 256 activation scale.
     pub q6k_v2: bool,
+    /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
+    pub i8_prefill: bool,
     /// `LLM_RS_PHASE`: collect the per-phase timings.
     pub phase: bool,
     /// `LLM_RS_EMBD_KIND=f32`: dequantise the output matrix, for the quality reference.
@@ -67,6 +69,9 @@ fn read() -> Config {
         embd_f32: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("f32"),
         embd_q4: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("q4"),
         down_q5: std::env::var("LLM_RS_DOWN_Q5").ok().as_deref() == Some("1"),
+        i8_prefill: std::env::var("LLM_RS_I8")
+            .map(|v| v == "1")
+            .unwrap_or(false),
         pipe: std::env::var("LLM_RS_PIPE").ok().as_deref() == Some("1"),
         q6_to_q4: match std::env::var("LLM_RS_Q6_TO_Q4").ok().as_deref() {
             Some("v") => Some("v"),

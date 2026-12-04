@@ -1573,3 +1573,34 @@ the summation order changed.
 Against the target: this extrapolates to 749 tok/s against llama.cpp's 852, so the shape is right and
 the kernel is not yet good enough. From 296 tok/s that is already two and a half times, and the next
 work is kernel quality, not architecture.
+
+## Batched int8 prefill in the engine: correct, and still slower than the four wide pass
+
+X through one layer at a time, every matrix as one batched integer
+GEMM, threads splitting output rows. Attention, the norms and the residual stream are unchanged in
+order, so the only arithmetic that differs is the summation order inside a matmul.
+
+Correctness: `llm-eval 24` gives **12/12** on both paths, top-1 agreement **6/6**, and the largest
+logit gap is 1.06, which is the activation scale moving from one per 256 values to one per 32.
+
+Speed on the same box, 192 tokens, three threads:
+
+| path | median | tok/s |
+|---|---|---|
+| four wide pooled, Q4_K packed | 754.1 ms | 254.6 |
+| batched int8, weights expanded to int8 | 809.9 ms | 237.1 |
+
+The kernel is not the problem: the same tile on a hot matrix reaches **1138 GFLOP/s**, and the same
+tile streaming this model's weights does the 169 GFLOP of a pass in 485 ms, which is 348 GFLOP/s.
+596 MB divided by 485 ms is **1.23 GB/s**, and that is the wall.
+
+Two things follow, and only the second is worth doing.
+
+Expanding the weights to int8 doubles what a pass has to read, 596 MB against 372 MB packed, and buys
+daylight only where the kernel is compute bound, which at this size it is not. The hot matrix in the
+ceiling bench was in cache; the model is not.
+
+The fix is to stop expanding: keep the weights at four bits and unpack the nibbles inside the kernel,
+which halves the stream. llama.cpp does 852 tok/s with a 225 ms pass over those same 372 MB, so its
+effective rate is 1.65 GB/s. Reaching that rate with half the bytes we read today is the whole
+remaining job.

@@ -155,7 +155,17 @@ fn main() {
 
     let t1 = Instant::now();
     let batch = llm_core::config::get().prefill_batch;
-    let mut logits = match model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch) {
+    // `LLM_RS_I8=1` sends the prompt through the batched integer pass instead.
+    let i8w = if llm_core::config::get().i8_prefill {
+        Some(llm_core::model::I8Weights::build(&model))
+    } else {
+        None
+    };
+    let ran = match &i8w {
+        Some(w) => model.prefill_i8(w, &ids[start..], &mut kv, batch.max(1)),
+        None => model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch),
+    };
+    let mut logits = match ran {
         Ok(v) => v,
         Err(e) => {
             // A prompt the engine cannot take is a user error, not a crash: say what is wrong

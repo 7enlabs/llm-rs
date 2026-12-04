@@ -75,6 +75,20 @@ fn main() {
     } else {
         None
     };
+    // The repacked copy of every weight is built once, outside the timed region, because it is a load
+    // time cost and not part of the pass.
+    let i8w = if llm_core::config::get().i8_prefill {
+        let t0 = Instant::now();
+        let w = llm_core::model::I8Weights::build(&model);
+        println!(
+            "int8 prefill: {} MB repacked in {:.0} ms",
+            w.bytes / 1_000_000,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Some(w)
+    } else {
+        None
+    };
     let ids = tok.encode(&prompt);
     let n = ids.len();
     println!(
@@ -92,7 +106,12 @@ fn main() {
         // and values, and a shared cache would carry the previous pass's positions.
         let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
         let t0 = Instant::now();
-        if let Err(e) = model.prefill(&ids, &mut kv, pool.as_ref(), 32) {
+        llm_core::model::GEMM_NS.with(|c| c.set(0));
+        let ran = match &i8w {
+            Some(w) => model.prefill_i8(w, &ids, &mut kv, threads.max(1)),
+            None => model.prefill(&ids, &mut kv, pool.as_ref(), 32),
+        };
+        if let Err(e) = ran {
             eprintln!("prefill failed: {e}");
             std::process::exit(1);
         }
@@ -105,8 +124,10 @@ fn main() {
             );
         }
         ms.push(dt);
+        let g = llm_core::model::GEMM_NS.with(|c| c.get()) as f64 / 1e6;
+        let sp = llm_core::gemm_i8::SPAWNED.swap(0, std::sync::atomic::Ordering::Relaxed);
         println!(
-            "pass {i}: {dt:.1} ms, {:.1} tok/s",
+            "pass {i}: {dt:.1} ms, {:.1} tok/s, gemm {g:.0} ms, {sp} spawns, {threads} threads",
             n as f64 / (dt / 1000.0)
         );
     }

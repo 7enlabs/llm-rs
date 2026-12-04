@@ -2048,3 +2048,272 @@ mod tests {
         assert!((silu(1.0) - 0.7310586).abs() < 1e-4);
     }
 }
+
+thread_local! {
+    /// Nanoseconds inside the batched GEMM calls of the current thread, for the prefill breakdown.
+    pub static GEMM_NS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
+
+/// Every matrix of the model unpacked for the batched integer kernel.
+///
+/// `None` means the matrix is not Q4_K, and those keep the old per token path. Building this costs one
+/// pass over the weights and four times their size in memory.
+pub struct I8Layer {
+    pub wq: Option<crate::gemm_i8::Repacked>,
+    pub wk: Option<crate::gemm_i8::Repacked>,
+    pub wv: Option<crate::gemm_i8::Repacked>,
+    pub wo: Option<crate::gemm_i8::Repacked>,
+    pub gate: Option<crate::gemm_i8::Repacked>,
+    pub up: Option<crate::gemm_i8::Repacked>,
+    pub down: Option<crate::gemm_i8::Repacked>,
+}
+
+pub struct I8Weights {
+    pub layers: Vec<I8Layer>,
+    pub bytes: usize,
+}
+
+impl I8Weights {
+    pub fn build(m: &Model) -> Self {
+        fn one(mat: &Mat) -> Option<crate::gemm_i8::Repacked> {
+            match mat {
+                Mat::Q4KV2(p) => Some(crate::gemm_i8::Repacked::new(p)),
+                _ => None,
+            }
+        }
+        let mut bytes = 0;
+        let layers: Vec<I8Layer> = m
+            .layers
+            .iter()
+            .map(|l| {
+                let row = I8Layer {
+                    wq: one(&l.wq),
+                    wk: one(&l.wk),
+                    wv: one(&l.wv),
+                    wo: one(&l.wo),
+                    gate: one(&l.gate),
+                    up: one(&l.up),
+                    down: one(&l.down),
+                };
+                for r in [
+                    &row.wq, &row.wk, &row.wv, &row.wo, &row.gate, &row.up, &row.down,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    bytes += r.bytes();
+                }
+                row
+            })
+            .collect();
+        Self { layers, bytes }
+    }
+}
+
+impl Model {
+    /// Whole prompt through one layer at a time, every matrix as a single batched integer GEMM.
+    ///
+    /// The old pass reads a weight row once per four tokens and hands the work to the pool in chunks;
+    /// this reads it once per prompt and splits the output rows across threads instead. Attention and
+    /// the norms stay on the caller, in the same order as before, so the only arithmetic that changes
+    /// is the summation order inside a matmul.
+    ///
+    /// Every buffer here is flat and reused across layers. Anything allocated per token per matrix
+    /// costs more than the arithmetic: a first version of this allocated a vector per token per
+    /// matmul and ran at a third of the kernel speed for that reason alone.
+    pub fn prefill_i8(
+        &self,
+        i8: &I8Weights,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let n = tokens.len();
+        if n == 0 {
+            return Err("empty prompt".into());
+        }
+        let start = kv.len;
+        if start + n > kv.ctx {
+            return Err(format!(
+                "prompt of {n} does not fit: {} used of {}",
+                start, kv.ctx
+            ));
+        }
+        let pad = n.div_ceil(8) * 8;
+        let embd = c.n_embd;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let group = c.n_head / c.n_head_kv;
+        let inv = 1.0 / (c.head_dim as f32).sqrt();
+
+        // Activation buffers, quantised in place for the padded token count.
+        let mut acts: Vec<ActQ8> = vec![ActQ8::default(); pad];
+        let mut wide: Vec<crate::q4k_v2::ActQ8K> = Vec::with_capacity(pad);
+        let mut scratch = Vec::new();
+
+        let mut quant_all = |xs: &[f32],
+                             rows: usize,
+                             act: &mut Vec<ActQ8>,
+                             wide: &mut Vec<crate::q4k_v2::ActQ8K>| {
+            for b in 0..pad {
+                let lo = b.min(n - 1) * rows;
+                act[b] = quantize(&xs[lo..lo + rows]);
+            }
+            wide.clear();
+            wide.extend(act.iter().map(crate::q4k_v2::requantize));
+        };
+
+        let mut x = vec![0f32; n * embd];
+        for (b, t) in tokens.iter().enumerate() {
+            let row = self.tok_embd.row(*t as usize);
+            x[b * embd..b * embd + embd].copy_from_slice(&row);
+        }
+
+        let mut h = vec![0f32; n * embd];
+        let mut q = Vec::new();
+        let mut k = Vec::new();
+        let mut v = Vec::new();
+        let mut attn = vec![0f32; n * q_dim];
+        let mut gate = Vec::new();
+        let mut up = Vec::new();
+        let mut scores = vec![0f32; kv.ctx];
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let w = &i8.layers[li];
+
+            h.copy_from_slice(&x[..n * embd]);
+            for b in 0..n {
+                rmsnorm_in_place(&mut h[b * embd..b * embd + embd], &layer.attn_norm, c.eps);
+            }
+            quant_all(&h, embd, &mut acts, &mut wide);
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+
+            let run_into = |m: &Mat,
+                            rep: Option<&crate::gemm_i8::Repacked>,
+                            views: &[crate::q4k_v2::ActView],
+                            act: &[ActQ8],
+                            out: &mut Vec<f32>| {
+                let rows = m.rows();
+                out.clear();
+                out.resize(pad * rows, 0.0);
+                let t0 = std::time::Instant::now();
+                match rep {
+                    Some(r) => unsafe {
+                        crate::gemm_i8::matmul_threaded(r, views, out, r.rows, threads)
+                    },
+                    None => {
+                        for (b, a) in act.iter().enumerate().take(pad) {
+                            let row = m.gemv(a);
+                            out[b * rows..(b + 1) * rows].copy_from_slice(&row);
+                        }
+                    }
+                }
+                GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
+            };
+            run_into(&layer.wq, w.wq.as_ref(), &views, &acts, &mut q);
+            run_into(&layer.wk, w.wk.as_ref(), &views, &acts, &mut k);
+            run_into(&layer.wv, w.wv.as_ref(), &views, &acts, &mut v);
+
+            // Head norms, rotation and the cache write, token by token.
+            for b in 0..n {
+                let pos = start + b;
+                let qr = layer.wq.rows();
+                let kr = layer.wk.rows();
+                for hh in 0..c.n_head {
+                    let sl = b * qr + hh * c.head_dim;
+                    rmsnorm_in_place(&mut q[sl..sl + c.head_dim], &layer.q_norm, c.eps);
+                    rope(&mut q[sl..sl + c.head_dim], pos, c.rope_base);
+                }
+                for hh in 0..c.n_head_kv {
+                    let sl = b * kr + hh * c.head_dim;
+                    rmsnorm_in_place(&mut k[sl..sl + c.head_dim], &layer.k_norm, c.eps);
+                    rope(&mut k[sl..sl + c.head_dim], pos, c.rope_base);
+                }
+                let base = li * kv.ctx * kv_dim + pos * kv_dim;
+                store_f16(&mut kv.k[base..base + kv_dim], &k[b * kr..b * kr + kv_dim]);
+                store_f16(&mut kv.v[base..base + kv_dim], &v[b * kr..b * kr + kv_dim]);
+            }
+
+            let qr = layer.wq.rows();
+            // The head sums accumulate into the buffer, so it starts from zero for every layer.
+            attn.fill(0f32);
+            for b in 0..n {
+                let pos = start + b;
+                for hh in 0..c.n_head {
+                    let kvh = hh / group;
+                    let qh = &q[b * qr + hh * c.head_dim..b * qr + hh * c.head_dim + c.head_dim];
+                    let layer_base = li * kv.ctx * kv_dim + kvh * c.head_dim;
+                    let mut t = 0;
+                    while t + 8 <= pos + 1 {
+                        let s8 = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, c.head_dim);
+                        scores[t..t + 8].copy_from_slice(&s8);
+                        t += 8;
+                    }
+                    while t <= pos {
+                        let kb = layer_base + t * kv_dim;
+                        scores[t] = dot_f16(qh, &kv.k[kb..kb + c.head_dim]);
+                        t += 1;
+                    }
+                    for sv in scores[..pos + 1].iter_mut() {
+                        *sv *= inv;
+                    }
+                    softmax_inplace(&mut scores[..pos + 1]);
+                    let out = &mut attn
+                        [b * q_dim + hh * c.head_dim..b * q_dim + hh * c.head_dim + c.head_dim];
+                    let mut t = 0;
+                    while t + 8 <= pos + 1 {
+                        let mut wv = [0f32; 8];
+                        wv.copy_from_slice(&scores[t..t + 8]);
+                        axpy8_f16(out, wv, &kv.v[layer_base..], kv_dim, t, c.head_dim);
+                        t += 8;
+                    }
+                    while t <= pos {
+                        let vb = layer_base + t * kv_dim;
+                        axpy_f16(out, scores[t], &kv.v[vb..vb + c.head_dim]);
+                        t += 1;
+                    }
+                }
+            }
+
+            quant_all(&attn, q_dim, &mut acts, &mut wide);
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+            run_into(&layer.wo, w.wo.as_ref(), &views, &acts, &mut scratch);
+            for b in 0..n {
+                for i in 0..embd {
+                    x[b * embd + i] += scratch[b * embd + i];
+                }
+            }
+
+            h.copy_from_slice(&x[..n * embd]);
+            for b in 0..n {
+                rmsnorm_in_place(&mut h[b * embd..b * embd + embd], &layer.ffn_norm, c.eps);
+            }
+            quant_all(&h, embd, &mut acts, &mut wide);
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+            run_into(&layer.gate, w.gate.as_ref(), &views, &acts, &mut gate);
+            run_into(&layer.up, w.up.as_ref(), &views, &acts, &mut up);
+            let hidden = layer.gate.rows();
+            scratch.clear();
+            scratch.resize(n * hidden, 0.0);
+            for b in 0..n {
+                for i in 0..hidden {
+                    scratch[b * hidden + i] = silu(gate[b * hidden + i]) * up[b * hidden + i];
+                }
+            }
+            quant_all(&scratch, hidden, &mut acts, &mut wide);
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+            run_into(&layer.down, w.down.as_ref(), &views, &acts, &mut gate);
+            for b in 0..n {
+                for i in 0..embd {
+                    x[b * embd + i] += gate[b * embd + i];
+                }
+            }
+        }
+        kv.len = start + n;
+
+        let xf = rmsnorm(&x[(n - 1) * embd..n * embd], &self.out_norm, c.eps);
+        let last = quantize(&xf);
+        Ok(self.tok_embd.gemv(&last))
+    }
+}
