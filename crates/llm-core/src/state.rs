@@ -37,11 +37,7 @@ pub fn save(path: &Path, tokens: &[u32], kv: &KvCache) -> io::Result<u64> {
             ),
         ));
     }
-    let layers = if kv.ctx * kv.kv_dim == 0 {
-        0
-    } else {
-        kv.k.len() / (kv.ctx * kv.kv_dim)
-    };
+    let layers = kv.k.len().checked_div(kv.ctx * kv.kv_dim).unwrap_or(0);
     let f = File::create(path)?;
     let mut w = BufWriter::new(f);
     w.write_all(MAGIC)?;
