@@ -120,30 +120,30 @@ question.
 What survives: `ffn_down` is still the more sensitive of the two (it fails at four bits and also
 breaks `kilometre`), which is the same direction as before, now measured against a frame that asks.
 
-## Removing the barrier per matrix: found the real blocker, which is a queue
+## Removing the barrier per matrix: measured, reverted, cause not yet known
 
-A layer multiplies three matrices for q, k and v and two for gate and up, each as its own dispatch,
-and each dispatch ends by waiting for every worker. Between two of those waits a worker has nothing to
-do. So: push the jobs for the whole group, then wait once. It is a small change, the kind that should
-be worth the 20% of the pass the counters call idle.
+A layer multiplies three matrices for q, k and v and two for gate and up, each as its own dispatch, and
+each dispatch ends by waiting for every worker. So: push the whole group, wait once. `Pool` already has
+the pair for this, `split_begin` and `finish`, and its own comment says the pair exists so a layer can
+"pay the round trip once instead of once per matmul"; `gemv_group` uses it on the decode path.
 
-It is wrong, and it is wrong in a way only the quality harness caught:
+Wired the batch path the same way, through `mm_batch_shared`. Measured:
 
 | | score | prefill tok/s |
 |---|---|---|
-| one dispatch per matrix | **10/12** | 326-ish, five runs before this |
+| one dispatch per matrix | **10/12** | ~326 in five runs earlier |
 | whole group, one wait | **9/12** | 307,5 / 263,1 / 244,6 / 214,3 / 205,1 |
 
-Slower and wrong, which together say one thing: **the pool has a single job slot per worker**. Pushing
-the first slice of `wk` while slot 0 still holds a slice of `wq` overwrites it, so a slice of work is
-dropped. `gemv_group`, which does the same thing on the decode path, is safe only because a single
-activation ships one job per worker per matrix.
+Slower and one answer worse, so it was reverted. What I will not do is write down a cause I have not
+isolated: the first version of this section claimed the pool has one job slot per worker, and that is
+false, `Slot` holds a `VecDeque` and the worker drains it. The counters look sound on reading: `push`
+increments `pending` before it queues, the worker subtracts only after running the batch, so `finish`
+cannot see zero with work still queued.
 
-So the 20% is not a barrier-count problem, it is a missing queue. Fixing it means a ring of jobs per
-worker, a completion counter that tolerates several batches in flight, and an ordering rule so a
-batch's output is only read after its own jobs finish. That is a build with its own parity test, and it
-is the only remaining way to get the last fifth of the prompt pass. Everything was reverted; the tree
-is at the previous commit.
+The isolation test that settles it, and the first thing to run next time: dump logits for one prompt
+with and without grouping (`LLM_RS_DUMP_LOGITS`). Identical logits mean the difference was the box
+being busy and the grouping is fine; different logits mean a real data race and the queue needs a
+generation counter so a batch is only read after its own jobs finish, not after a global zero.
 
-The meta-result worth keeping: the harness caught a silent corruption in a change whose only visible
-symptom before it was "a bit slower".
+Leaving this written down as unknown is the point. A table with a plausible cause attached is how a
+wrong explanation becomes a rule nobody re-checks.
