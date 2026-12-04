@@ -41,6 +41,8 @@ pub enum Mat {
     Q4KV2(PackedQ4KV2),
     Q6KV2(PackedQ6KV2),
     Q6K(PackedQ6K),
+    /// Q5_K blocks, 174 bytes per 256 values, see [`crate::q5k`].
+    Q5K(crate::q5k::PackedQ5K),
     /// Plain f32 weights, used for F16 tensors and small matrices.
     F32 {
         data: Vec<f32>,
@@ -70,6 +72,7 @@ impl Mat {
             Mat::Q8x4(p) => p.q.len() + p.scales.len() * 4,
             Mat::Q4K(p) => p.qs.len() + (p.sc.len() + p.mn.len()) * 4,
             Mat::Q6K(p) => p.ql.len() + p.qh.len() + p.sc.len() * 4,
+            Mat::Q5K(p) => p.bytes(),
             Mat::F32 { data, .. } => data.len() * 4,
             Mat::Raw { raw, .. } => raw.len(),
         }
@@ -222,6 +225,7 @@ impl Mat {
             Mat::Q4KV2(p) => p.rows,
             Mat::Q6KV2(p) => p.rows,
             Mat::Q6K(p) => p.rows,
+            Mat::Q5K(p) => p.rows,
             Mat::F32 { rows, .. } => *rows,
             Mat::Raw { rows, .. } => *rows,
         }
@@ -235,6 +239,7 @@ impl Mat {
             Mat::Q4KV2(p) => p.cols,
             Mat::Q6KV2(p) => p.cols,
             Mat::Q6K(p) => p.cols,
+            Mat::Q5K(p) => p.cols,
             Mat::F32 { cols, .. } => *cols,
             Mat::Raw { cols, .. } => *cols,
         }
@@ -248,6 +253,7 @@ impl Mat {
             Mat::Q4KV2(p) => crate::q4k_v2::gemv(p, act.wide()),
             Mat::Q6KV2(p) => crate::q6k_v2::gemv(p, act.wide()),
             Mat::Q6K(p) => gemv_q6k(p, act),
+            Mat::Q5K(p) => crate::q5k::gemv(p, act.wide()),
             Mat::F32 { data, rows, cols } => {
                 let x = crate::quant::dequantize(act);
                 let mut out = vec![0f32; *rows];
@@ -288,6 +294,14 @@ impl Mat {
     /// Dequantize a single row to f32. Only the embedding table needs this.
     pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
+            Mat::Q5K(p) => {
+                let bpr = p.cols / 256;
+                let mut out = Vec::with_capacity(p.cols);
+                for b in 0..bpr {
+                    out.extend_from_slice(&crate::q5k::dequantise_block(p.block(r, b)));
+                }
+                out
+            }
             Mat::Q8x4(p) => crate::packed4::row_x4(p, r),
             Mat::Q8(p) => {
                 let blocks = p.cols / 32;
@@ -1013,6 +1027,18 @@ impl Model {
                         Some("down") => t.name.contains("ffn_down"),
                         _ => false,
                     };
+                    if crate::config::get().down_q5 && t.name.contains("ffn_down") {
+                        // Five bits for `ffn_down`: four bits here breaks three answers and moves
+                        // logits by 17,8, six bits costs 11,4 ms per thread. This is the middle
+                        // point, and it runs through the reference row path until a kernel exists.
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let f = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::Q5K(crate::q5k::pack_f32(&f, rows, cols)),
+                        );
+                        continue;
+                    }
                     if to_four {
                         // Six bits to four: the same tensor, a third fewer bytes, and the harness
                         // says whether the answers survive. Not applied to `token_embd`, which has

@@ -34,3 +34,31 @@ Step one of three. The codec is in `crates/llm-core/src/q5k.rs` and the tests pa
 and the row path are steps two and three, and the acceptance gate for those is already written down in
 spec 008: score 10/12 **and** `max delta` under 0,5 from `llm-logits-diff`. Anything above that is the
 four bit result with a nicer name.
+
+## Step three: five bits on `ffn_down`, measured, and it fails the gate that was written first
+
+Wired end to end (loader behind `LLM_RS_DOWN_Q5=1`, `Mat::Q5K`, a reference row path) so the question
+could be answered before any kernel work:
+
+| | score | max delta | top-1 |
+|---|---|---|---|
+| `down` at six bits | **10/12** | — | — |
+| `down` at five bits | **9/12** | **4,18** | 4/6 |
+
+Gate, written in spec 008 before this work existed: score 10/12 **and** `max delta` under 0,5. Both
+answers miss. The question five bits breaks is `largest-ocean`, the same one four bit `attn_v`, four
+bit `ffn_down` and an approximate `exp` broke, answered `Atlantic`.
+
+So the conclusion is not "write the kernel". It is: **five bits on `down` is inside the same failure
+region as four bits**, and the middle point between 160 and 210 bytes bought a third of the speed back
+at the price of a factual error. The AVX2 kernel would have been a week of work to make a tensor that
+says the Atlantic is the largest ocean load faster.
+
+What stays in the tree: the codec, the tensor, the reference row, and the flag, all off by default and
+covered by tests (72 in the library). What does not exist: the kernel. That is deliberate, and the
+reason is a measurement, not a lack of time.
+
+One caveat worth recording: this file's quantiser is mine, not llama.cpp's, and its scale choice
+(`d = amax / 945`, per group scale rounded up) could be a little worse than the reference. The margin
+is not close: 4,18 against a gate of 0,5. A hand-tuned Q5_K would have to be eight times better to
+qualify, and no scale choice is eight times better.

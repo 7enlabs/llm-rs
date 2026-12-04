@@ -173,6 +173,7 @@ pub fn dequantise_block(b: &[u8]) -> Vec<f32> {
 }
 
 /// A whole tensor of Q5_K blocks, row major, the way a `.gguf` stores it.
+#[derive(Debug)]
 pub struct PackedQ5K {
     pub rows: usize,
     pub cols: usize,
@@ -210,6 +211,42 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ5K {
         }
     }
     PackedQ5K { rows, cols, blocks }
+}
+
+/// One row of a packed tensor against a quantised activation, block by block.
+///
+/// # Safety
+/// `w` must point at `bpr * BLOCK_BYTES` readable bytes, `aq` at `bpr * 256` values and `ad` at
+/// `bpr` scales, all alive for the call.
+pub unsafe fn row_ptr(w: *const u8, aq: *const i8, ad: *const f32, bpr: usize) -> f32 {
+    let mut sum = 0f32;
+    for b in 0..bpr {
+        let blk = std::slice::from_raw_parts(w.add(b * BLOCK_BYTES), BLOCK_BYTES);
+        let vals = dequantise_block(blk);
+        let d = *ad.add(b);
+        for i in 0..QK_K {
+            sum += vals[i] * (*aq.add(b * QK_K + i) as f32) * d;
+        }
+    }
+    sum
+}
+
+/// Every row against one quantised activation. The slow path, used until a kernel exists.
+pub fn gemv(t: &PackedQ5K, act: &crate::q4k_v2::ActQ8K) -> Vec<f32> {
+    let bpr = t.blocks_per_row();
+    (0..t.rows)
+        .map(|r| {
+            // SAFETY: the row lies inside `blocks`, and the activation covers `bpr` blocks.
+            unsafe {
+                row_ptr(
+                    t.blocks.as_ptr().add(r * bpr * BLOCK_BYTES),
+                    act.q.as_ptr(),
+                    act.d.as_ptr(),
+                    bpr,
+                )
+            }
+        })
+        .collect()
 }
 
 /// Reference dot product of one row against f32 activations.
