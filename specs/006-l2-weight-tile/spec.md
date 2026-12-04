@@ -738,3 +738,23 @@ Five runs of the same 25 token prompt, box shared (load 0,26 to 0,44):
 Half the spread and a better median. Two tests guard it: the kernel must accept the pin request
 (otherwise the A/B compares two identical setups), and with four cores and three workers nobody
 lands on the caller's core and no two workers share one.
+
+## Widening the batch past four needs a packed kernel, not a loop
+
+Tried the obvious next step towards llama.cpp's blocked GEMM: raise the group from four activations
+to eight, so one weight row is read twice as far. The pool accepted it (arrays widened, parity still
+green at 57 tests), and it was slower:
+
+| group width | prefill median |
+|---|---|
+| 4 activations | 302,4 tok/s |
+| 8 activations | 181,0 tok/s (236,6 / 150,5 / 171,8 / 229,5 / 181,0) |
+
+Because the arm calls `row_ptrs` once per activation, each call re-unpacks the Q6_K block. Four
+activations means four unpacks per row; eight means eight. The weight read halves, the unpacking
+doubles, and the unpacking costs more. Reverted.
+
+Widening only pays off with a kernel that unpacks a block once and applies it to all N activations,
+which is what `row4_avx2` used to do and what llama.cpp's repack layout does for 4x8 and 8x8 tiles.
+That is the real content of the blocked GEMM item, and it is a kernel plus a second weight layout,
+not a loop bound.
