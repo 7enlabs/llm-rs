@@ -1526,3 +1526,26 @@ For the record on the other name in the target: `llm.asm` reads prompts one toke
 and the published comparisons put its prompt reading at 119 tok/s against llama.cpp's 309 to 404 on a
 Xeon at eight threads. This engine already beats that on prompt reading, so `llm.asm` is a milestone
 that the batched path will pass on its way to llama.cpp, not a separate problem.
+
+## A repacked int8 GEMM does 811 GFLOP/s on one core, which is three times llama.cpp's per-core rate
+
+`int8_ceiling`, hand unrolled to eight rows by sixteen columns, no row checks in the hot loop:
+
+| shape | weight buffer | GFLOP/s, one core | whole model at that rate |
+|---|---|---|---|
+| 192 × 3072, inner 1024 | 0,8 MB, fits L2 | **811** | 680 tok/s |
+| 192 × 151936, inner 1024 | 39 MB, leaves cache | **390** | 328 tok/s |
+
+llama.cpp reads this prompt at 852 tok/s, which is 1,02 TFLOP/s over four cores, 255 GFLOP/s per core.
+One core of this box does **390 GFLOP/s** on a weight buffer that does not fit in cache, and **811** when
+it does. The integer arithmetic is not the problem, and it never was: the engine's four-wide GEMV spends
+its time re-reading a row for every four tokens.
+
+The first version of this same bench measured 97 GFLOP/s, which is what a hot loop full of bounds checks
+and per-iteration byte packing costs. The eight times between that and 811 is the value of writing the
+inner loop properly, and it is the reason the engine has to change shape rather than be tuned.
+
+So the path is set with numbers rather than hope: repack every Q4_K matrix once at load into the
+grouped-four layout, quantise the activations for the whole prompt once, then run eight row by sixteen
+column tiles with the per-256-block scales applied at the block boundary. That is what closes the gap,
+and the ceiling says there is room to pass llama.cpp rather than merely reach it.

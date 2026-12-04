@@ -1,66 +1,56 @@
-//! Can this box do the arithmetic a batched int8 prefill needs?
+//! Can this box do the arithmetic a batched int8 prefill needs, and how fast can one core go?
 //!
-//! llama.cpp reads a 192 token prompt on this box at 852 tok/s, which is 1,0 TFLOP/s of multiply-adds
-//! for a 596M parameter model. Float 512-bit registers cannot reach that here: Zen 4 issues a 512-bit
-//! multiply-add as two 256-bit micro-ops, so the ceiling is tens of GFLOP/s per core. Integer can: one
-//! `vpdpbusd` accumulates sixty-four 8-bit products, which is where llama.cpp's rate comes from.
+//! llama.cpp reads a 192 token prompt on this box at 852 tok/s, which is 1,0 TFLOP/s for a 596M
+//! parameter model. Float cannot reach that here (Zen 4 splits a 512-bit float multiply-add into two
+//! 256-bit micro-ops), so the batched path has to be integer, and this measures how much of the
+//! integer ceiling a kernel can actually hold.
 //!
-//! This measures a repacked int8 GEMM of the same shape as a real layer, at the same token count, and
-//! reports the prefill rate it would imply. No model, no dequantisation: it is a ceiling, not a result.
+//! Layout under test is ggml's repack: for one group of four inner values, sixteen columns are
+//! adjacent, so one 512-bit load feeds eight row accumulators and each `vpdpbusd` folds four
+//! products into sixteen lanes.
 //!
-//! usage: int8_ceiling [tokens] [cols] [inner] [repeats]
+//! usage: int8_ceiling [tokens] [cols] [inner] [repeats] [variant]
 
 use std::time::Instant;
 
-/// Eight token rows by sixteen columns: eight accumulators of sixteen 32-bit lanes.
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn gemm_int8(a4: &[i32], rows: usize, k: usize, wt: &[i8], cols: usize, c: &mut [i32]) {
+/// Eight rows, sixteen columns, inner loop unrolled by hand so the row checks leave the hot path.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn tile_8x16(
+    a4: &[i32],
+    k4: usize,
+    wt: &[i8],
+    cols: usize,
+    i0: usize,
+    j0: usize,
+) -> [i32; 128] {
     use std::arch::x86_64::*;
-    let mut i0 = 0;
-    while i0 < rows {
-        let iend = (i0 + 8).min(rows);
-        let mut j0 = 0;
-        while j0 < cols {
-            let mut acc = [_mm512_setzero_si512(); 8];
-            // Repacked so that bytes 4j..4j+3 of a vector are four consecutive inner values of column
-            // j, and the activation vector repeats those same four bytes for every column.
-            let mut t = 0;
-            while t < k {
-                let w = _mm512_loadu_si512(wt.as_ptr().add((t / 4) * cols + j0) as *const __m512i);
-                let mut q = 0;
-                while i0 + q < iend {
-                    // Activations arrive already packed four to a dword, so the broadcast is one load.
-                    let av = _mm512_set1_epi32(*a4.get_unchecked((i0 + q) * (k / 4) + t / 4));
-                    acc[q] = _mm512_dpbusd_epi32(acc[q], w, av);
-                    q += 1;
-                }
-                t += 4;
-            }
-            let mut q = 0;
-            while i0 + q < iend {
-                for j in 0..16 {
-                    let lane = (j / 4) as usize;
-                    let sub = (j % 4) as i32;
-                    let part = match lane {
-                        0 => _mm512_castsi512_si128(acc[q]),
-                        1 => _mm512_extracti32x4_epi32::<1>(acc[q]),
-                        2 => _mm512_extracti32x4_epi32::<2>(acc[q]),
-                        _ => _mm512_extracti32x4_epi32::<3>(acc[q]),
-                    };
-                    let e = match sub {
-                        0 => _mm_cvtsi128_si32(part),
-                        1 => _mm_cvtsi128_si32(_mm_shuffle_epi32(part, 0x55)),
-                        2 => _mm_cvtsi128_si32(_mm_shuffle_epi32(part, 0xaa)),
-                        _ => _mm_cvtsi128_si32(_mm_shuffle_epi32(part, 0xff)),
-                    };
-                    *c.get_unchecked_mut((i0 + q) * cols + j0 + j) = e;
-                }
-                q += 1;
-            }
-            j0 += 16;
-        }
-        i0 += 8;
+    let mut acc = [_mm512_setzero_si512(); 8];
+    let ap = a4.as_ptr().add(i0 * k4);
+    let wp = wt.as_ptr().add(j0);
+    for t in 0..k4 {
+        let w = _mm512_loadu_si512(wp.add(t * cols) as *const __m512i);
+        let a0 = _mm512_set1_epi32(*ap.add(t));
+        let a1 = _mm512_set1_epi32(*ap.add(k4 + t));
+        let a2 = _mm512_set1_epi32(*ap.add(2 * k4 + t));
+        let a3 = _mm512_set1_epi32(*ap.add(3 * k4 + t));
+        let a4v = _mm512_set1_epi32(*ap.add(4 * k4 + t));
+        let a5 = _mm512_set1_epi32(*ap.add(5 * k4 + t));
+        let a6 = _mm512_set1_epi32(*ap.add(6 * k4 + t));
+        let a7 = _mm512_set1_epi32(*ap.add(7 * k4 + t));
+        acc[0] = _mm512_dpbusd_epi32(acc[0], w, a0);
+        acc[1] = _mm512_dpbusd_epi32(acc[1], w, a1);
+        acc[2] = _mm512_dpbusd_epi32(acc[2], w, a2);
+        acc[3] = _mm512_dpbusd_epi32(acc[3], w, a3);
+        acc[4] = _mm512_dpbusd_epi32(acc[4], w, a4v);
+        acc[5] = _mm512_dpbusd_epi32(acc[5], w, a5);
+        acc[6] = _mm512_dpbusd_epi32(acc[6], w, a6);
+        acc[7] = _mm512_dpbusd_epi32(acc[7], w, a7);
     }
+    let mut out = [0i32; 128];
+    for q in 0..8 {
+        std::arch::x86_64::_mm512_storeu_si512(out.as_mut_ptr().add(q * 16) as *mut _, acc[q]);
+    }
+    out
 }
 
 fn main() {
@@ -69,26 +59,42 @@ fn main() {
     let cols: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(3072);
     let k: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1024);
     let repeats: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(3);
-    if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vnni")) {
+    if !(std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vnni")
+        && std::is_x86_feature_detected!("avx512bw"))
+    {
         println!("no avx512 vnni here");
         return;
     }
     let a_flat: Vec<i8> = (0..rows * k).map(|i| ((i % 61) as i8) - 30).collect();
-    let a4: Vec<i32> = (0..rows * k / 4)
+    let k4 = k / 4;
+    let a4: Vec<i32> = (0..rows * k4)
         .map(|i| {
             let b = &a_flat[i * 4..i * 4 + 4];
             i32::from_le_bytes([b[0] as u8, b[1] as u8, b[2] as u8, b[3] as u8])
         })
         .collect();
     // Repacked: for each group of four inner values, sixteen columns are adjacent.
-    let wt: Vec<i8> = (0..k * cols).map(|i| ((i % 29) as i8) - 14).collect();
-    let mut c = vec![0i32; rows * cols];
-    println!("{rows} tokens x {cols} cols, inner {k}");
+    let wt: Vec<i8> = (0..k4 * cols).map(|i| ((i % 29) as i8) - 14).collect();
+    println!(
+        "{rows} tokens x {cols} cols, inner {k} -> k4 {k4}, weight {:.1} MB",
+        (k4 * cols) as f64 / 1e6
+    );
 
     let mut best = f64::MAX;
+    let mut sink = 0i64;
     for _ in 0..repeats {
         let t0 = Instant::now();
-        unsafe { gemm_int8(&a4, rows, k, &wt, cols, &mut c) };
+        let mut i0 = 0;
+        while i0 < rows {
+            let mut j0 = 0;
+            while j0 + 16 <= cols {
+                let out = unsafe { tile_8x16(&a4, k4, &wt, cols, i0, j0) };
+                sink += out[0] as i64;
+                j0 += 16;
+            }
+            i0 += 8;
+        }
         let dt = t0.elapsed().as_secs_f64();
         best = best.min(dt);
     }
@@ -97,8 +103,9 @@ fn main() {
     println!("{:.1} ms, {gflops:.1} GFLOP/s single thread", best * 1000.0);
     let params = 596.05e6f64;
     println!(
-        "one core at this rate: {:.0} tok/s",
-        gflops * 1e9 / (2.0 * params)
+        "one core at this rate: {:.0} tok/s, four cores: {:.0}",
+        gflops * 1e9 / (2.0 * params),
+        4.0 * gflops * 1e9 / (2.0 * params)
     );
-    println!("checksum {}", c.iter().take(3).sum::<i32>());
+    println!("sink {sink}");
 }
