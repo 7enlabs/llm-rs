@@ -659,3 +659,26 @@ exact rather than approximate.
 
 `gemm_batch_matches_four_gemv_calls` is no longer ignored and now also covers the shapes that
 failed in the real model: 3072x1024 and 3072x256 with four activations.
+
+## Fusing the jobs that share a chunk
+
+Profiled prefill of a 25 token prompt with `LLM_RS_PHASE=1`: prefill 78,2 ms, of which `mm_batch`
+53,8 ms and the matmul kernels inside it 31,3 ms (q4k 20,0, q6k 11,3), attention 3,2 ms. So ~22,5 ms
+of the prefill was neither kernel nor attention: widening, allocation and the pool round trip.
+
+The widening was the obvious part of it. Each block asked for the same chunk of activations three
+times (wq, wk, wv) and twice (gate, up), and `requantize` was called once per matrix. It depends only
+on the activations, so `mm_batch_shared` widens the chunk once and every matrix walks the same
+widened buffer.
+
+| | median prefill, 5 runs |
+|---|---|
+| batch off, no fusion | 285,9 tok/s |
+| batch on, per-matrix widening | 311,8 tok/s |
+| batch on, widening hoisted | **315,7 tok/s** (315,6 / 318,8 / 297,5 / 315,7 / 322,7) |
+
+Text identical at 1, 2 and 3 threads: `Paris. The capital of France`.
+
+Not done: merging the three matrices into a single job so the widened block is also read once from
+memory by each worker. The profile says the remaining 22,5 ms is spread thin, so that one needs its
+own measurement before it earns the unsafe code.

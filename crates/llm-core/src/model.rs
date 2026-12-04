@@ -1237,6 +1237,55 @@ impl Model {
         r
     }
 
+    /// Several matrices that share the same activations: requantize the chunk once and reuse it.
+    ///
+    /// The attention block asks wq, wk and wv for the same [n, dim] activations, and the ffn block
+    /// asks gate and up for the same ones again. Requantizing per matrix meant the same widening
+    /// was done three times per block, 64 times per layer. The widening does not depend on the
+    /// matrix, so it is hoisted here and each matrix walks the same widened chunk.
+    fn mm_batch_shared(
+        &self,
+        mats: &[&Mat],
+        acts: &[ActQ8],
+        pool: Option<&Pool>,
+    ) -> Vec<Vec<Vec<f32>>> {
+        let wide: Vec<crate::q4k_v2::ActQ8K> = acts.iter().map(crate::q4k_v2::requantize).collect();
+        mats.iter()
+            .map(|m| self.mm_batch_from_wide(m, acts, &wide, pool))
+            .collect()
+    }
+
+    fn mm_batch_from_wide(
+        &self,
+        m: &Mat,
+        acts: &[ActQ8],
+        wide: &[crate::q4k_v2::ActQ8K],
+        pool: Option<&Pool>,
+    ) -> Vec<Vec<f32>> {
+        let n = acts.len();
+        let mut out = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let end = (i + 4).min(n);
+            let mut done = false;
+            if end - i >= 2 {
+                if let Some(p) = pool {
+                    if let Some(v) = p.gemm_batch(m, &wide[i..end]) {
+                        out.extend(v);
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                for a in &acts[i..end] {
+                    out.push(self.mm1(m, a, pool));
+                }
+            }
+            i = end;
+        }
+        out
+    }
+
     fn mm_batch_inner(&self, m: &Mat, acts: &[ActQ8], pool: Option<&Pool>) -> Vec<Vec<f32>> {
         let mut out = Vec::with_capacity(acts.len());
         let mut i = 0;
@@ -1338,9 +1387,11 @@ impl Model {
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
                     .collect();
-                let mut qs = self.mm_batch(&layer.wq, &acts, pool);
-                let mut ks = self.mm_batch(&layer.wk, &acts, pool);
-                let vs = self.mm_batch(&layer.wv, &acts, pool);
+                let mut shared =
+                    self.mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, pool);
+                let vs = shared.pop().unwrap();
+                let mut ks = shared.pop().unwrap();
+                let mut qs = shared.pop().unwrap();
 
                 let mut attns = Vec::with_capacity(n);
                 for b in 0..n {
@@ -1419,8 +1470,9 @@ impl Model {
                     .iter()
                     .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
                     .collect();
-                let gates = self.mm_batch(&layer.gate, &acts2, pool);
-                let ups = self.mm_batch(&layer.up, &acts2, pool);
+                let mut shared2 = self.mm_batch_shared(&[&layer.gate, &layer.up], &acts2, pool);
+                let ups = shared2.pop().unwrap();
+                let gates = shared2.pop().unwrap();
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
                 for b in 0..n {
                     let act: Vec<f32> = gates[b]
