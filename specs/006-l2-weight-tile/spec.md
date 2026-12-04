@@ -560,3 +560,24 @@ threads=1 -> "Paris."     threads=2 -> "is is"     threads=3 -> "is is"
 
 Row-level parity for the batched Q6 projection passes, so the second defect is not in that kernel.
 It is somewhere else in the parallel path, still unidentified.
+
+### Where the parallel path stands after 2026-12-04
+
+Correct at every thread count now, with the batched Q6 path off:
+
+```
+threads=1 -> Paris.    threads=2 -> Paris.    threads=3 -> Paris.
+```
+
+Five runs, 25 token prompt, three threads, batched path off: prefill 324,8 / 211,5 / 308,4 / 292,1 /
+**305,3** tok/s (median 305,3). Against llama.cpp at 809,9 that is 37,7%.
+
+Two facts to keep straight:
+
+- The kernel arithmetic is right and guarded by `row4_matches_scalar_on_the_same_row`, which compares
+  the four-activation row against `row_scalar` row by row and stays green whether or not the pool
+  dispatches to it.
+- The batched dispatch is still thread dependent (`Paris.` at one thread, `is is` at two), so
+  `gemm_batch` returns `None` for `Mat::Q6KV2` and the pool-level parity test is ignored with that
+  reason. Row-level parity at three shapes passes, which is why the suspicion moved from the kernel
+  to the wiring: completion count, row range, or the `out` slice layout.
