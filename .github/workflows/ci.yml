@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, feat/scaffold]
   pull_request:
+  # Pushes that only touch documentation stopped producing runs on 2026-12-04, and the retrigger
+  # commit was ignored too, so there is now a way to ask for a run by hand.
+  workflow_dispatch:
 
 jobs:
   check:
