@@ -281,34 +281,29 @@ pub fn devices() -> Vec<DeviceInfo> {
 /// would make the log lie.
 pub fn simd_level() -> &'static str {
     #[cfg(target_arch = "x86_64")]
-    {
+    let level =
         if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512vl") {
-            return "avx512";
-        }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            return "avx2";
-        }
-        return "scalar";
-    }
+            "avx512"
+        } else if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            "avx2"
+        } else {
+            "scalar"
+        };
     #[cfg(target_arch = "aarch64")]
-    {
-        return "neon";
-    }
+    let level = "neon";
     #[cfg(target_arch = "wasm32")]
-    {
-        if cfg!(target_feature = "simd128") {
-            return "simd128";
-        }
-        return "scalar";
-    }
+    let level = if cfg!(target_feature = "simd128") {
+        "simd128"
+    } else {
+        "scalar"
+    };
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "wasm32"
     )))]
-    {
-        return "scalar";
-    }
+    let level = "scalar";
+    level
 }
 
 /// Drop this thread below normal priority so the desktop stays responsive while
