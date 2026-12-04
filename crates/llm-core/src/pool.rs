@@ -118,6 +118,19 @@ struct Slot {
 // `pending` reaches zero, and the caller does not return before that.
 unsafe impl Send for Slot {}
 
+/// How many workers to actually start, given how many cores exist.
+///
+/// The caller is a thread too, and it is the one that dispatches and waits, so the workers get one
+/// core fewer than the machine has: four workers and a caller on four cores is five runnable threads,
+/// and every one of them gets descheduled in the middle of a kernel. `llm-pool-cost` measures a
+/// 1024x1024 Q4_K matmul across pool sizes on the machine it is run on; the numbers belong to that
+/// machine, the ratio does not. Asking for more workers than the box can run is clamped here rather
+/// than obeyed.
+fn effective_threads(requested: usize, cores: usize) -> usize {
+    let ceiling = cores.saturating_sub(1).max(1);
+    requested.max(1).min(ceiling)
+}
+
 /// Spin rounds before a worker parks or the caller yields.
 const SPIN_ROUNDS: u32 = 20_000;
 
@@ -231,8 +244,13 @@ unsafe fn row_of(
 /// fewer than 8 logical processors stay single threaded.
 impl Pool {
     pub fn new(n: usize) -> Pool {
-        crate::model::phase::WORKERS.store(n.max(1) as u64, Ordering::Relaxed);
-        let n = n.max(1);
+        let n = effective_threads(
+            n,
+            std::thread::available_parallelism()
+                .map(|v| v.get())
+                .unwrap_or(1),
+        );
+        crate::model::phase::WORKERS.store(n as u64, Ordering::Relaxed);
         let slots: std::sync::Arc<Vec<std::sync::Arc<Slot>>> = std::sync::Arc::new(
             (0..n)
                 .map(|_| {
@@ -1032,3 +1050,23 @@ mod tests_workers;
 
 #[cfg(test)]
 mod tests_extra;
+
+#[cfg(test)]
+mod thread_tests {
+    use super::effective_threads;
+
+    #[test]
+    fn workers_leave_one_core_for_the_caller() {
+        assert_eq!(effective_threads(4, 4), 3);
+        assert_eq!(effective_threads(8, 4), 3);
+        assert_eq!(effective_threads(3, 4), 3);
+        assert_eq!(effective_threads(2, 4), 2);
+        assert_eq!(effective_threads(1, 4), 1);
+    }
+
+    #[test]
+    fn a_single_core_machine_still_gets_one_worker() {
+        assert_eq!(effective_threads(1, 1), 1);
+        assert_eq!(effective_threads(4, 1), 1);
+    }
+}

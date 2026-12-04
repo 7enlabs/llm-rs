@@ -1107,3 +1107,32 @@ not more workers: it is one more crossing removed.
 What a chunk costs in memory: 32 x 3072 f32 for the gated buffer, 400 KB, and the activation buffer
 32 x 1024, 128 KB. At the old default of 8 those were 100 KB and 32 KB, so this trades four times the
 scratch for a sixth of the wall clock.
+
+## What one crossing costs, and what `rest` is not
+
+`llm-pool-cost` dispatches the same 1024x1024 Q4_K matmul through the pool at each size and reports
+the mean, so the crossing has a number instead of a story. On this box, two runs:
+
+| pool | run one | run two |
+|---|---|---|
+| 1 | 9,2 us | 8,3 us |
+| 2 | 7,2 | 7,0 |
+| 3 | 59,5 | 5,5 |
+| 4 | 6,0 | 5,3 |
+
+Two things, one of which is a mistake I made and fixed. The first version of the bench built every
+pool inside the loop and never dropped one, so the last measurement ran on ten threads and four cores
+and reported **534 us**; it now drops each pool and waits 150 ms, and that number is gone. The second
+is that a 1024x1024 matmul is 0,5 MB, so it is cache resident and the parallel gain is only about
+1,4x: at this size the work per call is comparable to the crossing, which is the same arithmetic that
+killed moving attention and silu onto the workers.
+
+**`rest` is therefore not a crossing cost.** If a crossing is a few microseconds then two hundred of
+them are a millisecond, and the 250 ms the phase line calls `rest` has to be somewhere else: caller
+time no counter covers, or the caller waiting while the workers finish work that is genuinely long.
+The numbers do not yet say which, and they will not until `rest` is named the way `attention` was
+named two sections ago. That is the next instrument, and it is the only reason the last three attempts
+here went anywhere: every time a block got a counter, the guess about it turned out to be wrong.
+
+Also fixed while measuring: `Pool::new` now clamps the worker count to cores minus one, because the
+caller is a thread too and four workers plus a caller on four cores is five runnable threads.
