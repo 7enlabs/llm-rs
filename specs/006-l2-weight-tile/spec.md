@@ -813,3 +813,21 @@ What is left to do, in order, once the box is quiet:
 2. Vectorise `rope` (10,3 ms, sin/cos per head pair, currently per element).
 3. Only then re-measure the remainder with per-layer timers, because a quiet box is the only way to
    tell pool wait from arithmetic.
+
+## Rope: one table per position, 10,3 ms down to 1,8 ms
+
+`rope` recomputed `base.powf(2i/dim)` and `sin_cos` for every head of every layer of every token.
+A 25 token prompt is 2,15 million `powf` calls. The table depends only on the position, so it is now
+built once per position and shared by all 24 heads of all 28 layers, with the same arguments and
+therefore the same bits.
+
+| bucket | before | after |
+|---|---|---|
+| rope | 10,2 - 10,4 ms | **1,8 ms** |
+
+Text unchanged at 1, 2 and 3 threads, 61 tests green. Prefill on a quiet box (load 0,24):
+305,3 / 320,7 / 375,1 tok/s against a 302,4 baseline.
+
+The silo of the silu product did not move: allocating one buffer instead of 25 changed 4,2 ms to
+4,2 ms, which says the allocation was never the cost. What is left there is `f32::exp` per element,
+and vectorising it means an approximation, which is a quality decision, not a speed one.

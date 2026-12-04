@@ -776,6 +776,30 @@ pub fn silu(x: f32) -> f32 {
 }
 
 /// NeoX style rotation over one head, applied in place.
+/// The rotation table for one position: one `sin`, one `cos` per pair.
+///
+/// `rope` recomputed `base.powf(2i/dim)` and `sin_cos` for every head of every layer of every
+/// token: 2,15 million `powf` calls for a 25 token prompt. The table depends only on the position,
+/// so it is built once and reused by all 24 heads, with the same arguments and therefore the same
+/// bits.
+pub fn rope_table(pos: usize, dim: usize, base: f32) -> Vec<(f32, f32)> {
+    let half = dim / 2;
+    (0..half)
+        .map(|i| ((pos as f32) / base.powf((2 * i) as f32 / dim as f32)).sin_cos())
+        .collect()
+}
+
+/// Rotate a head with a table from [`rope_table`].
+pub fn rope_with(v: &mut [f32], table: &[(f32, f32)]) {
+    let half = v.len() / 2;
+    for (i, (s, c)) in table.iter().enumerate().take(half) {
+        let a = v[i];
+        let b = v[i + half];
+        v[i] = a * c - b * s;
+        v[i + half] = a * s + b * c;
+    }
+}
+
 pub fn rope(v: &mut [f32], pos: usize, base: f32) {
     let half = v.len() / 2;
     for i in 0..half {
@@ -1395,6 +1419,10 @@ impl Model {
         let inv = 1.0 / (hd as f32).sqrt();
         let start = kv.len;
         let batch = batch.max(1);
+        // One table per position, shared by every head of every layer.
+        let rope_tables: Vec<Vec<(f32, f32)>> = (0..tokens.len())
+            .map(|i| rope_table(start + i, hd, c.rope_base))
+            .collect();
         let mut logits: Vec<f32> = Vec::new();
         let mut cursor = 0;
 
@@ -1434,7 +1462,7 @@ impl Model {
                         let head = &mut q[s..s + hd];
                         let t_rp = phase::enabled().then(std::time::Instant::now);
                         rmsnorm_in_place(head, &layer.q_norm, c.eps);
-                        rope(head, pos, c.rope_base);
+                        rope_with(head, &rope_tables[cursor + b]);
                         if let Some(t) = t_rp {
                             phase::add(&phase::ROPE, t.elapsed().as_nanos());
                         }
@@ -1444,7 +1472,7 @@ impl Model {
                         let head = &mut k[s..s + hd];
                         let t_rp = phase::enabled().then(std::time::Instant::now);
                         rmsnorm_in_place(head, &layer.k_norm, c.eps);
-                        rope(head, pos, c.rope_base);
+                        rope_with(head, &rope_tables[cursor + b]);
                         if let Some(t) = t_rp {
                             phase::add(&phase::ROPE, t.elapsed().as_nanos());
                         }
@@ -1520,13 +1548,12 @@ impl Model {
                 let ups = shared2.next().unwrap_or_default();
                 let t_sl = phase::enabled().then(std::time::Instant::now);
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
+                let mut act_buf = vec![0f32; gates[0].len()];
                 for b in 0..n {
-                    let act: Vec<f32> = gates[b]
-                        .iter()
-                        .zip(&ups[b])
-                        .map(|(g, u)| silu(*g) * u)
-                        .collect();
-                    mlp_acts.push(quantize(&act));
+                    for ((slot, g), u) in act_buf.iter_mut().zip(&gates[b]).zip(&ups[b]) {
+                        *slot = silu(*g) * u;
+                    }
+                    mlp_acts.push(quantize(&act_buf));
                 }
                 if let Some(t) = t_sl {
                     phase::add(&phase::SILU, t.elapsed().as_nanos());
