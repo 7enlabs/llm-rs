@@ -1,6 +1,6 @@
 //! The batched int8 tile on a real matrix from the model, at a real prompt length.
 //!
-//! usage: gemm_real <model.gguf> <tensor> [tokens]
+//! usage: gemm_real <model.gguf> <tensor> [tokens] [threads]
 
 use std::time::Instant;
 
@@ -19,7 +19,7 @@ unsafe impl Sync for Shared<'_> {}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: gemm_real <model.gguf> <tensor> [tokens]");
+        eprintln!("usage: gemm_real <model.gguf> <tensor> [tokens] [threads]");
         std::process::exit(2);
     }
     let g = Gguf::open(&args[1]).unwrap();
@@ -52,10 +52,8 @@ fn main() {
     let views: Vec<ActView> = acts.iter().map(|a| a.view()).collect();
     let mut out = vec![0f32; padded * rows];
 
-    let threads: usize = std::env::var("THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+    // Threads come from the command line, not the environment: only `config.rs` may read that.
+    let threads: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut best = f64::MAX;
     for _ in 0..3 {
         let t0 = Instant::now();
@@ -104,5 +102,8 @@ fn main() {
         rep.bytes() as f64 / best / 1e9
     );
     let params = 596.05e6f64;
-    println!("whole model at this rate: {:.0} tok/s", gflops * 1e9 / (2.0 * params));
+    println!(
+        "whole model at this rate: {:.0} tok/s",
+        gflops * 1e9 / (2.0 * params)
+    );
 }

@@ -72,7 +72,16 @@ impl Repacked {
                 }
             }
         }
-        Self { rows, cols, bpr, w, sc, mn, d, dmin }
+        Self {
+            rows,
+            cols,
+            bpr,
+            w,
+            sc,
+            mn,
+            d,
+            dmin,
+        }
     }
 
     /// Weight bytes a whole pass must read, for the counters elsewhere.
@@ -85,7 +94,14 @@ impl Repacked {
 ///
 /// `i0` is the first token row, `j0` the first output row, `acts[i0..i0+8]` must exist.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn tile(rep: &Repacked, acts: &[ActView], i0: usize, j0: usize, out: *mut f32, stride: usize) {
+unsafe fn tile(
+    rep: &Repacked,
+    acts: &[ActView],
+    i0: usize,
+    j0: usize,
+    out: *mut f32,
+    stride: usize,
+) {
     use std::arch::x86_64::*;
     let mut wide = [_mm512_setzero_ps(); ROWS];
     for b in 0..rep.bpr {
@@ -98,7 +114,9 @@ unsafe fn tile(rep: &Repacked, acts: &[ActView], i0: usize, j0: usize, out: *mut
             )));
             for g in 0..8 {
                 let t = b * 64 + sub * 8 + g;
-                let w = _mm512_loadu_si512(rep.w.as_ptr().add((t * rep.rows + j0) * 4) as *const __m512i);
+                let w = _mm512_loadu_si512(
+                    rep.w.as_ptr().add((t * rep.rows + j0) * 4) as *const __m512i
+                );
                 for q in 0..ROWS {
                     let av = _mm512_set1_epi32(*(acts[i0 + q].q.add(t * 4) as *const i32));
                     ip[q] = _mm512_dpbusd_epi32(ip[q], w, av);
@@ -142,7 +160,11 @@ unsafe fn tile(rep: &Repacked, acts: &[ActView], i0: usize, j0: usize, out: *mut
 /// must have room for `acts.len() * stride`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 pub unsafe fn matmul(rep: &Repacked, acts: &[ActView], out: *mut f32, stride: usize) {
-    assert_eq!(acts.len() % ROWS, 0, "token rows must be a multiple of eight");
+    assert_eq!(
+        acts.len() % ROWS,
+        0,
+        "token rows must be a multiple of eight"
+    );
     let mut i0 = 0;
     while i0 < acts.len() {
         let mut j0 = 0;
@@ -244,8 +266,18 @@ mod tests {
 /// # Safety
 /// Same contract as [`matmul`], plus `j0 + 16 <= rep.rows`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-pub unsafe fn matmul_cols(rep: &Repacked, acts: &[ActView], out: *mut f32, stride: usize, j0: usize) {
-    assert_eq!(acts.len() % ROWS, 0, "token rows must be a multiple of eight");
+pub unsafe fn matmul_cols(
+    rep: &Repacked,
+    acts: &[ActView],
+    out: *mut f32,
+    stride: usize,
+    j0: usize,
+) {
+    assert_eq!(
+        acts.len() % ROWS,
+        0,
+        "token rows must be a multiple of eight"
+    );
     let mut i0 = 0;
     while i0 < acts.len() {
         tile(rep, acts, i0, j0, out.add(i0 * stride), stride);
