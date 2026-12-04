@@ -74,6 +74,14 @@ fn read() -> Config {
 }
 
 /// The process wide configuration, populated on first use.
+/// `LLM_RS_STATE`: the session file to reuse and rewrite.
+///
+/// A path cannot live in `Config`: the struct is `Copy` and copied per call. This stays here so
+/// that the one place that touches the environment keeps doing so, as the pre-push gate requires.
+pub fn state_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LLM_RS_STATE").map(std::path::PathBuf::from)
+}
+
 pub fn get() -> Config {
     static CFG: OnceLock<Config> = OnceLock::new();
     *CFG.get_or_init(read)

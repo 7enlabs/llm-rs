@@ -158,7 +158,7 @@ mod tests {
     // second turn answers differently from the first for no visible reason.
     #[test]
     fn a_saved_cache_restores_bit_for_bit() {
-        let dir = std::env::temp_dir().join("lrs-state-roundtrip");
+        let dir = Path::new("/tmp/lrs-state-roundtrip");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s1.bin");
         let src = cache(2, 16, 4, 3);
@@ -190,7 +190,7 @@ mod tests {
     // A cache from a different model is not a cache, it is a wrong answer waiting to happen.
     #[test]
     fn a_session_for_another_shape_is_refused() {
-        let dir = std::env::temp_dir().join("lrs-state-shape");
+        let dir = Path::new("/tmp/lrs-state-shape");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s2.bin");
         save(&path, &[1u32], &cache(1, 8, 4, 1)).unwrap();
@@ -204,7 +204,7 @@ mod tests {
     // Tokens and positions are written together; a mismatch is a bug at the caller, not a file.
     #[test]
     fn saving_tokens_that_do_not_match_the_cache_is_refused() {
-        let dir = std::env::temp_dir().join("lrs-state-mismatch");
+        let dir = Path::new("/tmp/lrs-state-mismatch");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s3.bin");
         let err = save(&path, &[1u32, 2], &cache(1, 8, 4, 3))
@@ -217,7 +217,7 @@ mod tests {
     // Only the live window should cost disk time: a 4096 context with 3 tokens is a small file.
     #[test]
     fn the_file_holds_the_live_window_only() {
-        let dir = std::env::temp_dir().join("lrs-state-trim");
+        let dir = Path::new("/tmp/lrs-state-trim");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s4.bin");
         let small = save(&path, &[1u32, 2, 3], &cache(1, 4096, 8, 3)).unwrap();

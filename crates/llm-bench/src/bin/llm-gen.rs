@@ -117,7 +117,7 @@ fn main() {
 
     // A session file turns the second turn into a sentence instead of a whole prompt: the tokens
     // already past the model come back with the cache they own.
-    let state_path = std::env::var_os("LLM_RS_STATE").map(std::path::PathBuf::from);
+    let state_path = llm_core::config::state_path();
     let mut start = 0usize;
     if let Some(p) = state_path.as_ref() {
         match llm_core::state::load(p, ctx, cfg.n_head_kv * cfg.head_dim) {
