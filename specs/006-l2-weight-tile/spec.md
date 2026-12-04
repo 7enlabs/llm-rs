@@ -891,3 +891,33 @@ how fast the kernel becomes.
 
 Next, in order: (1) shrink the 20% idle by pipelining the three matrices of a layer into one batch,
 (2) only then another kernel width, because 52 ms of kernel time is where the pass actually goes.
+
+## Two more slices: tried, slower, reverted. And the kernel now names itself
+
+**Item 1, the 20% idle.** Hypothesis: the caller runs one slice and then waits for the slowest
+worker, so splitting rows into two more slices than there are workers should even out the tail.
+Changed `parts = n + 1` to `n + 2`, five runs:
+
+```
+prefill 108,2 / 113,7 / 123,0 / 140,3 / 141,0 ms      (n + 1: 66,2 - 92,6)
+worker/thread 52,7 - 57,4                              rest 44,7 - 78,7
+```
+
+Worse by half. More slices than workers means the caller's own slice finishes early and it then waits
+for a longer queue, so the tail grows instead of shrinking. Reverted. The idle is not a slicing
+problem: it is that the caller has 9 ms of its own work (rope, silu, norm, attention) between two
+batches, and while it does that the workers have nothing queued.
+
+**Item 2, the kernel, now with a name.** Added worker-side counters per weight format:
+
+```
+worker/thread 53,9 - 59,5   [q4k 29,7 / 29,8 / 29,9 / 31,5   q6k 11,6 - 11,9   other 11,8 - 17,8]
+```
+
+So of 54 ms of kernel time per thread, **Q4_K is 30 ms**, Q6_K is 12, and the remaining 12 is the
+non-packed kinds. That is where the next kernel change goes, and it is a bigger target than Q6_K ever
+was: the whole 512 bit experiment in this file was aimed at the 12 ms half.
+
+Status: four negative experiments, one negative slicing attempt, two real wins (pinning, rope table),
+and a prompt pass that is now 54 ms of kernels with names, 9 ms of measured elementwise and 4-8 ms of
+everything else.

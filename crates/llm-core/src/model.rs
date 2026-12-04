@@ -116,6 +116,11 @@ pub mod phase {
     pub static WORKER: AtomicU64 = AtomicU64::new(0);
     /// How many workers the pool runs, so a summed worker time can be compared with wall clock.
     pub static WORKERS: AtomicU64 = AtomicU64::new(1);
+    /// The same worker nanoseconds, split by weight format, so "the kernel is 52 ms" says which
+    /// kernel.
+    pub static WQ4: AtomicU64 = AtomicU64::new(0);
+    pub static WQ6: AtomicU64 = AtomicU64::new(0);
+    pub static WOTHER: AtomicU64 = AtomicU64::new(0);
     static ON: AtomicU64 = AtomicU64::new(u64::MAX);
 
     pub fn enabled() -> bool {
@@ -153,6 +158,9 @@ pub mod phase {
         let av = ATTVEC.load(Ordering::Relaxed) as f64 / 1e6;
         let workers = WORKERS.load(Ordering::Relaxed).max(1) as f64;
         let wk = WORKER.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let wq4 = WQ4.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let wq6 = WQ6.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let wother = WOTHER.load(Ordering::Relaxed) as f64 / 1e6 / workers;
         let rate = |ns: u64, b: u64| {
             if ns == 0 {
                 0.0
@@ -175,7 +183,7 @@ pub mod phase {
             ),
         );
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} worker/thread {wk:.1} rest {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} worker/thread {wk:.1} [q4k {wq4:.1} q6k {wq6:.1} other {wother:.1}] rest {}",
             s.0,
             s.1,
             s.2,

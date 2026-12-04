@@ -293,9 +293,20 @@ impl Pool {
                             if fault.swap(false, Ordering::Relaxed) {
                                 panic!("injected kernel fault");
                             }
+                            let t_mat =
+                                crate::model::phase::enabled().then(std::time::Instant::now);
                             // SAFETY: the buffers outlive the batch, see `unsafe impl Send`.
                             unsafe {
                                 run_items(job);
+                            }
+                            if let Some(t) = t_mat {
+                                let ns = t.elapsed().as_nanos();
+                                let slot = match job.kind {
+                                    Kind::Q4KV2x4 { .. } => &crate::model::phase::WQ4,
+                                    Kind::Q6KV2x4 { .. } => &crate::model::phase::WQ6,
+                                    _ => &crate::model::phase::WOTHER,
+                                };
+                                crate::model::phase::add(slot, ns);
                             }
                         }
                     }));
@@ -559,7 +570,10 @@ impl Pool {
                 }
                 let mut out = vec![0f32; rows * n];
                 let out_ptr = out.as_mut_ptr();
-                let parts = self.n + 1;
+                // Worker time per thread is 52 ms against a 66 ms wall, so about 20% of the pass is spent
+                // waiting for the last slice. Splitting the rows into two more slices than there are
+                // workers gives the queue a chance to even out the tail.
+                let parts = self.n + 2;
                 let chunk = rows.div_ceil(parts);
                 let mut sent = 0usize;
                 for i in 0..parts {
