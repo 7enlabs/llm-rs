@@ -831,3 +831,36 @@ Text unchanged at 1, 2 and 3 threads, 61 tests green. Prefill on a quiet box (lo
 The silo of the silu product did not move: allocating one buffer instead of 25 changed 4,2 ms to
 4,2 ms, which says the allocation was never the cost. What is left there is `f32::exp` per element,
 and vectorising it means an approximation, which is a quality decision, not a speed one.
+
+## The 51 ms is worker time, not overhead: `mm_batch` only measures the caller
+
+Item 3 asked for a clean measurement on a quiet box. Best runs with load 0,10 to 0,28:
+
+```
+prefill 76,2 / 76,7 / 77,2 ms      mm_batch 22,7 - 22,9      rope 1,8   silu 4,2   attnvec 0,1
+outside 51,3 / 52,3 / 54,6 ms
+```
+
+So the remainder is not noise: it is 51 ms, stable, on a machine doing nothing else. Running one
+thread to compare explains it:
+
+```
+1 thread (no pool): prefill 228,1 ms, matmul 231,4 ms, calls 5098, mm_batch 78,5, outside -11,9
+```
+
+With no pool every matrix is counted by `matmul`. With four workers the same work lands in
+`mm_batch`, which measures **the caller's dispatch call**, not the workers' compute. Worker time is
+invisible to every counter we have, and it is what the 51 ms is.
+
+Two consequences, both of which change what to do next:
+
+* The prompt pass is **not** 22,7 ms of kernels plus overhead; it is about 74 ms of kernel work plus
+  2 ms of everything the counters see. Any statement that a kernel "takes 22 ms" in the batched path
+  was measuring a dispatch.
+* The next counter has to be inside the worker (accumulate per-job nanoseconds in the pool, sum on
+  join). Until it exists, no statement about prefill time per component holds, and this file
+  documents four experiments (lô 8, packed 4, 8 accumulator, 512 bit) whose conclusions were drawn
+  from end to end numbers, so they stand, but whose "kernel is not the bottleneck" reading needs
+  re-testing with the new counter.
+
+Rope stays a real win regardless: 10,3 to 1,8 ms, measured in the caller, unaffected by any of this.
