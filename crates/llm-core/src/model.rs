@@ -2071,6 +2071,8 @@ pub struct I8Layer {
 pub struct I8Weights {
     pub layers: Vec<I8Layer>,
     pub bytes: usize,
+    /// How many matrices the integer kernel could not take, and so ran the old per token path.
+    pub fell_back: usize,
 }
 
 impl I8Weights {
@@ -2082,6 +2084,7 @@ impl I8Weights {
             }
         }
         let mut bytes = 0;
+        let mut fell_back = 0;
         let layers: Vec<I8Layer> = m
             .layers
             .iter()
@@ -2099,14 +2102,20 @@ impl I8Weights {
                     &row.wq, &row.wk, &row.wv, &row.wo, &row.gate, &row.up, &row.down,
                 ]
                 .into_iter()
-                .flatten()
                 {
-                    bytes += r.bytes();
+                    match r {
+                        Some(rep) => bytes += rep.bytes(),
+                        None => fell_back += 1,
+                    }
                 }
                 row
             })
             .collect();
-        Self { layers, bytes }
+        Self {
+            layers,
+            bytes,
+            fell_back,
+        }
     }
 }
 
@@ -2203,10 +2212,32 @@ impl Model {
                         crate::gemm_i8::matmul_threaded(r, views, out, r.rows, threads)
                     },
                     None => {
-                        for (b, a) in act.iter().enumerate().take(pad) {
-                            let row = m.gemv(a);
-                            out[b * rows..(b + 1) * rows].copy_from_slice(&row);
-                        }
+                        // A matrix the integer kernel cannot take still has to keep up, so the token
+                        // rows are split the same way the tile splits output rows. One matrix per
+                        // layer falls back here, and doing it serially swallowed the whole win.
+                        let base = out.as_mut_ptr() as usize;
+                        let slice = pad.div_ceil(threads.max(1));
+                        std::thread::scope(|sc| {
+                            for w in 0..threads.max(1) {
+                                let lo = w * slice;
+                                if lo >= pad {
+                                    break;
+                                }
+                                let hi = (lo + slice).min(pad);
+                                sc.spawn(move || {
+                                    for b in lo..hi {
+                                        let row = m.gemv(&act[b]);
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                row.as_ptr(),
+                                                (base as *mut f32).add(b * rows),
+                                                rows,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
                     }
                 }
                 GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));

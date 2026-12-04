@@ -81,9 +81,10 @@ fn main() {
         let t0 = Instant::now();
         let w = llm_core::model::I8Weights::build(&model);
         println!(
-            "int8 prefill: {} MB repacked in {:.0} ms",
+            "int8 prefill: {} MB repacked in {:.0} ms, {} matrices fell back to the old path",
             w.bytes / 1_000_000,
-            t0.elapsed().as_secs_f64() * 1000.0
+            t0.elapsed().as_secs_f64() * 1000.0,
+            w.fell_back
         );
         Some(w)
     } else {

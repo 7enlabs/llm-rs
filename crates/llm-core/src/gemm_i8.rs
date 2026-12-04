@@ -26,9 +26,11 @@ pub struct Repacked {
     pub rows: usize,
     pub cols: usize,
     pub bpr: usize,
-    /// `w[(group * rows + row) * 4 + d]`: four consecutive inner values of one output row, sixteen
-    /// output rows per 512-bit load.
-    pub w: Vec<u8>,
+    /// Still four bits per value: per tile of sixteen output rows, per group of four inner values,
+    /// thirty two bytes holding sixteen rows by four nibbles. Unpacked inside the kernel, so a pass
+    /// reads half of what an int8 copy of the weights would cost. `w4.len() == cols * rows / 2`
+    /// rounded up to whole tiles.
+    pub w4: Vec<u8>,
     /// Transposed metadata: every one of these is indexed `[block][output row]`, so sixteen lanes of a
     /// tile read sixteen adjacent entries and the whole epilogue stays in registers.
     pub sc: Vec<i16>,
@@ -38,11 +40,15 @@ pub struct Repacked {
 }
 
 impl Repacked {
-    /// Unpack once, at load, and never split a nibble again. Costs four times the matrix in memory.
+    /// Reorder the nibbles once, at load, so a tile reads them as one sequential stream. The values
+    /// stay four bits; expanding them to bytes costs a pass twice the bandwidth, and on this box the
+    /// pass is bandwidth bound, which is how the int8 version lost to the four wide kernel.
     pub fn new(p: &PackedQ4KV2) -> Self {
         let (rows, cols) = (p.rows, p.cols);
         let bpr = p.blocks_per_row();
-        let mut w = vec![0u8; cols * rows];
+        let tiles = rows.div_ceil(16);
+        let groups = cols / 4;
+        let mut w4 = vec![0u8; tiles * groups * 32];
         for r in 0..rows {
             for b in 0..bpr {
                 for c in 0..4 {
@@ -51,17 +57,21 @@ impl Repacked {
                         let byte = p.qs[base + i];
                         let lo_v = b * QK_K + c * 64 + i;
                         let hi_v = lo_v + 32;
-                        // Layout: one contiguous block per tile of sixteen output rows, and inside it
-                        // the four values of a group at the tile row's offset. A tile then reads a
-                        // single sequential stream, which is what the DRAM wants; the naive
-                        // `[group][row]` order jumped 4096 bytes per load and ran at 1.3 GB/s.
-                        let tiles = rows.div_ceil(16);
-                        let groups = cols / 4;
-                        let at =
-                            |v: usize| ((r / 16) * groups + v / 4) * 64 + (r % 16) * 4 + (v % 4);
-                        let _ = tiles;
-                        w[at(lo_v)] = byte & 0x0f;
-                        w[at(hi_v)] = byte >> 4;
+                        // Byte `lane*2` holds values v and v+1, byte `lane*2+1` holds v+2 and
+                        // v+3, low nibble before high, which is the order the unpack reads back.
+                        let at = |v: usize| {
+                            ((r / 16) * groups + v / 4) * 32 + (r % 16) * 2 + (v % 4) / 2
+                        };
+                        let mut put = |v: usize, n: u8| {
+                            let i = at(v);
+                            if v % 2 == 0 {
+                                w4[i] |= n;
+                            } else {
+                                w4[i] |= n << 4;
+                            }
+                        };
+                        put(lo_v, byte & 0x0f);
+                        put(hi_v, byte >> 4);
                     }
                 }
             }
@@ -84,7 +94,7 @@ impl Repacked {
             rows,
             cols,
             bpr,
-            w,
+            w4,
             sc,
             mn,
             d,
@@ -94,8 +104,28 @@ impl Repacked {
 
     /// Weight bytes a whole pass must read, for the counters elsewhere.
     pub fn bytes(&self) -> usize {
-        self.w.len()
+        self.w4.len() + self.sc.len() * 2 + self.mn.len() + (self.d.len() + self.dmin.len()) * 4
     }
+}
+
+/// Four bit values to four byte values, sixteen output rows at a time.
+///
+/// The stored word for one output row holds `a | b<<4 | c<<8 | d<<12`, so a mask and three shifts
+/// spread the nibbles into the four bytes `vpdpbusd` multiplies against four activations. Ten
+/// instructions per thirty two bytes, and those bytes serve eight token rows, so the unpack is not
+/// what costs: it is the half of the stream it saves.
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn unpack(p: *const u8) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    let z = _mm512_cvtepu16_epi32(_mm256_loadu_si256(p as *const __m256i));
+    // a is already in place; the other three move up by four, eight and twelve bits.
+    let a = _mm512_and_si512(z, _mm512_set1_epi32(0x0000_000f));
+    let b = _mm512_slli_epi32(_mm512_and_si512(z, _mm512_set1_epi32(0x0000_00f0)), 4);
+    let c = _mm512_slli_epi32(_mm512_and_si512(z, _mm512_set1_epi32(0x0000_0f00)), 8);
+    let d = _mm512_slli_epi32(_mm512_and_si512(z, _mm512_set1_epi32(0x0000_f000)), 12);
+    let ab = _mm512_or_si512(a, b);
+    let cd = _mm512_or_si512(c, d);
+    _mm512_or_si512(ab, cd)
 }
 
 /// One tile: eight token rows against sixteen output rows.
@@ -122,9 +152,7 @@ unsafe fn tile(
             )));
             for g in 0..8 {
                 let t = b * 64 + sub * 8 + g;
-                let w = _mm512_loadu_si512(
-                    rep.w.as_ptr().add(((j0 / 16) * (rep.cols / 4) + t) * 64) as *const __m512i,
-                );
+                let w = unpack(rep.w4.as_ptr().add(((j0 / 16) * (rep.cols / 4) + t) * 32));
                 for q in 0..ROWS {
                     let av = _mm512_set1_epi32(*(acts[i0 + q].q.add(t * 4) as *const i32));
                     ip[q] = _mm512_dpbusd_epi32(ip[q], w, av);

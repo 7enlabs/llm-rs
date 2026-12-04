@@ -1604,3 +1604,29 @@ The fix is to stop expanding: keep the weights at four bits and unpack the nibbl
 which halves the stream. llama.cpp does 852 tok/s with a 225 ms pass over those same 372 MB, so its
 effective rate is 1.65 GB/s. Reaching that rate with half the bytes we read today is the whole
 remaining job.
+
+## Four bits in memory, unpacked in the kernel: 356 tok/s, and the fallback was the thief
+
+The weights stay at four bits. Per tile of sixteen output rows and group of four inner values the
+repack stores thirty two bytes, and `unpack` spreads those nibbles into the four bytes `vpdpbusd`
+wants with a mask and three shifts, ten instructions per thirty two bytes that then serve eight token
+rows. A pass reads 238 MB instead of the 596 MB the int8 copy cost.
+
+| pass, 192 tokens, three threads | median | tok/s |
+|---|---|---|
+| four wide pooled | 664.3 ms | 289.0, spread 21.7% |
+| nibble tile, first try | 772.8 ms | 248.4 |
+| nibble tile, threaded fallback | **538.6 ms** | **356.5, spread 3.2%** |
+
+Halving the bytes changed nothing, which was the useful surprise: the pass was never bandwidth bound.
+The time was going somewhere else. One matrix per layer, `ffn_down`, is Q6_K and could not enter the
+integer kernel, so it ran the old per token GEMV on the calling thread with nothing else in flight:
+34 GFLOP of the 169 GFLOP in a pass, serially, about 126 ms of the 486. Splitting that fallback across
+the same three threads took the pass from 250 to 356 tok/s and left the variance at 3.2% instead of 21.7%.
+
+Correctness after all of it: `llm-eval 24` at **12/12**, top-1 agreement **6/6**, largest logit gap
+1.06, unchanged from the int8 version.
+
+What is left, with its measured cost: `ffn_down` still costs about 126 ms a pass in the fallback and
+would cost about 90 ms in a kernel that understood six bit blocks; attention and the activation
+quantisation account for the 283 ms outside the GEMM timer, and attention alone is roughly half of it.
