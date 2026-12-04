@@ -1469,3 +1469,28 @@ has `avx512_vnni`, sixteen 32-bit lanes per register and thirty-two registers, s
 four chunks fits.
 
 That is the next piece of work, and it is a kernel, not a scheduling change.
+
+## The eight wide AVX-512 kernel is bit exact, halves the weight reads, and is ten percent slower
+
+Written and measured, then taken back out. The kernel loads one 32-byte weight chunk, splits it into a
+64-byte register holding low nibbles then high nibbles, which is the order the activation panel already
+stores those 64 values, so eight activations score against one row in a single pass with no shuffle.
+Unit test `eight_match_four` asserts the result equals two four-wide calls, and the engine agrees:
+logits delta 0,000000 and top-1 6/6 between four and eight activations per dispatch, 12/12 on eval.
+
+| shape, three workers | tok/s |
+|---|---|
+| four activations, the shipped path | **276** |
+| eight activations, wide kernel | 251 |
+| eight activations, four workers | 249 |
+| six activations, wide kernel | 247 |
+
+The reason is the machine, not the code: this is Zen 4, and a 512-bit integer multiply-add is issued as
+two 256-bit micro-ops. The kernel therefore does not buy width, only pays for the four `inserti64x4`
+that assemble each weight and scale register. Halving the weight bytes cannot compensate, which also
+settles the question the byte counter raised: at 54 GB/s aggregate with most reads already in cache, the
+bytes were never the constraint.
+
+Removed rather than kept behind a flag. The dispatch, the config field and the kernel are gone, the
+same way the two-row kernel and the wide AVX2 variant went, because a path nobody calls and that loses
+on this hardware is debt, not an option.
