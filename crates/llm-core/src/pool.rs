@@ -580,6 +580,14 @@ impl Pool {
             // activations, but the rows still have to be shared, because the vocabulary projection
             // alone is 151936 rows and running it on one thread costs ten times what it saves.
             if let Mat::Q6KV2(pack) = m {
+                // OFF: the kernel is right now (row 0 matches `row_scalar` to the last digit), but the
+                // batched path still returns thread dependent logits: "Paris." at one thread, "is is"
+                // at two and three. Row level parity at three shapes passes, so the defect is in the
+                // wiring rather than the arithmetic, and the per-token path stays until it is found.
+                let _ = pack;
+                return None;
+            }
+            if let Mat::Q6KV2(pack) = m {
                 let rows = pack.rows;
                 let bpr = pack.blocks_per_row();
                 let mut views = [ActView {
