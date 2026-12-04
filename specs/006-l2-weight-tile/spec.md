@@ -1277,3 +1277,29 @@ So the next lever is not concurrency and not a faster kernel in the arithmetic s
 dispatch per stage over all 32 activations**, which needs a kernel that keeps a weight block hot while
 it walks the eight activation groups. Weights read once instead of eight times, dispatches down from
 32 per layer to 4.
+
+## The wide dispatch was built, measured, and taken back out
+
+The hypothesis looked solid: with four activations per dispatch a layer streams its weight rows eight
+times, so one dispatch over the whole 32 token chunk should read them once. The kernel change was small
+because the row loop already existed; the job grew from 4 views to 32 and walked the same row for every
+group of four.
+
+Six interleaved rounds on the same prompt in the same session, `LLM_RS_WIDE=0` against `1`:
+
+| | runs (tok/s) | median |
+|---|---|---|
+| narrow | 289,9 / 311,8 / 210,5 / 274,8 / 313,6 / 283,7 | **286,8** |
+| wide | 238,8 / 249,6 / 250,5 / 236,9 / 263,6 / 224,0 | **244,2** |
+
+**15% slower**, and consistent: five of six pairs went the same way. Output was bit identical, so it
+was a pure performance question.
+
+Why it failed is the useful part. A weight row for this model is about 1,7 KB, and one layer's rows are
+about 1,8 MB, which sits in L2 or L3 on this box. The eight passes were therefore already served from
+cache and never paid DRAM. What the wide job did change is granularity: one job now covers eight times
+more work, so the same five row slices balance worse across three workers and one caller, and the tail
+grows. The cache win was imaginary and the balance cost was real.
+
+Reverted rather than kept behind a flag: a slower path with no caller is debt, and the flag would have
+been a way of not choosing.
