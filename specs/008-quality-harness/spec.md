@@ -54,3 +54,37 @@ step: four bits for `v` only, keeping `down` at six, or Q5_K for both.
 
 What this proves about the harness: it pays for itself on its first use. Speed alone would have shipped
 the second row of that table.
+
+## Which six bit tensor is the sensitive one: it is `down`, not `v`
+
+The switch takes a selector now (`LLM_RS_Q6_TO_Q4=v|down|all`), so each tensor is judged on its own:
+
+| selector | score | note |
+|---|---|---|
+| off | **7/12** | default |
+| `v` | **7/12** | no answer lost |
+| `down` | 6/12 | the whole regression |
+| `all` | 6/12 | same as `down` |
+
+So the earlier result was not "four bits is too coarse", it was "`ffn_down` at four bits is too coarse".
+`attn_v` goes to four bits and keeps every answer, and the six bit kernel time falls from 11,4 to
+9,1 ms per thread (q4k 30,2, worker/thread 49,5 against 50,5-54,9 before).
+
+Prefill with `v` at four bits, five runs: 329,7 / 278,1 / 346,3 / 347,9 / 269,3 against 326,6 / 303,1 /
+339,0 / 334,2 / 240,6 with it off. Median 329,7 against 326,6, which is +1% and inside the box noise.
+The honest reading: bytes and kernel time both went the right way, the prompt pass did not visibly
+move, and quality did not.
+
+Kept as a flag, off by default. Turning it on by default would need the same seven-of-twelve result on
+a second model, because one 0,6B model that keeps its answers is not evidence about a 7B one.
+
+## Q5_K for `v` and `down`: not done, and why
+
+Q5_K is a format this crate does not have: it needs a packer, an AVX2 kernel and a row path, and the
+repack tables in llama.cpp are the only reference for the 6 bit sub-block layout. That is a build, not
+a flag, and starting it without a measured reason would repeat the pattern this file keeps recording:
+a week of kernel work aimed at half of the bytes.
+
+The measured reason to build it, if anyone wants one: `down` at four bits costs one answer, `down` at
+six bits costs 2,3 ms per thread of kernel time. Q5_K sits between those two points, and this harness
+can score it in five seconds once a tensor exists to score.

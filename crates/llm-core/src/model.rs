@@ -1007,7 +1007,13 @@ impl Model {
                     }
                     // Stream the tensor: `token_embd` alone is 127 MB and holding the raw
                     // copy next to the packed one is what pushed peak memory over the line.
-                    if crate::config::get().q6_to_q4 {
+                    let to_four = match crate::config::get().q6_to_q4 {
+                        Some("all") => true,
+                        Some("v") => t.name.contains("attn_v"),
+                        Some("down") => t.name.contains("ffn_down"),
+                        _ => false,
+                    };
+                    if to_four {
                         // Six bits to four: the same tensor, a third fewer bytes, and the harness
                         // says whether the answers survive. Not applied to `token_embd`, which has
                         // its own switches and is measured on its own.
