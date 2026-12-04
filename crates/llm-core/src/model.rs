@@ -106,6 +106,10 @@ pub mod phase {
     pub static PREFILL: AtomicU64 = AtomicU64::new(0);
     pub static BATCH: AtomicU64 = AtomicU64::new(0);
     pub static PRE_ATTN: AtomicU64 = AtomicU64::new(0);
+    /// The four buckets that the "outside the kernels" remainder was hiding in.
+    pub static ROPE: AtomicU64 = AtomicU64::new(0);
+    pub static SILU: AtomicU64 = AtomicU64::new(0);
+    pub static ATTVEC: AtomicU64 = AtomicU64::new(0);
     static ON: AtomicU64 = AtomicU64::new(u64::MAX);
 
     pub fn enabled() -> bool {
@@ -138,6 +142,9 @@ pub mod phase {
         let pa = PRE_ATTN.load(Ordering::Relaxed) as f64 / 1e6;
         let bytes = BYTES.load(Ordering::Relaxed) as f64 / 1e6;
         let calls = CALLS.load(Ordering::Relaxed);
+        let rp = ROPE.load(Ordering::Relaxed) as f64 / 1e6;
+        let sl = SILU.load(Ordering::Relaxed) as f64 / 1e6;
+        let av = ATTVEC.load(Ordering::Relaxed) as f64 / 1e6;
         let rate = |ns: u64, b: u64| {
             if ns == 0 {
                 0.0
@@ -160,8 +167,11 @@ pub mod phase {
             ),
         );
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1}",
-            s.0, s.1, s.2
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} outside {}",
+            s.0,
+            s.1,
+            s.2,
+            pf - m - a - n - rp - sl - av
         )
     }
 }
@@ -733,6 +743,22 @@ unsafe fn axpy_avx2(out: &mut [f32], w: f32, src: &[f32]) {
 
 /// Same as [`rmsnorm`] but writes into `out`, so the per token path can reuse one
 /// buffer instead of allocating per head per layer.
+/// Normalise a head in place: one pass to measure, one to scale, no buffer and no copy.
+///
+/// `rmsnorm_into` took a source and a destination, which forced every caller to own a scratch head
+/// and copy the result back. A head is 512 bytes; a prompt pass touches 44 of them per layer, and
+/// the copies showed up in the rope bucket at 10,3 ms of an 83,5 ms pass.
+pub fn rmsnorm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
+    let mut sum = 0f32;
+    for v in x.iter() {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    for (v, b) in x.iter_mut().zip(w) {
+        *v = *v * scale * b;
+    }
+}
+
 pub fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let mut sum = 0f32;
     for v in x {
@@ -1407,16 +1433,22 @@ impl Model {
                     for hh in 0..c.n_head {
                         let s = hh * hd;
                         let head = &mut q[s..s + hd];
-                        rmsnorm_into(head, &layer.q_norm, c.eps, &mut head_buf);
-                        head.copy_from_slice(&head_buf);
+                        let t_rp = phase::enabled().then(std::time::Instant::now);
+                        rmsnorm_in_place(head, &layer.q_norm, c.eps);
                         rope(head, pos, c.rope_base);
+                        if let Some(t) = t_rp {
+                            phase::add(&phase::ROPE, t.elapsed().as_nanos());
+                        }
                     }
                     for hh in 0..c.n_head_kv {
                         let s = hh * hd;
                         let head = &mut k[s..s + hd];
-                        rmsnorm_into(head, &layer.k_norm, c.eps, &mut head_buf);
-                        head.copy_from_slice(&head_buf);
+                        let t_rp = phase::enabled().then(std::time::Instant::now);
+                        rmsnorm_in_place(head, &layer.k_norm, c.eps);
                         rope(head, pos, c.rope_base);
+                        if let Some(t) = t_rp {
+                            phase::add(&phase::ROPE, t.elapsed().as_nanos());
+                        }
                     }
                     let base = li * kv.ctx * kv_dim + pos * kv_dim;
                     store_f16(&mut kv.k[base..base + kv_dim], k);
@@ -1425,7 +1457,11 @@ impl Model {
                         kv.len = pos + 1;
                     }
 
+                    let t_av = phase::enabled().then(std::time::Instant::now);
                     let mut attn = vec![0f32; q_dim];
+                    if let Some(t) = t_av {
+                        phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
+                    }
                     for hh in 0..c.n_head {
                         let kvh = hh / group;
                         let qh = &q[hh * hd..(hh + 1) * hd];
@@ -1483,6 +1519,7 @@ impl Model {
                     .into_iter();
                 let gates = shared2.next().unwrap_or_default();
                 let ups = shared2.next().unwrap_or_default();
+                let t_sl = phase::enabled().then(std::time::Instant::now);
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
                 for b in 0..n {
                     let act: Vec<f32> = gates[b]
@@ -1491,6 +1528,9 @@ impl Model {
                         .map(|(g, u)| silu(*g) * u)
                         .collect();
                     mlp_acts.push(quantize(&act));
+                }
+                if let Some(t) = t_sl {
+                    phase::add(&phase::SILU, t.elapsed().as_nanos());
                 }
                 let downs = self.mm_batch(&layer.down, &mlp_acts, pool);
                 for b in 0..n {

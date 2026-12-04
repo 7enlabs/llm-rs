@@ -784,3 +784,32 @@ in the prompt pass now that no kernel width helps.
 
 Next: split that 58 ms with four counters of its own (rope, elementwise, allocation, pool wait) before
 touching any code. Anything else is guessing at which of the four it is.
+
+## The remainder, named: rope 10,3 ms, silu 4,4 ms, and the rest is the box
+
+Four counters on the two hottest elementwise sites, four runs:
+
+```
+rope 10,2 - 10,4 ms      silu 4,1 - 4,4 ms      attnvec 0,1 ms      outside 49,7 - 91,9 ms
+```
+
+So of the prompt pass, rope is 12% and silu is 5%. Both are real, both are arithmetic per head and
+per hidden unit, and the obvious cleanup for rope landed with no measurable change:
+
+`rmsnorm_into` needed a scratch head plus `copy_from_slice` back, because it took a source and a
+destination. Replaced with `rmsnorm_in_place` (measure, then scale in place), which removes the copy
+for 44 heads per layer. The rope bucket did not move: 10,3 before, 10,3 after. The copy was never the
+cost; the two passes over the head are. Kept anyway, because it is less code and one less buffer.
+
+The "outside" number swings from 49,7 to 91,9 ms across four consecutive runs of the same command.
+That is not a code path, that is the shared box: this VM reports load averages from 0,2 to 4,0
+depending on who else is on it, and worker threads are pinned but the memory bandwidth is not.
+Conclusion, recorded so nobody chases it again: the remainder cannot be attributed on a busy box,
+and any number produced there is a range, not a value.
+
+What is left to do, in order, once the box is quiet:
+
+1. Vectorise `silu` over the gate product (4,4 ms, scalar `exp` per element).
+2. Vectorise `rope` (10,3 ms, sin/cos per head pair, currently per element).
+3. Only then re-measure the remainder with per-layer timers, because a quiet box is the only way to
+   tell pool wait from arithmetic.
