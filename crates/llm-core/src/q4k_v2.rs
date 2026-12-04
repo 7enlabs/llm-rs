@@ -97,6 +97,79 @@ unsafe fn requant_32_avx2(src: *const i8, dst: *mut i8, inv: f32) -> i32 {
     _mm_cvtsi128_si32(s)
 }
 
+/// Quantise straight into the form the tile takes: one scale per 256 values, integer sums per 32.
+///
+/// The two step path quantised with one scale per 32 and then re-quantised that result with one
+/// scale per 256, walking every value twice and rounding it twice. Both steps only ever produced
+/// this structure, so the intermediate was pure cost.
+pub fn quantize_k(x: &[f32]) -> ActQ8K {
+    assert!(
+        x.len().is_multiple_of(QK_K),
+        "activation must be a whole number of super blocks"
+    );
+    let nb = x.len() / QK_K;
+    let mut q = vec![0i8; x.len()];
+    let mut d = vec![0f32; nb];
+    let mut bsum = vec![0i32; nb * 8];
+    let avx = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+    for b in 0..nb {
+        let start = b * QK_K;
+        let scale = {
+            #[cfg(target_arch = "x86_64")]
+            if avx {
+                // SAFETY: start..start+QK_K is inside `x` and `q`.
+                let (scale, _) = unsafe {
+                    crate::quant::quantize_block_avx2(
+                        x.as_ptr().add(start),
+                        QK_K,
+                        q.as_mut_ptr().add(start),
+                    )
+                };
+                scale
+            } else {
+                quantize_scalar(&x[start..start + QK_K], &mut q[start..start + QK_K])
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                quantize_scalar(&x[start..start + QK_K], &mut q[start..start + QK_K])
+            }
+        };
+        d[b] = scale;
+        for sub in 0..8 {
+            let mut sum = 0i32;
+            for v in &q[start + sub * 32..start + sub * 32 + 32] {
+                sum += *v as i32;
+            }
+            bsum[b * 8 + sub] = sum;
+        }
+    }
+    ActQ8K { q, d, bsum }
+}
+
+fn quantize_scalar(x: &[f32], q: &mut [i8]) -> f32 {
+    let mut maxabs = 0f32;
+    for v in x {
+        maxabs = maxabs.max(v.abs());
+    }
+    if maxabs == 0.0 {
+        return 0.0;
+    }
+    let scale = maxabs / 127.0;
+    for (dst, v) in q.iter_mut().zip(x) {
+        *dst = (*v / scale).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
 pub fn requantize(act: &ActQ8) -> ActQ8K {
     let n = act.q.len();
     assert!(
@@ -606,6 +679,34 @@ mod tests {
     use super::*;
     use crate::q4k::{gemv_q4k, pack_q4_k};
     use crate::quant::quantize;
+
+    /// One pass and two passes must land on the same values: the intermediate only existed to be
+    /// thrown away, not to change the arithmetic.
+    #[test]
+    fn one_pass_quantiser_matches_the_two_pass_one() {
+        let x: Vec<f32> = (0..512)
+            .map(|i| (((i * 17) % 251) as f32 - 125.0) / 41.0)
+            .collect();
+        let one = quantize_k(&x);
+        let two = requantize(&quantize(&x));
+        assert_eq!(one.d.len(), two.d.len());
+        for b in 0..one.d.len() {
+            let (a, c) = (one.d[b], two.d[b]);
+            assert!(
+                (a - c).abs() <= 1e-5 * c.abs().max(1.0),
+                "block {b}: {a} vs {c}"
+            );
+        }
+        for i in 0..x.len() {
+            let b = i / QK_K;
+            let got = one.q[i] as f32 * one.d[b];
+            let want = two.q[i] as f32 * two.d[b];
+            assert!(
+                (got - want).abs() <= 1.01 * one.d[b],
+                "i{i}: {got} vs {want}"
+            );
+        }
+    }
 
     fn synthetic(rows: usize, cols: usize) -> Vec<u8> {
         let bpr = cols / QK_K;

@@ -1743,3 +1743,17 @@ block of eight tokens. Swapping the two loops, row tile outside and token blocks
 tile's weights serve every block: **305.9 ms, 627.7 tok/s, spread 4.9%, `llm-eval` 12/12**. Smaller
 than the loop count suggests (about 1,5%), which says the matrix was already being served from L2
 between blocks; the change is kept because it costs nothing and removes the dependence on that luck.
+
+### One quantisation pass instead of two: 678 tok/s
+
+Activations were quantised with one scale per 32 values and then re-quantised that result with one
+scale per 256, walking every value twice and rounding it twice. Both steps only ever produced the
+structure the tile reads, so `q4k_v2::quantize_k` writes it directly, and the per-32 form is now built
+only when a matrix actually needs it (`iell_back > 0`; zero for this model). The gate half of that is
+`one_pass_quantiser_matches_the_two_pass_one`.
+
+**283.1 ms, 678.1 tok/s, spread 4.6%, `llm-eval` 12/12.** Quantisation went from 24 ms to 14 ms; the
+pass gained 23 ms more than that, which is the allocator work of the intermediate that no longer
+exists.
+
+Where the 283 ms sits now: GEMM 159, quantisation 14, attention 43, everything else 67.

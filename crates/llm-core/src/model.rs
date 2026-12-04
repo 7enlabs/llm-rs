@@ -2355,16 +2355,22 @@ impl Model {
         let mut wide: Vec<crate::q4k_v2::ActQ8K> = Vec::with_capacity(pad);
         let mut scratch = Vec::new();
 
+        // The per-32 form is only read by a matrix the tile cannot take, so it is only built when
+        // this model actually has one.
+        let need_act8 = i8.fell_back > 0;
         let mut quant_all = |xs: &[f32],
                              rows: usize,
                              act: &mut Vec<ActQ8>,
                              wide: &mut Vec<crate::q4k_v2::ActQ8K>| {
+            wide.clear();
             for b in 0..pad {
                 let lo = b.min(n - 1) * rows;
-                act[b] = quantize(&xs[lo..lo + rows]);
+                let a = &xs[lo..lo + rows];
+                wide.push(crate::q4k_v2::quantize_k(a));
+                if need_act8 {
+                    act[b] = quantize(a);
+                }
             }
-            wide.clear();
-            wide.extend(act.iter().map(crate::q4k_v2::requantize));
         };
 
         let mut x = vec![0f32; n * embd];

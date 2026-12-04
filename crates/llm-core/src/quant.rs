@@ -42,7 +42,7 @@ impl ActQ8 {
 /// call, and it vectorises.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) -> (f32, i32) {
+pub(crate) unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) -> (f32, i32) {
     use std::arch::x86_64::*;
     let sign = _mm256_set1_ps(-0.0);
     let mut vmax = _mm256_setzero_ps();
