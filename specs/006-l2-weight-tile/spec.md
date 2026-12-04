@@ -1054,3 +1054,30 @@ nothing, and the reason is in the table: half the wall is not the matmuls.
 660, all of it serial and all of it elementwise. Parallelising exactly those four, with no approximation
 and no change to any arithmetic, would bring the wall to about 540 ms, a 1,2x. That is an estimate from
 the table, not a measurement, and it is the next thing to earn.
+
+## Handing attention and silu to the workers: bit exact, quality intact, and no faster
+
+`Kind::Chunk` plus `Pool::chunked` were added so the pool could run work that is not a row of a weight
+matrix: silu over the 3072 gated values of a token, and attention one head at a time. Each chunk writes
+its own slice, so nothing is shared and nothing changes numerically. Then a 193 token prompt:
+
+| | prefill | 12 questions | logits, 1 thread against 4 |
+|---|---|---|---|
+| serial caller (before) | 800-830 ms | 10/12 | — |
+| heads and silu on the workers | 750-860 ms | **10/12** | **0,000000** |
+
+Both gates pass and the speed does not move. The reason is arithmetic that could have been done before
+writing the code: one head at 193 positions is 193 x 64 multiply-adds twice, about 6 us of work, and a
+dispatch is the same order. Sixteen heads per layer per token is sixteen round trips to save 100 us.
+Reverted, because a new job kind that buys nothing is a cost with no return.
+
+**The measurement that nearly fooled me.** The serial build measured 650-672 ms in one session and
+800-830 ms in the next, same box, load average 0.14, no code change in between. Judged across sessions,
+the parallel version looked 20% faster; judged against a baseline taken in its own window, it is a tie.
+So: any change smaller than 20% has to be measured against the other variant **in the same session,
+alternating**, or the number is the box talking, not the code. This is the same rule the bench script
+already applies to tok/s, and it applies to prefill wall clock too.
+
+What the table does establish: attention is 15% and silu 5% of the pass, both exact, and both too small
+individually to be worth a round trip. Reducing them means overlapping them with the next layer's
+matmul, which is a change to the shape of the loop, not a change to where they run.
