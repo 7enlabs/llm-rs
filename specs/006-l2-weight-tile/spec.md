@@ -682,3 +682,42 @@ Text identical at 1, 2 and 3 threads: `Paris. The capital of France`.
 Not done: merging the three matrices into a single job so the widened block is also read once from
 memory by each worker. The profile says the remaining 22,5 ms is spread thin, so that one needs its
 own measurement before it earns the unsafe code.
+
+## The packed four-activation kernel is gone, and the gate says the engine is whole
+
+Once the pool's four-activation arm called `row_ptrs` on a per-row base, nothing in production
+reached `row4_avx2`, `row4_avx512` or `row4_ptrs` any more: their only caller was the parity test that
+had been written to defend them. Deleting the three functions removed 210 lines of unsafe SIMD that no
+run could execute. The parity tests that remain cover the path that ships: four activations through
+`gemm_batch` must equal four calls of `gemv`, on real shapes and on 2 and 3 workers.
+
+`scripts/production_gate.sh` on the box, Qwen3-0.6B Q4_K_M:
+
+```
+PASS  T6 determinism, temp 0, 2 runs            d2f742f7054cae5e25938c281a22e61b
+PASS  T6 same text at 1 and 4 threads           d2f742f7054cae5e25938c281a22e61b
+PASS  T2 throughput, 4 threads                  123,2 tok/s (target 95, best of 5)
+PASS  T3 stream bandwidth, Q6_K v2              22,8 GB/s (target 18,2)
+PASS  T3 stream bandwidth, Q4_K v2              22,8 GB/s (target 18,2)
+PASS  T4 first token, reuse over the ceiling     480 ms, 3,54x of 31,7 GB/s (target 2,5)
+PASS  T5 peak RSS over model plus KV            0,37x (target 1,25x)
+PASS  T7 correctness tests                      cargo test, 55 passed
+gate: PASS
+```
+
+T6 is the line that used to fail: the same greedy text at one thread and at four.
+
+## Where the SIMD question actually stands
+
+A build with AVX2, AVX512 and FMA turned off, which is the shape of code an ARM or WASM build runs,
+was measured on the same prompt and the same box:
+
+| build | prefill median, 5 runs |
+|---|---|
+| AVX2 + AVX512 dispatch | 315,7 tok/s |
+| no AVX2, no FMA, no AVX512 | **325,4 tok/s** (332,1 / 330,6 / 272,9 / 325,4 / 212,8) |
+
+Both produce `Paris. The capital of France`. The scalar path is not slower at this shape, which means
+porting the Q4_K/Q6_K kernels to NEON or WASM SIMD has no measured payoff here. What the profile does
+show is 22,5 ms of the 78,2 ms prefill outside the kernels: widening, allocation and the pool round
+trip. That is where the next work goes, not into more instruction sets.

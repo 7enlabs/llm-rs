@@ -151,49 +151,6 @@ fn gemm_batch_matches_four_gemv_calls() {
 // The four-activation kernel against the scalar reference. This one guards the arithmetic and stays
 // green whether or not the pool dispatches to it.
 #[cfg(target_arch = "x86_64")]
-#[test]
-fn row4_matches_scalar_on_the_same_row() {
-    use crate::dequant::Q6_K_SIZE;
-    let cols = 512;
-    let bpr = cols / 256;
-    let rows = 8;
-    let mut raw = Vec::new();
-    for i in 0..rows * bpr {
-        let mut b = vec![0u8; Q6_K_SIZE];
-        b[192..194].copy_from_slice(&((0x2600i16).wrapping_add((i as i16) * 37)).to_le_bytes());
-        b[208..210].copy_from_slice(&((0x0400u16).wrapping_add((i as u16) * 91)).to_le_bytes());
-        for (j, slot) in b.iter_mut().enumerate().take(192) {
-            *slot = ((i * 31 + j * 17) % 256) as u8;
-        }
-        raw.extend(b);
-    }
-    let pack = crate::q6k_v2::pack(&raw, rows, cols);
-    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
-    let wide = crate::q4k_v2::requantize(&quantize(&x));
-    for r in 0..rows {
-        let want = crate::q6k_v2::row_scalar(&pack, r, &wide);
-        let mut out = [0f32; 4];
-        unsafe {
-            crate::q6k_v2::row4_ptrs(
-                pack.ql.as_ptr(),
-                pack.qh.as_ptr(),
-                pack.si.as_ptr(),
-                pack.d.as_ptr(),
-                bpr,
-                r,
-                &[wide.q.as_ptr()],
-                &[wide.d.as_ptr()],
-                &mut out,
-            );
-        }
-        assert!(
-            (out[0] - want).abs() < 1e-3,
-            "row {r}: row4 {} vs scalar {want}",
-            out[0]
-        );
-    }
-}
-
 // The Q4_K four-activation path was never compared against four `gemv` calls; only Q6 was.
 #[cfg(target_arch = "x86_64")]
 #[test]
