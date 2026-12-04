@@ -854,6 +854,11 @@ unsafe fn axpy_avx2(out: &mut [f32], w: f32, src: &[f32]) {
 /// and copy the result back. A head is 512 bytes; a prompt pass touches 44 of them per layer, and
 /// the copies showed up in the rope bucket at 10,3 ms of an 83,5 ms pass.
 pub fn rmsnorm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        unsafe { rmsnorm_in_place_avx512(x, w, eps) };
+        return;
+    }
     let mut sum = 0f32;
     for v in x.iter() {
         sum += v * v;
@@ -861,6 +866,40 @@ pub fn rmsnorm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
     let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
     for (v, b) in x.iter_mut().zip(w) {
         *v = *v * scale * b;
+    }
+}
+
+/// The same normalisation, sixteen values per instruction.
+///
+/// This runs 129.000 times per prefill, once per head per token per layer, over 128 values each,
+/// so the scale and multiply are worth widening even though the reduction is not.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn rmsnorm_in_place_avx512(x: &mut [f32], w: &[f32], eps: f32) {
+    use std::arch::x86_64::*;
+    let n = x.len().min(w.len());
+    // The sum stays sequential. Adding it in sixteen lanes changes the low bits, and on this model
+    // that was enough to flip one greedy answer in `llm-eval`; the scaling below is bit for bit the
+    // same expression as the scalar loop, so it can be widened for free.
+    let mut sum = 0f32;
+    for v in x.iter() {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    let s = _mm512_set1_ps(scale);
+    let mut i = 0;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(x.as_ptr().add(i));
+        let wv = _mm512_loadu_ps(w.as_ptr().add(i));
+        _mm512_storeu_ps(
+            x.as_mut_ptr().add(i),
+            _mm512_mul_ps(_mm512_mul_ps(v, s), wv),
+        );
+        i += 16;
+    }
+    while i < n {
+        x[i] = x[i] * scale * w[i];
+        i += 1;
     }
 }
 
@@ -2158,6 +2197,26 @@ mod tests {
     }
 
     #[test]
+    fn rmsnorm_matches_the_scalar_definition() {
+        for n in [128usize, 1024, 7] {
+            let x0: Vec<f32> = (0..n).map(|i| (i as f32 - 3.0) / 11.0).collect();
+            let w: Vec<f32> = (0..n).map(|i| 0.5 + (i % 5) as f32 / 4.0).collect();
+            let eps = 1e-6;
+            let mut got = x0.clone();
+            rmsnorm_in_place(&mut got, &w, eps);
+            let sum: f32 = x0.iter().map(|v| v * v).sum();
+            let scale = 1.0 / (sum / n as f32 + eps).sqrt();
+            for i in 0..n {
+                let want = x0[i] * scale * w[i];
+                assert!(
+                    (got[i] - want).abs() < 1e-6 * want.abs().max(1.0),
+                    "n{n} i{i}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn silu_matches_formula() {
         assert!((silu(0.0) - 0.0).abs() < 1e-6);
         assert!((silu(1.0) - 0.7310586).abs() < 1e-4);
@@ -2320,6 +2379,11 @@ impl Model {
         let mut v = Vec::new();
         let mut attn = vec![0f32; n * q_dim];
         let (mut t_quant, mut t_attn) = (0f64, 0f64);
+        // The rotation depends only on the position, so the table is built once per prompt
+        // instead of a `powf` and a `sin_cos` per pair per head per layer: 5,2 million of them.
+        let rope_tables: Vec<Vec<(f32, f32)>> = (0..n)
+            .map(|i| rope_table(start + i, c.head_dim, c.rope_base))
+            .collect();
         let mut gate = Vec::new();
         let mut up = Vec::new();
         for (li, layer) in self.layers.iter().enumerate() {
@@ -2393,12 +2457,12 @@ impl Model {
                 for hh in 0..c.n_head {
                     let sl = b * qr + hh * c.head_dim;
                     rmsnorm_in_place(&mut q[sl..sl + c.head_dim], &layer.q_norm, c.eps);
-                    rope(&mut q[sl..sl + c.head_dim], pos, c.rope_base);
+                    rope_with(&mut q[sl..sl + c.head_dim], &rope_tables[b]);
                 }
                 for hh in 0..c.n_head_kv {
                     let sl = b * kr + hh * c.head_dim;
                     rmsnorm_in_place(&mut k[sl..sl + c.head_dim], &layer.k_norm, c.eps);
-                    rope(&mut k[sl..sl + c.head_dim], pos, c.rope_base);
+                    rope_with(&mut k[sl..sl + c.head_dim], &rope_tables[b]);
                 }
                 let base = li * kv.ctx * kv_dim + pos * kv_dim;
                 store_f16(&mut kv.k[base..base + kv_dim], &k[b * kr..b * kr + kv_dim]);

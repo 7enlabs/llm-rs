@@ -1701,3 +1701,37 @@ figure is no longer the place where the two implementations differ.
 
 Also removed: a zero fill of every output buffer before the kernel overwrote it, about 300 MB of
 memset per pass. It measured inside the noise, which is worth knowing before reaching for it again.
+
+## The rotation was calling powf five million times: 618 tok/s
+
+The integer path rotated every head with `rope`, the version that computes
+`base.powf(2i/dim)` and `sin_cos` for every pair: **5,2 million `powf` calls and 5,2 million `sin_cos`
+calls per 192 token pass**, because the rotation depends only on the position and was being
+recomputed per head per layer per token. The four bit path next door already used a table; the integer
+path did not. Building the table once per prompt (`rope_tables`, 192 entries of 64 pairs) removed it.
+
+| pass, 192 tokens, three threads | median | tok/s |
+|---|---|---|
+| four wide pooled | 792.2 ms | 242.4 |
+| tile, every matrix, attention threaded | 440.4 ms | 435.9 |
+| `silu` vectorised | 392.9 ms | 488.6 |
+| **rotation table** | **310.5 ms** | **618.4, spread 6.0%** |
+
+`llm-eval 24` **12/12**, logits unchanged from the previous build (max gap 2.789330, mean 0.22808930,
+top-1 6/6), which is what a rotation table should do: same numbers, computed once.
+
+### A one line change that broke a greedy answer, and the limit it found
+
+Widening the whole of `rmsnorm_in_place` to AVX-512, reduction included, measured **638.5 tok/s** and
+dropped `llm-eval` to **11/12**: the "largest ocean" prompt answered "Atlantic" and then ran on into
+the next question. Summing 128 squares in sixteen lanes instead of in order changes the low bits of the
+scale, and this model is small enough that a different low bit flips one greedy token. So the reduction
+stays sequential and only the scale and multiply are widened; that version is **618.4 tok/s, 12/12**.
+The lesson is not "avoid SIMD", it is that a 0.6B model is a sensitive instrument and the eval set is
+the only thing that says so.
+
+Threads, same session: 2 gives 474 tok/s, 3 gives 604 to 618, 4 gives 601, 6 gives 609 on a four vCPU
+box. Three stays.
+
+Where the 310 ms sits: GEMM 170, quantisation 24, attention 44, everything else 72. The GEMM is now
+55% of the pass and its own ceiling, measured on a cached matrix, is 132 ms, so the two are close.
