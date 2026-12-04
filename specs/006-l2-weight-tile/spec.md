@@ -1339,3 +1339,31 @@ reaches into every consumer of `mm_batch`.
 
 Reverted. The next attempt on this line has to start with a micro-benchmark of the kernel alone, not
 with an engine A/B, because two engine runs now say the same thing and cost half an hour each.
+
+## The two row kernel is correct and invisible, and the box cannot resolve under ten percent
+
+The pair kernel was written, proved bit identical to two single row calls by
+`two_rows_match_two_single_rows`, and measured against the single row path in one session with
+fourteen interleaved rounds:
+
+| | median | min | max | spread |
+|---|---|---|---|---|
+| two rows per kernel call | **293,8** | 221,1 | 319,1 | 33,4% |
+| one row per kernel call | **291,3** | 230,3 | 316,5 | 29,6% |
+
+**+0,9%.** The two paths are indistinguishable, and the reason is in the right hand columns: the same
+binary on the same prompt in the same session ranges over thirty percent. That spread is the finding.
+
+At thirty percent spread and fourteen samples, the smallest effect this method can resolve is roughly
+ten percent. Every number this session used to accept or reject a change has been nine times finer
+graded than the instrument can see. The 15% and 20% losses were real because they cleared the floor.
+The 1% and 6% readings that came before them were coin flips read as signals, mine included.
+
+Reverted. Two consequences for whoever picks this up:
+
+1. No further micro-optimisation may be judged by running the engine once and comparing. It needs a
+   bench that loops the kernel in process on a pinned core, with the median of many rounds, and the
+   engine pass reserved for the last check.
+2. The variance itself is worth one look, because a thirty percent spread on a fixed prompt usually
+   means the run is sharing the box with something, or the CPU is throttling. Until that is ruled out,
+   no small change can be trusted, in either direction.
