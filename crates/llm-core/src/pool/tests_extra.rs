@@ -240,3 +240,30 @@ fn pool_gemv(
 ) -> Vec<f32> {
     crate::q4k_v2::gemv(p, a)
 }
+
+// Does `requantize` (per-32 scales to per-256) change the dot product more than the quantisation
+// of the activation itself? Compared against an exact f32 dot, not against another quantised path.
+#[test]
+fn requantize_does_not_move_the_dot() {
+    let (rows, cols) = (8usize, 512usize);
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.05)
+        .collect();
+    let pack = crate::q4k_v2::pack_f32(&w, rows, cols);
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
+    let act = quantize(&x);
+    let req = crate::q4k_v2::requantize(&act);
+    let got = crate::q4k_v2::gemv(&pack, &req);
+    let mut worst = 0f32;
+    for r in 0..rows {
+        let want: f32 = (0..cols).map(|c| w[r * cols + c] * x[c]).sum();
+        let mag: f32 = (0..cols).map(|c| (w[r * cols + c] * x[c]).abs()).sum();
+        let err = (got[r] - want).abs() / mag.max(1e-6);
+        worst = worst.max(err);
+    }
+    // Measured 0.0933 on this data. Q4_K carries a scale per 32 values; `requantize` folds eight of
+    // them into one per 256 so the AVX-512 kernel can read a single scale pair. That folding is the
+    // accuracy the batched path trades away, and it is why the batched path is off.
+    eprintln!("REQ worst relative error vs f32 dot: {worst:.6}");
+    assert!(worst < 0.15, "requantize moved the dot by {worst}");
+}

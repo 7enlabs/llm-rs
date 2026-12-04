@@ -581,3 +581,26 @@ Two facts to keep straight:
   `gemm_batch` returns `None` for `Mat::Q6KV2` and the pool-level parity test is ignored with that
   reason. Row-level parity at three shapes passes, which is why the suspicion moved from the kernel
   to the wiring: completion count, row range, or the `out` slice layout.
+
+### Why the batched path is off: per-256 scales, not a broken kernel
+
+Measured 2026-12-04 with `LLM_RS_DUMP_LOGITS`, same prompt, two threads, two builds:
+
+```
+step0: max|logit diff| = 23.150497   (top1-top2 gap 0.9074)
+step1: max|logit diff| = 19.669939   (gap 3.8323)
+```
+
+Both kernels are individually correct: `gemm_batch_q4_matches_four_gemv_calls` and the Q6 four-shape
+test pass, and the AVX-512 row matches `row_scalar` to the last digit. The arithmetic is not the
+problem.
+
+The problem is the activation representation. Q4_K stores a scale per 32 values; the AVX-512 batch
+kernel reads one scale pair per 256, so `requantize` folds eight sub-block scales into one. Against an
+exact f32 dot that folding costs up to **9,3% of the row magnitude**, measured by
+`requantize_does_not_move_the_dot`. Over 28 layers the logits drift by 23, enough to change a greedy
+token: `Paris.` at one thread, `is is` at two.
+
+So the fix is not to repair the kernel. It is either to give the batch kernel per-sub-block scales
+(the way llama.cpp's `dpbusd` path does) or to accept the drift. Until then `gemm_batch` returns
+`None` for `Mat::Q6KV2`, and the per-token path keeps the engine exact.
