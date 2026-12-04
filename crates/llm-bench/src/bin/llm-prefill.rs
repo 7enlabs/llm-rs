@@ -84,6 +84,8 @@ fn main() {
         passes
     );
 
+    // Rows times activations, over the model's own tensors: this says whether the pass asked the
+    // kernels for as many weight bytes as the weights actually hold, or for many times more.
     let mut ms: Vec<f64> = Vec::new();
     for i in 0..passes {
         // A fresh cache per pass, allocated outside the timed region: the pass writes its own keys
@@ -95,6 +97,13 @@ fn main() {
             std::process::exit(1);
         }
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        if i == 0 {
+            let (jobs, bytes) = llm_core::pool::take_shape();
+            println!(
+                "first pass asked for {:.0} MB of weights in {jobs} jobs",
+                bytes as f64 / 1e6
+            );
+        }
         ms.push(dt);
         println!(
             "pass {i}: {dt:.1} ms, {:.1} tok/s",

@@ -1433,3 +1433,39 @@ one of the four threads. Removed.
 
 Which leaves the honest peak of this engine as measured: **296 tok/s at three workers**, 2,5x one core.
 Against a target of 533 that is a factor of 1,8, and there is no fourth core to buy it with.
+
+## What the pass actually asks for: 35 GB of weights, 29 571 jobs, and a 54 GB/s aggregate
+
+The pool now counts jobs and weight bytes, and `llm-prefill` prints them for the first pass. One pass
+over a 192 token prompt on a model whose weights are about 200 MB:
+
+| | measured | what the batch path needs |
+|---|---|---|
+| weight bytes asked for | **35,3 GB** | 9,6 GB (48 groups of four tokens × 200 MB) |
+| dispatches | **29 571** | same order, 48 × 28 layers × 4 stages × 5 slices |
+| pass time | 654 ms | |
+| aggregate, bytes over time | **54 GB/s** | single thread streams 18,8 GB/s |
+
+Three readings, and each one closes a door.
+
+**The bytes are 3,7 times more than the batch path needs**, which means part of the pass still runs per
+token rather than per group of four. But the aggregate is 54 GB/s, far above the 18,8 GB/s a single
+thread can stream from memory, so most of those reads are cache hits. Volume is not the limit.
+
+**22 µs per dispatch** at 1,2 MB each. That is 150 to 300 ms of the 654 ms if every dispatch costs
+5-10 µs of push and wait, which would be a quarter to a half of the pass. But halving the dispatches,
+which eight activations per job does exactly, was measured slower by fifteen percent. So the dispatch
+count is not the limit either.
+
+**Per thread the engine reaches 13,5 GB/s while the same kernel standalone on cached data reaches
+35,5 GB/s.** That 2,6x is the whole gap, and it is not arithmetic: it is that in the engine each weight
+row serves only four activations and is then dropped, while the standalone bench repeats one tensor
+until it lives in L1.
+
+So the only lever left is the one that failed twice for the wrong reason: keep each weight row in
+registers while it serves **eight** activations instead of four, and do that inside one kernel call with
+wide registers, rather than two sequential four-wide passes that serialise and lose the tail. This box
+has `avx512_vnni`, sixteen 32-bit lanes per register and thirty-two registers, so eight activations by
+four chunks fits.
+
+That is the next piece of work, and it is a kernel, not a scheduling change.

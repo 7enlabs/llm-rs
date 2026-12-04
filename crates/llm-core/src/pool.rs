@@ -135,6 +135,20 @@ fn effective_threads(requested: usize, cores: usize) -> usize {
     requested.max(1).min(ceiling)
 }
 
+/// Jobs pushed and rows covered, so a run can say how many bytes it actually asked the kernels for.
+static JOBS: AtomicU64 = AtomicU64::new(0);
+/// Weight bytes the kernels were asked to read, at 0,55 bytes per value: the packed forms differ,
+/// and this only has to be close enough to tell one pass over the weights from eight.
+static BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Jobs and weight bytes pushed since the last read, and the reset that goes with it.
+pub fn take_shape() -> (u64, u64) {
+    (
+        JOBS.swap(0, Ordering::Relaxed),
+        BYTES.swap(0, Ordering::Relaxed),
+    )
+}
+
 /// Nanoseconds the caller has spent blocked in `wait_group`, process wide.
 ///
 /// A prompt pass either spends its wall time doing caller work or waiting for the workers. This is
@@ -423,6 +437,9 @@ impl Pool {
 
     /// Hand one job to worker `idx` and make sure it is awake.
     fn push(&self, idx: usize, job: Job) {
+        JOBS.fetch_add(1, Ordering::Relaxed);
+        let values = (job.end - job.start) as u64 * job.n as u64 * job.cols as u64;
+        BYTES.fetch_add((values as f64 * 0.55) as u64, Ordering::Relaxed);
         self.pending[job.group as usize].fetch_add(1, Ordering::Release);
         self.slots[idx].jobs.lock().unwrap().push_back(job);
         self.slots[idx].seq.fetch_add(1, Ordering::Release);
