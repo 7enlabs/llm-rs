@@ -498,3 +498,36 @@ against single-threaded `gemv`, then the same for `gemm_batch`, then the layer.
 
 Until that is green, treat thread counts above one as unverified, and do not repeat the thread
 scaling table above as evidence of anything.
+
+## The four-activation Q6 kernel was wrong, and the numbers above it are void
+
+Root cause of the parallel-path defect, found by a pool-level parity test
+(`gemm_batch_matches_four_gemv_calls`): the batched Q6_K kernel disagrees with four plain `gemv`
+calls on the very first row.
+
+```
+act 0 row 0:  -1.6639156 (four gemv calls)   vs   -25.840818 (gemm_batch)
+```
+
+Not a split boundary, not a race: row zero is already wrong, so the arithmetic inside the
+four-activation body is wrong. The path was on by default for prefill, which is why the first token
+came out as "All" instead of "Paris" at two threads and why long generations looped.
+
+**Action taken:** `gemm_batch` returns `None` for `Mat::Q6KV2` again, so prefill falls back to the
+per-token path. Verified with the same prompt:
+
+```
+threads=1 -> Paris   threads=2 -> Paris   threads=3 -> Paris
+```
+
+**Every multi-thread throughput number earlier in this file is void**, because they were measured
+with this path enabled. Re-measured on the corrected code, five runs each, prompt of 25 tokens:
+
+| threads | prefill tok/s (5 runs) | median |
+|---|---|---|
+| 1 | 108.7, 106.7, 110.5, 110.1, 107.0 | **108.7** |
+| 2 | 264.5, 264.7, 267.3, 267.9, 238.1 | **264.7** |
+| 3 | 296.2, 303.8, 268.8, 303.5, 273.6 | **296.2** |
+
+Against llama.cpp at 809.9 tok/s that is **36.6%**, not the 42% claimed before. Decode is unaffected
+by this defect: it never used the batched path.
