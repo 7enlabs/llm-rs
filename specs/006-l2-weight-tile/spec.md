@@ -405,3 +405,22 @@ Seven runs each, median, same prompt at four threads:
 Against llama.cpp's 809.9 tok/s on this model the engine is at 42%. The parity test
 `the_batched_rows_match_one_at_a_time` covers the new body, so a wrong lane order fails the suite
 rather than the benchmark.
+
+### Thread scaling on this box, measured, and one experiment that did not pay
+
+Same prompt, median of five runs each, `LLM_RS_THREADS` varied:
+
+| threads | prefill | mm_batch | matmul (own share) |
+|---|---|---|---|
+| 1 | 229.4 ms | 201.3 ms | 224.7 ms |
+| 2 | 84.3 ms | 59.6 ms | 15.7 ms |
+| 4 | 86.7 ms | 62.5 ms | 13.4 ms |
+
+Two threads reach the four-thread time. Raising `SPIN_ROUNDS` from 20 000 to 80 000 to keep the
+workers hotter changed nothing (74.1 ms at four threads, 73.0 before) and was reverted. The reading
+that fits all three numbers: past two threads the limit is the machine, not the scheduler. This box
+is a shared four-vCPU sandbox and the earlier notes in `specs/004` already record it as noisy, so
+four-thread numbers on it understate what the kernel does elsewhere.
+
+Which means the next prefill step has to be measured on a quiet machine, or on a per-thread basis
+(instructions retired, not wall clock), otherwise the effect of the change is smaller than the noise.
