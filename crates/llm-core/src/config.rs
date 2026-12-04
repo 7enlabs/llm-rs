@@ -82,7 +82,11 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(8),
+            // Thirty-two, not eight: a prompt pass pays one round trip per chunk per layer, and
+            // `rest` in the phase report, which is that round trip, was a quarter of the wall clock.
+            // Measured on a 193 token prompt, six alternating runs each, medians 281,5 against 245,1
+            // tok/s. The buffers a chunk needs are 32 x 3072 f32, about 400 KB.
+            .unwrap_or(32),
     }
 }
 

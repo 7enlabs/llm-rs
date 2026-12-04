@@ -1081,3 +1081,29 @@ already applies to tok/s, and it applies to prefill wall clock too.
 What the table does establish: attention is 15% and silu 5% of the pass, both exact, and both too small
 individually to be worth a round trip. Reducing them means overlapping them with the next layer's
 matmul, which is a change to the shape of the loop, not a change to where they run.
+
+## Fewer round trips, not faster kernels: the chunk is now 32 tokens
+
+The phase report says a quarter of a prompt pass is `rest`, and `rest` is the caller waiting for a
+round trip. The cheapest way to shrink it is to take fewer round trips, which is one line: the prefill
+chunk went from 8 tokens to 32.
+
+193 token prompt, prefill only, four alternating rounds each in one session:
+
+| chunk | runs | median |
+|---|---|---|
+| 8 | 264,4 / 226,9 / 259,3 / 226,5 | 243,6 tok/s |
+| 32 | 267,2 / 309,6 / 275,9 / 287,7 | **281,8 tok/s** |
+
+Every chunk-32 run beat the median of chunk-8, and the gain is 15,7%. Nothing about the arithmetic
+changes: the same tokens, the same kernels, the same order inside a token. `llm-logits-diff` on eight
+and thirty-two: **max delta 0,000000**, six of six tokens identical. Quality 10/12.
+
+Worth recording against the previous section: handing attention and silu to the workers bought nothing,
+and taking a quarter of the round trips away bought 15%. Both point the same way. The cost in this loop
+is the crossing, not the work on either side of it. So the next thing to try is not a faster kernel and
+not more workers: it is one more crossing removed.
+
+What a chunk costs in memory: 32 x 3072 f32 for the gated buffer, 400 KB, and the activation buffer
+32 x 1024, 128 KB. At the old default of 8 those were 100 KB and 32 KB, so this trades four times the
+scratch for a sixth of the wall clock.
