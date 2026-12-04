@@ -91,3 +91,27 @@ Consequences, recorded now so task 2 starts from the right place:
 
 The acceptance target stays at 260 ms, but the expected path is now "share the unpack across eight
 activations" rather than "move fewer bytes from DRAM".
+
+## Task 2 result: sharing the unpack across four activations buys nothing
+
+Restored the packed four activation kernel (`row4_avx2`, unpack once per block, four accumulators),
+with the 512 bit body switched off: that body is what wrote `zeros=[0,0,0,1]` into the fourth
+activation, which is why the same build produced `Paris.` at one thread and `is is` at two.
+
+Correctness: fixed. `Paris. The capital of France` at 1, 2 and 3 threads, 57 tests green.
+
+Speed: no gain.
+
+| four activation arm | prefill median, 5 runs |
+|---|---|
+| one unpack per activation (`row_ptrs` x4) | 302,4 tok/s |
+| one unpack per block (`row4_avx2`) | 294,3 tok/s (294,3 / 271,0 / 311,4 / 189,1 / 328,9) |
+
+Reverted. So neither the memory traffic (task 1) nor the unpack (task 2) is what the prompt pass is
+waiting on at four activations. What is left is the arithmetic per activation and the loop structure:
+the row kernel issues about 10,7 multiply-adds per instruction and reaches 2,39 instructions per
+cycle, which is where the earlier probe in spec 004 pointed as well.
+
+The next honest experiment is not a wider tile but a shorter inner loop: 8 activations with 8
+accumulators in one register-resident pass, which is what `row4_avx512` was trying to be before it
+proved wrong. It needs a register budget written down before the code, and it is not a loop bound.
