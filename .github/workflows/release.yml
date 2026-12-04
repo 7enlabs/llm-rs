@@ -1,10 +1,11 @@
 name: release
-# Tagged builds, x86 64 only for now.
+# Tagged builds: linux (x86 64, arm64), macOS (arm64, x86 64), windows (x86 64).
 #
-# Two operating systems, two architectures, three artifacts. aarch64 joined on 2026-12-03, the day
+# Five artifacts over three operating systems. aarch64 linux joined on 2026-12-03, the day
 # `cargo check --target aarch64-unknown-linux-gnu --all-targets` reached zero errors, with the CI
-# job that keeps it there in the same commit. macOS cannot be built here: see the note in the
-# matrix.
+# job that keeps it there in the same commit. macOS joined the same day, after the account was
+# given runner access; `ci.yml` carries a macOS test job so a missing runner fails on a push
+# rather than on a tag.
 # Every `${{ }}` below is a value from this file's own matrix, never from an event payload, and
 # every shell use of the tag name is quoted. Nothing here takes untrusted input.
 on:
@@ -26,12 +27,15 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          # macOS is out again, and this time with the corrected reason. On 2026-12-03 the repo went
-          # public on the assumption that private-plus-free-plan was the block. It was not: the job
-          # still dies in one second with "The configuration 'macos-14-arm64-us-default' is not
-          # supported", so this account has no macOS runner at all, public or private. Recorded
-          # rather than retried; the code itself has no barrier, `cargo check --target
-          # x86_64-apple-darwin` is clean.
+          # macOS joined on 2026-12-03, once the account had runner access. `macos-14` is arm64 and
+          # `macos-13` is x86_64 on GitHub's fleet, which is why the two mac entries name different
+          # labels rather than one label and two targets.
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-13
+            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip

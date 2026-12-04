@@ -67,3 +67,17 @@ jobs:
   # The production gate is not here on purpose: it reads a 418 MB model and measures bandwidth
   # against the machine it runs on, so a shared runner would report the runner's neighbours, not
   # the engine. It runs on the work box, and its output is recorded in specs/004.
+
+  # macOS was added back on 2026-12-03 after the account was given runner access. The job is here,
+  # not only in the release matrix, because a release job that dies on a missing runner wastes a
+  # tag: this one fails on a push instead, where nothing is published.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: it builds and runs on macOS
+        run: cargo test --release --lib
