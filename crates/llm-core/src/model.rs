@@ -1406,7 +1406,6 @@ impl Model {
                 .map(|t| self.tok_embd.row(*t as usize))
                 .collect();
             let mut scores = vec![0f32; kv.ctx];
-            let mut head_buf = vec![0f32; hd];
 
             for (li, layer) in self.layers.iter().enumerate() {
                 // The half of the prompt pass that is not a kernel: rmsnorm, quantize and the
