@@ -135,6 +135,17 @@ fn effective_threads(requested: usize, cores: usize) -> usize {
     requested.max(1).min(ceiling)
 }
 
+/// Nanoseconds the caller has spent blocked in `wait_group`, process wide.
+///
+/// A prompt pass either spends its wall time doing caller work or waiting for the workers. This is
+/// the second half of that split, and without it the split is a guess.
+static WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Read the blocked time and reset it, so a caller can report one pass at a time.
+pub fn take_wait_nanos() -> u64 {
+    WAIT_NANOS.swap(0, Ordering::Relaxed)
+}
+
 /// A batch that has been dispatched and not yet collected. The heap buffer behind `out` does not move
 /// when the `Vec` does, so the pointers the jobs hold stay valid while it waits here.
 struct Parked {
@@ -567,6 +578,7 @@ impl Pool {
 
     /// Block until every job dispatched into group `g` has finished.
     pub fn wait_group(&self, g: u8) {
+        let t0 = std::time::Instant::now();
         let g = (g as usize).min(GROUPS - 1);
         let mut spins = 0u32;
         while self.pending[g].load(Ordering::Acquire) != 0 {
@@ -577,6 +589,7 @@ impl Pool {
                 std::thread::yield_now();
             }
         }
+        WAIT_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if self.poison.load(Ordering::Acquire) {
             // The buffers behind this result were written by some workers and not others, so the
             // numbers are wrong in a way no caller can detect. Say so and stop.

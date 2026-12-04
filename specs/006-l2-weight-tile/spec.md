@@ -1251,3 +1251,29 @@ Two bugs were found and fixed on the way, and both are lessons rather than incid
 So: the lever is real, the pipeline is correct, and the next measured step is not more concurrency. It
 is fewer barriers per dispatch, which is inside the pool, and it starts by counting how long each of
 the four waits in a layer actually costs.
+
+## Where the wall time actually goes, now that waiting is measured
+
+`wait_group` now counts the nanoseconds it blocks in, and the phase line prints `blocked` and its
+complement `caller` next to `prefill`. 192 tokens, two runs:
+
+| run | prefill | blocked on workers | caller side |
+|---|---|---|---|
+| 1 | 642,8 | **112,3** | 530,5 |
+| 2 | 752,7 | **196,5** | 556,2 |
+
+So the caller is **not** idle waiting: it is inside the matmul calls doing a share of the work itself,
+because `parts` splits rows into one slice per worker plus one for the caller. That is why the two
+chunk pipeline bought nothing: there was no idle caller time to fill. The overlap was between caller
+work and caller work.
+
+The bigger number is the one this exposes indirectly. Matmul wall is 424-462 ms across four cores, and
+each activation group is only four tokens wide, so a layer streams its weights once for every group:
+**eight passes over the same weights per layer per chunk**, and 32 dispatches per layer. At 5-9 µs of
+dispatch cost that is over a hundred milliseconds of pure round trip per prompt, on top of reading the
+weights eight times.
+
+So the next lever is not concurrency and not a faster kernel in the arithmetic sense. It is **one
+dispatch per stage over all 32 activations**, which needs a kernel that keeps a weight block hot while
+it walks the eight activation groups. Weights read once instead of eight times, dispatches down from
+32 per layer to 4.

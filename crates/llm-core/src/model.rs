@@ -108,6 +108,8 @@ pub mod phase {
     /// the answer to "where does the rest go": everything else in a prefill pass.
     pub static PREFILL: AtomicU64 = AtomicU64::new(0);
     pub static BATCH: AtomicU64 = AtomicU64::new(0);
+    /// Time the caller spent blocked on the workers. `prefill` minus this is caller work.
+    pub static WAIT: AtomicU64 = AtomicU64::new(0);
     pub static PRE_ATTN: AtomicU64 = AtomicU64::new(0);
     /// The four buckets that the "outside the kernels" remainder was hiding in.
     pub static ROPE: AtomicU64 = AtomicU64::new(0);
@@ -215,8 +217,11 @@ pub mod phase {
                 LARGE_B.load(Ordering::Relaxed),
             ),
         );
+        let bl = WAIT.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let cl = pf - bl;
+
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
             s.0,
             s.1,
             s.2,
@@ -1555,6 +1560,7 @@ impl Model {
         let done = self.prefill_inner(tokens, kv, pool, batch);
         if phase::enabled() {
             phase::add(&phase::PREFILL, t_all.elapsed().as_nanos());
+            phase::add(&phase::WAIT, crate::pool::take_wait_nanos() as u128);
         }
         done
     }
