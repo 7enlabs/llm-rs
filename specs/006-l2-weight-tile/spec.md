@@ -1303,3 +1303,39 @@ grows. The cache win was imaginary and the balance cost was real.
 
 Reverted rather than kept behind a flag: a slower path with no caller is debt, and the flag would have
 been a way of not choosing.
+
+## The box has two cores of throughput, and the weight reuse idea loses again at eight
+
+Two measurements close the "more activations per dispatch" line for good.
+
+**Thread scaling**, three interleaved rounds, same prompt:
+
+| threads | tok/s |
+|---|---|
+| 1 | 115,1 / 115,9 / 118,6 |
+| 2 | 271,4 / 266,5 / 273,6 |
+| 3 | 301,2 / 272,3 / 293,3 |
+| 4 | 291,4 / 252,7 / 285,4 |
+
+One to two threads is 2,3x; two to four is 1,05x. **Four logical cores are giving two cores of
+throughput**, which is what hyperthreading looks like on a matmul that already saturates its port. The
+parallel efficiency I called 34% was arithmetic on the wrong denominator: the wall time is not four
+cores' worth of work, it is two.
+
+**Eight activations per dispatch**, with the row loop walking two groups so the weight row is loaded
+once for both. Ran twice, the second time with twice the row slices to hold the queue granularity
+constant:
+
+| | four slices | eight slices |
+|---|---|---|
+| median of five | **279,3** | 248,0 |
+| median of five, doubled slices | **284,7** | 227,7 |
+
+Same verdict at eight as at thirty-two, and the doubled-slice run rules out the load balance
+explanation. What is left is the write pattern: the output of activation `k` starts at `k * rows`, so
+walking two groups means storing into two addresses four kilobytes apart for the same row, which
+evicts the row it is trying to keep. The reuse would need a group-major output layout, and that layout
+reaches into every consumer of `mm_batch`.
+
+Reverted. The next attempt on this line has to start with a micro-benchmark of the kernel alone, not
+with an engine A/B, because two engine runs now say the same thing and cost half an hour each.
