@@ -190,3 +190,29 @@ what the model says.
 What this rules out, and it is the useful part: **no approximation in the activation path is safe on
 this model.** The remaining speed work has to be exact, which means fewer bytes or fewer passes, not
 faster arithmetic.
+
+## An instrument for the interval between "same answer" and "different answer"
+
+Twelve questions give a pass or a fail and nothing in between, so every rejected change in this file
+reads the same: it lost an answer. `llm-logits-diff` compares two `LLM_RS_DUMP_LOGITS` files and says
+how far the logits moved and at which step the two builds first picked a different token.
+
+Prompt `The largest ocean on Earth is the`, six steps, same model:
+
+| pair | max delta | mean delta | top-1 agreement |
+|---|---|---|---|
+| build against itself | 0,000000 | 0,00000000 | 6/6 |
+| four bit `attn_v` | 1,819962 | 0,24369050 | 5/6 |
+| four bit `ffn_down` | 17,792221 | 2,11487702 | 0/6 |
+
+Three things this buys:
+
+- the dump is reproducible to the last bit (the diagonal is exactly zero), so any difference is the
+  build and not the run
+- the two rejected quantisations are different in kind, not in degree: `v` moves one token and one
+  answer, `down` moves the whole trajectory from step 0
+- a future change can be judged on `max delta` before it is judged on score, which is the only way to
+  argue about a quantisation that costs no answers today but sits 0,2 from doing so
+
+What it does not do: it does not make an approximate `exp` acceptable. That one also moved answers,
+and the fix there was to stop approximating, not to measure how much.
