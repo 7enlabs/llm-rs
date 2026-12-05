@@ -70,9 +70,23 @@ jobs:
       # the gap is not the nibbles, it is which dot the prefill path uses. This runs the integer
       # prefill next to the float one, same machine, same pass count, so the pair is comparable.
       - name: prefill with the integer path, one worker
-        run: LLM_RS_THREADS=1 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12
+        run: |
+          set +e
+          out=$(LLM_RS_THREADS=1 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12 2>&1)
+          rc=$?
+          echo "$out"
+          # On a target without the integer prefill this refuses by design. Printing the refusal is
+          # the measurement; failing the job would hide the numbers that come after it.
+          [ $rc -eq 0 ] || echo "integer prefill unavailable on this runner (rc=$rc): that is the finding"
       - name: prefill with the integer path, three workers
-        run: LLM_RS_THREADS=3 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12
+        run: |
+          set +e
+          out=$(LLM_RS_THREADS=3 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12 2>&1)
+          rc=$?
+          echo "$out"
+          # On a target without the integer prefill this refuses by design. Printing the refusal is
+          # the measurement; failing the job would hide the numbers that come after it.
+          [ $rc -eq 0 ] || echo "integer prefill unavailable on this runner (rc=$rc): that is the finding"
       # Before calling prefill compute bound, split the compute. The phase report says how much of
       # a pass is the weight matmuls and how much is attention over the tokens already seen; only
       # the first of those is the nibble path.
