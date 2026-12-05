@@ -1,0 +1,6 @@
+# Pinned on purpose: the ai slop baseline is a list of exact findings, and clippy reports different
+# lints on different compiler versions. A floating stable makes CI disagree with the baseline for
+# reasons that have nothing to do with the change under review.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]

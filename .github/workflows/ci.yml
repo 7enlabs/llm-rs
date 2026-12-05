@@ -1,0 +1,108 @@
+name: ci
+
+on:
+  push:
+    branches: [main, feat/scaffold]
+  pull_request:
+  # Pushes that only touch documentation stopped producing runs on 2026-12-04, and the retrigger
+  # commit was ignored too, so there is now a way to ask for a run by hand.
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version is pinned in rust-toolchain.toml for the same reason the baseline exists:
+      # a floating stable changes which lints clippy reports, and CI would then disagree with
+      # the baseline for reasons that have nothing to do with the change under review.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Every rule in AGENTS.md names what enforces it. These are those enforcers, in order of
+      # cost: formatting, then the two scripts that read the tree, then the tests.
+      - name: formatting
+        run: cargo fmt --all -- --check
+
+      - name: environment is read once, in config.rs
+        run: bash scripts/check-hotpath.sh
+
+      # Portability stops being a claim here. It was 17 build errors deep while the tree still read
+      # as portable, and once it compiled, the first aarch64 run found a test that reached an
+      # x86-only branch. So this job builds for aarch64 *and* runs the tests there under qemu:
+      # a target that compiles but never executes is half a port.
+      - name: it builds and runs for aarch64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          rustup target add aarch64-unknown-linux-gnu
+          printf '#!/bin/sh\nQEMU_LD_PREFIX=/usr/aarch64-linux-gnu exec /usr/bin/qemu-aarch64 "$@"\n' > /tmp/qemu-a64
+          chmod +x /tmp/qemu-a64
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/qemu-a64 \
+          cargo test --release --lib --target aarch64-unknown-linux-gnu
+
+      - name: every requirement has a task
+        run: bash scripts/check-spec.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # cppcheck is one of the five engines aislop runs; without it the scan is marked
+      # incomplete and refuses to compare against the baseline.
+      - name: cppcheck for a complete aislop scan
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck
+
+      - name: ai slop, new findings only
+        run: |
+          npm install -g aislop@0.24.0
+          aislop ci
+
+      - name: tests
+        run: cargo test --release
+
+  # The production gate is not here on purpose: it reads a 418 MB model and measures bandwidth
+  # against the machine it runs on, so a shared runner would report the runner's neighbours, not
+  # the engine. It runs on the work box, and its output is recorded in specs/004.
+
+  # macOS was added back on 2026-12-03 after the account was given runner access. The job is here,
+  # not only in the release matrix, because a release job that dies on a missing runner wastes a
+  # tag: this one fails on a push instead, where nothing is published.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: it builds and runs on macOS
+        run: cargo test --release --lib
+      # The device log is what the A/B runs are read from, so the level it prints has to be the
+      # level the code takes. While there is no NEON kernel this must read `scalar`; the first
+      # NEON kernel has to change this line in the same commit.
+      - name: arm64 reports the level it actually takes
+        run: cargo run -q --release --example level | grep -qx 'simd_level=neon' 
+
+  # Windows is already in the release matrix, so a Windows-only break would be found on a tag, when
+  # the artifact is promised. This job moves that failure to the push, and it runs the library tests
+  # instead of only building, because `cargo check --target x86_64-pc-windows-msvc` passing says
+  # nothing about the tests that read files or touch paths.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: it builds and runs on Windows
+        run: cargo test --release --lib
+      - name: the two release binaries link on Windows
+        run: cargo build --release --locked --bin llm-gen --bin kinds

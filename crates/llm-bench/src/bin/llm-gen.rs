@@ -1,0 +1,310 @@
+//! End to end generation: prompt in, text out, tokens per second printed.
+//!
+//! usage: llm-gen <model.gguf> "<prompt>" [n_predict] [temperature]
+
+use std::time::Instant;
+
+use llm_core::model::{KvCache, Model};
+use llm_core::pool::Pool;
+use llm_core::tokenizer::Tokenizer;
+use llm_core::Gguf;
+
+#[path = "../usage.rs"]
+mod usage;
+
+fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-gen",
+            "llm-gen <model.gguf> <prompt> [n_predict] [temperature]",
+            "temperature 0 is greedy; env switches are in the README",
+        );
+        return;
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("usage: llm-gen <model.gguf> \"<prompt>\" [n_predict] [temperature]");
+        std::process::exit(2);
+    }
+    let path = &args[1];
+    let prompt = &args[2];
+    // One line saying what the engine actually chose: which instruction set the dispatch took and
+    // how many workers. Without it a tok/s number cannot be compared between machines.
+    for d in llm_core::pool::devices() {
+        eprintln!("[device {} simd={} workers={}]", d.name, d.simd, d.workers);
+    }
+    // A typo in a number used to fall back to the default without a word, so `llm-gen m "p" 9б`
+    // measured 32 tokens and reported it as a reading. This tool exists to produce numbers;
+    // a number nobody asked for is worse than an error.
+    fn number<T: std::str::FromStr>(args: &[String], at: usize, fallback: T, what: &str) -> T {
+        match args.get(at) {
+            None => fallback,
+            Some(s) => match s.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!("llm-gen: {what} must be a number, got {s:?}");
+                    std::process::exit(2);
+                }
+            },
+        }
+    }
+    let n_predict: usize = number(&args, 3, 32, "n_predict");
+    let temp: f32 = number(&args, 4, 0.0, "temperature");
+    if !(0.0..=4.0).contains(&temp) {
+        eprintln!("llm-gen: temperature must be between 0 and 4, got {temp}");
+        std::process::exit(2);
+    }
+
+    let g = match Gguf::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("open failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Some(t) => t,
+        None => {
+            eprintln!("no tokenizer in this GGUF");
+            std::process::exit(1);
+        }
+    };
+    drop(g);
+
+    let t0 = Instant::now();
+    let model = match Model::load(path, llm_core::config::get().force_raw) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("load failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let load_s = t0.elapsed().as_secs_f64();
+    let cfg = model.cfg;
+    let ctx = cfg.ctx.min(4096);
+    println!(
+        "loaded in {load_s:.1} s: {} layers, {} heads ({} kv), dim {}, vocab {}",
+        cfg.n_layer, cfg.n_head, cfg.n_head_kv, cfg.n_embd, cfg.vocab
+    );
+    println!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // Unset means "leave the machine usable"; LLM_RS_THREADS=0 means single thread.
+    let threads = llm_core::pool::workers_for(cores, llm_core::config::get().threads);
+    let pool = if threads > 1 {
+        llm_core::pool::lower_priority();
+        Some(Pool::new(threads))
+    } else {
+        None
+    };
+    if let Some(p) = &pool {
+        println!(
+            "threads: {} + caller ({} logical cores, {} left for the system)",
+            p.size(),
+            cores,
+            cores - p.size() - 1
+        );
+    } else {
+        println!("threads: 1 of {cores} logical cores");
+    }
+    let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+    if llm_core::config::get().mem {
+        // Budget the engine itself accounts for, so a gate can judge peak RSS against it.
+        let model_mb = std::fs::metadata(path)
+            .map(|m| m.len() as f64 / 1e6)
+            .unwrap_or(0.0);
+        let kv_mb = (kv.k.len() + kv.v.len()) as f64 * 4.0 / 1e6;
+        println!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
+    }
+    let ids = tok.encode(prompt);
+    println!(
+        "prompt: {} chars -> {} tokens: {:?}",
+        prompt.chars().count(),
+        ids.len(),
+        ids
+    );
+
+    // A session file turns the second turn into a sentence instead of a whole prompt: the tokens
+    // already past the model come back with the cache they own.
+    let state_path = llm_core::config::state_path();
+    let mut start = 0usize;
+    if let Some(p) = state_path.as_ref() {
+        match llm_core::state::load(p, ctx, cfg.n_head_kv * cfg.head_dim) {
+            Ok(saved) => {
+                // Longest shared prefix, not equality: the saved tokens usually carry text the
+                // model generated, which the next prompt does not repeat. Trimming the cache to
+                // the shared part keeps the positions that still describe this prompt.
+                let common = saved
+                    .tokens
+                    .iter()
+                    .zip(ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common > 0 {
+                    start = common;
+                    kv = saved.kv;
+                    kv.len = common;
+                    println!(
+                        "state: reusing {start} of {} saved tokens from {}",
+                        saved.tokens.len(),
+                        p.display()
+                    );
+                } else {
+                    println!("state: {} shares no prefix, ignoring", p.display());
+                }
+            }
+            Err(e) => println!("state: {} not loaded: {e}", p.display()),
+        }
+    }
+    // One position has to go through the model to produce logits, so a fully reused prompt still
+    // prefills its last token rather than nothing.
+    if start >= ids.len() {
+        start = ids.len().saturating_sub(1);
+    }
+
+    let t1 = Instant::now();
+    let batch = llm_core::config::get().prefill_batch;
+    // `LLM_RS_I8=1` sends the prompt through the batched integer pass instead.
+    let i8w = if llm_core::config::get().i8_prefill {
+        Some(llm_core::model::I8Weights::build(&model))
+    } else {
+        None
+    };
+    let ran = match &i8w {
+        Some(w) => model.prefill_i8(w, &ids[start..], &mut kv, batch.max(1)),
+        None => model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch),
+    };
+    let mut logits = match ran {
+        Ok(v) => v,
+        Err(e) => {
+            // A prompt the engine cannot take is a user error, not a crash: say what is wrong
+            // and exit with a code a script can read.
+            eprintln!("llm-gen: {e}");
+            std::process::exit(2);
+        }
+    };
+    let prefill_s = t1.elapsed().as_secs_f64();
+
+    // `LLM_RS_DUMP_LOGITS=path` appends the f32 logits of every decoding step, so two builds
+    // can be compared token by token instead of by eyeballing the text.
+    let dump = llm_core::config::get().dump_logits;
+    // A dump that cannot be written used to disappear without a word: the flag was set, the
+    // file was missing, and every comparison built on it measured an empty file. Refuse instead.
+    let mut dump_file = match dump {
+        Some(p) => match std::fs::File::create(p) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("llm-gen: cannot write logits to {p}: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let dump_step = |v: &[f32], f: &mut Option<std::fs::File>| {
+        use std::io::Write;
+        if let Some(fh) = f {
+            let mut bytes = Vec::with_capacity(v.len() * 4);
+            for x in v {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            let _ = fh.write_all(&bytes);
+        }
+    };
+
+    let mut out_ids = Vec::new();
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    let t2 = Instant::now();
+    for step in 0..n_predict {
+        dump_step(&logits, &mut dump_file);
+        let next = if temp <= 0.0 {
+            argmax(&logits)
+        } else {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            sample(&logits, temp, rng)
+        };
+        if next == tok.eos {
+            break;
+        }
+        out_ids.push(next);
+        let pos = ids.len() + step;
+        if pos >= ctx {
+            break;
+        }
+        logits = model.forward_pooled(next, pos, &mut kv, pool.as_ref());
+    }
+    let gen_s = t2.elapsed().as_secs_f64();
+
+    let text = tok.decode(&out_ids);
+    println!(
+        "\n--- output ({:.2} s, {:.1} tok/s) ---",
+        gen_s,
+        out_ids.len() as f64 / gen_s.max(1e-9)
+    );
+    if llm_core::config::get().phase {
+        println!("{}", llm_core::model::phase::dump());
+    }
+    println!("{text}");
+    println!(
+        "\nprefill {:.2} s for {} tokens ({:.1} tok/s), decode {} tokens",
+        prefill_s,
+        ids.len() - start,
+        (ids.len() - start) as f64 / prefill_s.max(1e-9),
+        out_ids.len()
+    );
+    if let Some(p) = state_path.as_ref() {
+        let mut all = ids.clone();
+        all.extend(out_ids.iter().copied());
+        all.truncate(kv.len);
+        match llm_core::state::save(p, &all, &kv) {
+            Ok(bytes) => println!(
+                "state: wrote {} tokens, {bytes} bytes to {}",
+                all.len(),
+                p.display()
+            ),
+            Err(e) => println!("state: {} not written: {e}", p.display()),
+        }
+    }
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, x) in v.iter().enumerate() {
+        if *x > bv {
+            bv = *x;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn sample(v: &[f32], temp: f32, rnd: u64) -> u32 {
+    let mut m = f32::NEG_INFINITY;
+    for x in v {
+        if *x > m {
+            m = *x;
+        }
+    }
+    let mut sum = 0f64;
+    let probs: Vec<f64> = v
+        .iter()
+        .map(|x| {
+            let p = (((*x - m) / temp) as f64).exp();
+            sum += p;
+            p
+        })
+        .collect();
+    let target = (rnd as f64 / u64::MAX as f64) * sum;
+    let mut acc = 0f64;
+    for (i, p) in probs.iter().enumerate() {
+        acc += p;
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    (probs.len() - 1) as u32
+}

@@ -1,0 +1,227 @@
+//! Activation quantization to int8, one scale per 32 values.
+//!
+//! This mirrors what the assembly engine does before every matmul: activations
+//! never stay in f32 through the dot product.
+
+// The loop index is the byte offset in these kernels; an iterator would compute the same
+// address with more ceremony. Allowed here rather than reformatted into something slower.
+#![allow(clippy::needless_range_loop)]
+pub const QK: usize = 32;
+
+#[derive(Debug, Clone, Default)]
+pub struct ActQ8 {
+    /// Quantized values, 32 per block.
+    pub q: Vec<i8>,
+    /// One scale per block.
+    pub d: Vec<f32>,
+    /// Integer sum of each block, so kernels that need the activation sum
+    /// (Q4_K subtracts a min term) never recompute it per row.
+    pub sum: Vec<i32>,
+    /// One scale per 256 values, built on first use. The Q4_K integer scale kernel
+    /// needs it, and the same activation feeds several matrices, so caching it here
+    /// saves rebuilding it once per matrix.
+    pub wide: std::sync::OnceLock<crate::q4k_v2::ActQ8K>,
+}
+
+impl ActQ8 {
+    /// One scale per 256 values, built once and shared by every matrix that uses
+    /// this activation.
+    pub fn wide(&self) -> &crate::q4k_v2::ActQ8K {
+        self.wide.get_or_init(|| crate::q4k_v2::requantize(self))
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.d.len()
+    }
+}
+
+/// Quantize one block of up to 32 values to int8, exactly like the scalar path below:
+/// the scale comes from the largest absolute value, and rounding is half away from zero.
+/// `round()` on x86 compiles to a call into `roundf`, which showed up as its own 1.4% of a
+/// single-threaded run; adding the signed half and truncating is the same result without the
+/// call, and it vectorises.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) -> (f32, i32) {
+    use std::arch::x86_64::*;
+    let sign = _mm256_set1_ps(-0.0);
+    let mut vmax = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(x.add(i));
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign, v));
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(vmax);
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let m = _mm_max_ps(lo, hi);
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    let m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    let mut maxabs = _mm_cvtss_f32(m);
+    while i < n {
+        maxabs = maxabs.max((*x.add(i)).abs());
+        i += 1;
+    }
+    if maxabs == 0.0 {
+        for j in 0..n {
+            *q.add(j) = 0;
+        }
+        return (0.0, 0);
+    }
+    let scale = maxabs / 127.0;
+    // Divide rather than multiply by a reciprocal: the scalar path divides, and one unit
+    // different in the last bit flips a quantised value, which changes the generated text.
+    let sv = _mm256_set1_ps(scale);
+    let half = _mm256_set1_ps(0.5);
+    let halfneg = _mm256_set1_ps(-0.5);
+    let zero = _mm256_setzero_ps();
+    let vmaxv = _mm256_set1_ps(127.0);
+    let vminv = _mm256_set1_ps(-127.0);
+    let mut sum = _mm256_setzero_si256();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_div_ps(_mm256_loadu_ps(x.add(i)), sv);
+        // round half away from zero: add the signed half, then truncate toward zero.
+        let r = _mm256_add_ps(
+            v,
+            _mm256_blendv_ps(halfneg, half, _mm256_cmp_ps(v, zero, _CMP_GE_OQ)),
+        );
+        let r = _mm256_max_ps(_mm256_min_ps(r, vmaxv), vminv);
+        let iv = _mm256_cvttps_epi32(r);
+        sum = _mm256_add_epi32(sum, iv);
+        // 8 x i32 -> 8 x i8
+        let packed = _mm256_packs_epi32(iv, iv);
+        let packed = _mm256_packs_epi16(packed, packed);
+        let lane = _mm256_extract_epi32(packed, 0);
+        let bytes = lane.to_le_bytes();
+        for k in 0..4 {
+            *q.add(i + k) = bytes[k] as i8;
+        }
+        let lane = _mm256_extract_epi32(packed, 4);
+        let bytes = lane.to_le_bytes();
+        for k in 0..4 {
+            *q.add(i + 4 + k) = bytes[k] as i8;
+        }
+        i += 8;
+    }
+    while i < n {
+        let v = (*x.add(i) / scale).round().clamp(-127.0, 127.0) as i8;
+        *q.add(i) = v;
+        sum = _mm256_add_epi32(sum, _mm256_set1_epi32(v as i32));
+        i += 1;
+    }
+    let lo = _mm256_castsi256_si128(sum);
+    let hi = _mm256_extracti128_si256(sum, 1);
+    let s = _mm_add_epi32(lo, hi);
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    (scale, _mm_cvtsi128_si32(s))
+}
+
+/// Quantize to int8 with a symmetric scale per block of 32.
+pub fn quantize(x: &[f32]) -> ActQ8 {
+    let nb = x.len().div_ceil(QK);
+    let mut q = vec![0i8; nb * QK];
+    let mut d = vec![0f32; nb];
+    let mut sum = vec![0i32; nb];
+    let avx = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+
+    for b in 0..nb {
+        let start = b * QK;
+        let end = (start + QK).min(x.len());
+        // Same reason as `requantize`: the intrinsic is x86 only.
+        #[cfg(target_arch = "x86_64")]
+        if avx {
+            // SAFETY: start..end is inside `x` and `q`, at most one block of 32.
+            let (scale, s) = unsafe {
+                quantize_block_avx2(
+                    x.as_ptr().add(start),
+                    end - start,
+                    q.as_mut_ptr().add(start),
+                )
+            };
+            d[b] = scale;
+            sum[b] = s;
+            continue;
+        }
+        let mut maxabs = 0f32;
+        for v in &x[start..end] {
+            let a = v.abs();
+            if a > maxabs {
+                maxabs = a;
+            }
+        }
+        let scale = if maxabs > 0.0 { maxabs / 127.0 } else { 0.0 };
+        d[b] = scale;
+        if scale > 0.0 {
+            let mut s = 0i32;
+            for i in start..end {
+                let v = (x[i] / scale).round().clamp(-127.0, 127.0) as i8;
+                q[i] = v;
+                s += v as i32;
+            }
+            sum[b] = s;
+        }
+    }
+    ActQ8 {
+        q,
+        d,
+        sum,
+        wide: std::sync::OnceLock::new(),
+    }
+}
+
+/// Dequantize back to f32, used by tests and by fallback paths.
+pub fn dequantize(a: &ActQ8) -> Vec<f32> {
+    let mut out = vec![0f32; a.q.len()];
+    for (i, v) in a.q.iter().enumerate() {
+        out[i] = *v as f32 * a.d[i / QK];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_error_is_bounded_by_half_a_step() {
+        let x: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect();
+        let a = quantize(&x);
+        let y = dequantize(&a);
+        assert_eq!(a.blocks(), 8);
+        for i in 0..x.len() {
+            let step = a.d[i / QK];
+            assert!(
+                (x[i] - y[i]).abs() <= step * 0.5 + 1e-6,
+                "value {i}: {} vs {} (step {step})",
+                x[i],
+                y[i]
+            );
+        }
+    }
+
+    #[test]
+    fn all_zero_block_gets_zero_scale() {
+        let a = quantize(&[0f32; 32]);
+        assert_eq!(a.d[0], 0.0);
+        assert!(a.q.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn full_range_value_maps_to_127() {
+        let mut x = vec![0f32; 32];
+        x[0] = -5.0;
+        let a = quantize(&x);
+        assert_eq!(a.q[0], -127);
+    }
+}
