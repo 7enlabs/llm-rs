@@ -337,7 +337,7 @@ pub fn row_scalar(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
 #[path = "q4k_v2_neon.rs"]
 mod neon;
 #[cfg(target_arch = "aarch64")]
-pub use neon::row_neon;
+pub use neon::{row4_neon, row_neon};
 
 /// Whether this CPU can run `row_neon`. One probe, cached: the model calls this per row.
 #[cfg(target_arch = "aarch64")]
@@ -785,6 +785,41 @@ pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
             return out;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_neon_dot() {
+            let mut out = vec![vec![0f32; p.rows]; acts.len()];
+            let mut views = [ActView {
+                q: std::ptr::null(),
+                d: std::ptr::null(),
+                bsum: std::ptr::null(),
+            }; 4];
+            for (k, a) in acts.iter().enumerate() {
+                views[k] = a.view();
+            }
+            let mut col = [0f32; 4];
+            for r in 0..p.rows {
+                // SAFETY: row r is inside the packed buffers, each activation covers cols.
+                unsafe {
+                    row4_neon(
+                        p.qs.as_ptr(),
+                        p.sc.as_ptr(),
+                        p.mn.as_ptr(),
+                        p.d.as_ptr(),
+                        p.dmin.as_ptr(),
+                        p.blocks_per_row(),
+                        r,
+                        &views[..acts.len()],
+                        &mut col,
+                    )
+                };
+                for k in 0..acts.len() {
+                    out[k][r] = col[k];
+                }
+            }
+            return out;
+        }
+    }
     acts.iter().map(|a| gemv(p, a)).collect()
 }
 
@@ -819,6 +854,42 @@ mod tests {
                 (got - want).abs() <= 1.01 * one.d[b],
                 "i{i}: {got} vs {want}"
             );
+        }
+    }
+
+    /// Four activations through the four-wide arm kernel must land on the four per-token
+    /// answers, which is the contract the pool relies on when it batches a chunk.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_row4_matches_four_gemv_calls() {
+        if !super::has_neon_dot() {
+            return;
+        }
+        let (rows, cols) = (5usize, 512usize);
+        let packed = pack(&synthetic(rows, cols), rows, cols);
+        let mut seed = 0x0bad_c0deu32;
+        let acts: Vec<ActQ8K> = (0..4)
+            .map(|_| {
+                let x: Vec<f32> = (0..cols)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 8) as f32 / 16_777_216.0 - 0.5
+                    })
+                    .collect();
+                requantize(&quantize(&x))
+            })
+            .collect();
+        let batched = gemm(&packed, &acts);
+        for (k, a) in acts.iter().enumerate() {
+            let one = gemv(&packed, a);
+            for r in 0..rows {
+                assert!(
+                    (batched[k][r] - one[r]).abs() <= 1e-3 * one[r].abs().max(1.0),
+                    "act {k} row {r}: batch {} vs single {}",
+                    batched[k][r],
+                    one[r]
+                );
+            }
         }
     }
 
