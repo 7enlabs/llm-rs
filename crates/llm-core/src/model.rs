@@ -668,6 +668,12 @@ pub fn dot_f16(a: &[f32], b: &[u16]) -> f32 {
             return unsafe { dot_f16_avx2(a, b) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            return unsafe { dot_f16_neon(a, b) };
+        }
+    }
     a.iter()
         .zip(b)
         .map(|(x, y)| x * f16_to_f32_scalar(*y))
@@ -700,6 +706,28 @@ unsafe fn dot_f16_avx2(a: &[f32], b: &[u16]) -> f32 {
     s
 }
 
+/// One query against one cached row: the tail of the score loop, and the whole decode path.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn dot_f16_neon(a: &[f32], b: &[u16]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 4 <= n {
+        let x = vld1q_f32(a.as_ptr().add(i));
+        let y = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(b.as_ptr().add(i))));
+        acc = vfmaq_f32(acc, x, y);
+        i += 4;
+    }
+    let mut s = vaddvq_f32(acc);
+    while i < n {
+        s += *a.get_unchecked(i) * f16_to_f32_scalar(*b.get_unchecked(i));
+        i += 1;
+    }
+    s
+}
+
 pub fn axpy_f16(out: &mut [f32], w: f32, src: &[u16]) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -708,6 +736,13 @@ pub fn axpy_f16(out: &mut [f32], w: f32, src: &[u16]) {
             && std::is_x86_feature_detected!("f16c")
         {
             unsafe { axpy_f16_avx2(out, w, src) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            unsafe { axpy_f16_neon(out, w, src) };
             return;
         }
     }
@@ -850,6 +885,25 @@ unsafe fn dot8_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usi
 
 /// Four weighted adds at once, keeping the accumulator vector in registers across positions.
 #[inline]
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn axpy_f16_neon(out: &mut [f32], w: f32, src: &[u16]) {
+    use std::arch::aarch64::*;
+    let n = out.len().min(src.len());
+    let wv = vdupq_n_f32(w);
+    let mut i = 0;
+    while i + 4 <= n {
+        let s = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src.as_ptr().add(i))));
+        let o = vld1q_f32(out.as_ptr().add(i));
+        vst1q_f32(out.as_mut_ptr().add(i), vfmaq_f32(o, wv, s));
+        i += 4;
+    }
+    while i < n {
+        *out.get_unchecked_mut(i) += w * f16_to_f32_scalar(*src.get_unchecked(i));
+        i += 1;
+    }
+}
+
 pub fn axpy8_f16(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -869,11 +923,60 @@ pub fn axpy8_f16(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: u
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            unsafe { axpy8_f16_neon(out, w, v, stride, base, n) };
+            return;
+        }
+    }
+    axpy8_f16_scalar(out, w, v, stride, base, n)
+}
+
+/// The reference the eight-position value kernel is checked against. One accumulator lives in a
+/// register across the eight weights, so the output vector is loaded and stored once per four
+/// dimensions rather than eight times.
+fn axpy8_f16_scalar(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
     for (lane, wt) in w.iter().enumerate() {
         let start = (base + lane) * stride;
         for (o, s) in out.iter_mut().take(n).zip(&v[start..start + n]) {
             *o += wt * f16_to_f32_scalar(*s);
         }
+    }
+}
+
+/// Eight cached rows of values added into one output vector, four dimensions at a time. The
+/// attention tails use the single-position form, so both live here.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn axpy8_f16_neon(
+    out: &mut [f32],
+    w: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::aarch64::*;
+    let n = out.len().min(n);
+    let mut i = 0;
+    while i + 4 <= n {
+        let mut acc = vld1q_f32(out.as_ptr().add(i));
+        for (lane, wt) in w.iter().enumerate() {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src)));
+            acc = vfmaq_f32(acc, kv, vdupq_n_f32(*wt));
+        }
+        vst1q_f32(out.as_mut_ptr().add(i), acc);
+        i += 4;
+    }
+    while i < n {
+        let mut acc = *out.get_unchecked(i);
+        for (lane, wt) in w.iter().enumerate() {
+            acc += wt * f16_to_f32_scalar(*v.get_unchecked((base + lane) * stride + i));
+        }
+        *out.get_unchecked_mut(i) = acc;
+        i += 1;
     }
 }
 
@@ -2240,6 +2343,80 @@ mod tests {
     /// The eight-lane attention dot is the hottest thing in a prompt pass, so it has a vector
     /// kernel per target. Each one has to answer exactly what the scalar loop answers, or the
     /// speed shows up as a different model.
+    /// A tiny deterministic source, so the two kernels see the same numbers without a crate.
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / 16_777_216.0 - 0.5
+    }
+
+    /// The value half of attention: eight cached rows folded into one output. Lengths include one
+    /// that is not a multiple of four, so the scalar tail after the loop is covered too.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_axpy8_matches_the_scalar_loop() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        let (stride, base) = (40usize, 2usize);
+        let mut seed = 0x2468_ace0u32;
+        let v: Vec<u16> = (0..stride * 10)
+            .map(|i| super::f32_to_f16((i as f32 * 0.031).cos()))
+            .collect();
+        for n in [1usize, 3, 4, 7, 16, 37] {
+            let w: [f32; 8] = std::array::from_fn(|_| lcg(&mut seed));
+            let mut want: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let mut got = want.clone();
+            super::axpy8_f16_scalar(&mut want, w, &v, stride, base, n);
+            unsafe { super::axpy8_f16_neon(&mut got, w, &v, stride, base, n) };
+            for i in 0..n {
+                assert!(
+                    (want[i] - got[i]).abs() < 1e-4,
+                    "n={n} i={i}: scalar {} neon {}",
+                    want[i],
+                    got[i]
+                );
+            }
+        }
+    }
+
+    /// The single-position pair, which is the tail of the score loop and the whole decode path.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_dot_and_axpy_match_the_scalar_loop() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        let mut seed = 0x1357_9bdfu32;
+        for n in [1usize, 3, 4, 7, 16, 37] {
+            let a: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let b: Vec<u16> = (0..n)
+                .map(|i| super::f32_to_f16((i as f32 * 0.017).sin()))
+                .collect();
+            let want: f32 = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| x * super::f16_to_f32_scalar(*y))
+                .sum();
+            let got = unsafe { super::dot_f16_neon(&a, &b) };
+            assert!((want - got).abs() < 1e-4, "n={n}: scalar {want} neon {got}");
+
+            let mut wo: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let mut wg = wo.clone();
+            for (o, s) in wo.iter_mut().zip(&b) {
+                *o += 0.25 * super::f16_to_f32_scalar(*s);
+            }
+            unsafe { super::axpy_f16_neon(&mut wg, 0.25, &b) };
+            for i in 0..n {
+                assert!(
+                    (wo[i] - wg[i]).abs() < 1e-4,
+                    "n={n} i={i}: scalar {} neon {}",
+                    wo[i],
+                    wg[i]
+                );
+            }
+        }
+    }
+
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn neon_dot8_matches_the_scalar_loop() {
