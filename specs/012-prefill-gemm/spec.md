@@ -189,3 +189,46 @@ the gate measures latency. Reverted, and the twenty percent of cycles is the pri
     1,196x / 1,181x / 1,214x, i7-11700 1,105x / 1,065x / 1,154x, i9-10900X 1,139x / 1,119x / 1,161x,
     Ryzen 7 5800X (AVX2) ~1,01x.
     https://github.com/ggml-org/llama.cpp/pull/22525
+
+## Attention is not the missing second
+
+The 512 bit experiment answered the dot question and left two suspects unmeasured: attention, and the
+activation quantisation that runs per block. Attention is the only term that grows with the square of the
+prompt, so it can be separated without touching the code: run the same model at several prompt lengths and
+look at the cost of each extra token.
+
+Best of three runs per length, `LLM_RS_THREADS=4`, wall clock including process start and model load:
+
+| prompt tokens | best wall | ms per token |
+|---:|---:|---:|
+| 8 | 500 | 62.5 |
+| 16 | 558 | 34.9 |
+| 32 | 579 | 18.1 |
+| 48 | 640 | 13.3 |
+| 64 | 696 | 10.9 |
+| 96 | 768 | 8.0 |
+| 128 | 907 | 7.1 |
+| 192 | 1109 | 5.8 |
+| 256 | 1405 | 5.5 |
+
+Fitted on the tail, where the constant is amortised, the matrix work costs 31.1 ms per pass of eight
+tokens, and the per pass cost rises from 34.7 ms between 96 and 128 tokens to 37.0 ms between 192 and 256.
+That growth is the quadratic term: about 0.02 ms per pass per token, which at 96 tokens is 24 ms of the
+359 ms of compute, or **6.6%**.
+
+So attention is worth roughly twice the eight wide dot (3.6%) and still leaves the prefill at 359 ms
+against the 162 ms floor. The gap is in the per block work inside the pool closure, not in attention and
+not in the dot width. What is measured next is the unpack and the activation quantisation, which the
+closure profile carries as one lump.
+
+## The eight wide dot has no one to serve
+
+`row4_raw` already takes a slice of activations and loops over all of them, so an eight wide variant looked
+like a capacity bump: four accumulators become eight, `Job.views` grows to eight, done. Reading the job
+builder shows why that is not the win it looked like: every job the pool sends carries `n: 1`. The pool
+splits rows across workers, never tokens, so `row4_raw` in the prefill runs its four sub-block unpack for
+one activation, and a wider kernel changes nothing.
+
+That also explains the profile: 29.68% in `row4_raw` is one token per call doing the unpack, not a batched
+dot. The 3.6% figure assumed four activations per call. The shape that would bring it is four tokens per
+job, which is a change in how the caller assembles jobs, not in the kernel body.
