@@ -221,14 +221,25 @@ against the 162 ms floor. The gap is in the per block work inside the pool closu
 not in the dot width. What is measured next is the unpack and the activation quantisation, which the
 closure profile carries as one lump.
 
-## The eight wide dot has no one to serve
+## Where the prefill time actually sits
 
-`row4_raw` already takes a slice of activations and loops over all of them, so an eight wide variant looked
-like a capacity bump: four accumulators become eight, `Job.views` grows to eight, done. Reading the job
-builder shows why that is not the win it looked like: every job the pool sends carries `n: 1`. The pool
-splits rows across workers, never tokens, so `row4_raw` in the prefill runs its four sub-block unpack for
-one activation, and a wider kernel changes nothing.
+`perf record` on one prefill of 96 tokens, single thread, symbols resolved:
 
-That also explains the profile: 29.68% in `row4_raw` is one token per call doing the unpack, not a batched
-dot. The 3.6% figure assumed four activations per call. The shape that would bring it is four tokens per
-job, which is a change in how the caller assembles jobs, not in the kernel body.
+| self | symbol |
+|---:|---|
+| 41.98% | `q4k_v2::row_avx2` |
+| 13.75% | `q6k_v2::row_avx2` |
+| 2.77% | `core::hash` |
+| 2.59% | `_copy_to_iter` |
+
+`row_avx2` is the single activation row: per block it unpacks 128 bytes into eight scaled groups and spends
+them on one dot. That is where 42% of the prefill goes, and it is not the dot, which is one instruction per
+group: it is the unpack that has exactly one consumer.
+
+The batched body already exists, `row4_avx2`, and it unpacks once for four activations. Nothing calls it in
+the model: the pool sends one activation per job (`pool.rs` `n: 1`, and `row_best` takes one activation), and
+`gemm4` is a probe binary. So the eight wide dot really has no one to serve, and the cheaper change is the
+other direction: four tokens per job, so the unpack is shared four ways instead of once.
+
+Rough ceiling: half of `row_avx2` is the unpack, three of four activations then ride free, so about 15% of
+the prefill, against 3.6% for the wider dot that the same batches would have allowed.
