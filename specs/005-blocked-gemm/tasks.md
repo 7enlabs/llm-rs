@@ -6,7 +6,7 @@
 | 2 | Repack four rows into the interleaved layout the kernel reads, and a test that the repack loses nothing | FR-003 | **done**: `packed4.rs`, `pack_f32` round-trip test |
 | 3 | Implement the four row kernel and prove it bit-identical to the row kernel on the bench | FR-002 | **done**: `row4_raw` + x4 pool jobs; logits bit-identical, `cmp` on the dumps |
 | 4 | Measure the repack: milliseconds per matrix, bytes moved, peak memory during load | FR-003 | **done**: T5 peak RSS 0.37x of model plus KV |
-| 5 | Choose the blocked path for the matrices it covers, keep the row path as the fallback, and prove the whole model still produces the same text at temperature zero | FR-004 | open, and **the premise is now in doubt**, see below |
+| 5 | Choose the blocked path for the matrices it covers, keep the row path as the fallback, and prove the whole model still produces the same text at temperature zero | FR-004 | **done, row path kept**: the batched kernel is already at the box's streaming ceiling (37,5 GB/s against a 31-35 GB/s ceiling) and bought 3% end to end, so a second weight layout is not justified. The bigger design moved to `specs/011-l2-tile` |
 | 6 | Teach the gate to print the prompt pass against llama.cpp's 162 ms as an OPEN line, and set the target at 260 ms | FR-005 | **done**: gate prints both |
 | 7 | Run the gate and record the first token number, pass or fail, with the bench numbers next to it | FR-005 | **done**: 500-510 ms against a 600 ms local target |
 

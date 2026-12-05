@@ -226,28 +226,41 @@ else
 fi
 
 # T7 second clause: how far the quantised path is from an f32 output matrix.
-# The spec used to claim a relative logit error of 5e-3 without ever measuring it. It is
-# measured now, and reported as a number rather than a bar, because the bar was invented.
+# The spec used to claim a relative logit error of 5e-3 without ever measuring it. The first attempt
+# here generated 24 tokens in each mode and compared row by row, which compares different contexts as
+# soon as the two runs pick a different token: it read top-1 14/24 and told us nothing about quantisation.
+# One token per prompt, eight prompts, pins both runs to the same context.
 lg=$(mktemp -d)
-prompt7="The capital of Vietnam is"
-LLM_RS_THREADS=4 LLM_RS_DUMP_LOGITS="$lg/q6.bin" "$gen" "$model" "$prompt7" 24 0 >/dev/null 2>&1
-LLM_RS_THREADS=4 LLM_RS_EMBD_KIND=f32 LLM_RS_DUMP_LOGITS="$lg/f32.bin" "$gen" "$model" "$prompt7" 24 0 >/dev/null 2>&1
-if [ -s "$lg/q6.bin" ] && [ -s "$lg/f32.bin" ]; then
-  q7=$(python3 - "$lg/q6.bin" "$lg/f32.bin" <<'EOF'
-import array, math, sys
-a=array.array("f"); a.frombytes(open(sys.argv[1],"rb").read())
-b=array.array("f"); b.frombytes(open(sys.argv[2],"rb").read())
-n=len(a)//151936
-agree=0; rel=[]
-for i in range(n):
-    x=a[i*151936:(i+1)*151936]; y=b[i*151936:(i+1)*151936]
-    if max(range(151936), key=lambda j: x[j])==max(range(151936), key=lambda j: y[j]): agree+=1
-    rel.append(math.sqrt(sum((p-q)**2 for p,q in zip(x,y))/sum(q*q for q in y)))
-rel.sort()
-print(f"top-1 {agree}/{n}, relative logit error median {rel[n//2]:.2e}")
+t7=$(python3 - "$gen" "$model" "$lg" <<'EOF'
+import array, math, statistics, subprocess, sys, os
+gen, model, d = sys.argv[1:4]
+prompts = ["The capital of Vietnam is", "Once upon a time there was", "def add(a, b):",
+           "1 2 3 4 5 6 7", "Translate: hello world =", "The largest planet is",
+           "Q: what is 2+2? A:", "Bai tho ve que huong:"]
+rows = []
+for i, p in enumerate(prompts):
+    q, f = os.path.join(d, f"q{i}.bin"), os.path.join(d, f"f{i}.bin")
+    base = dict(os.environ, LLM_RS_THREADS="4")
+    subprocess.run([gen, model, p, "1", "0"], env=dict(base, LLM_RS_DUMP_LOGITS=q), capture_output=True)
+    subprocess.run([gen, model, p, "1", "0"],
+                   env=dict(base, LLM_RS_EMBD_KIND="f32", LLM_RS_DUMP_LOGITS=f), capture_output=True)
+    a = array.array("f"); a.frombytes(open(q, "rb").read())
+    b = array.array("f"); b.frombytes(open(f, "rb").read())
+    x, y = a[:151936], b[:151936]
+    agree = max(range(151936), key=lambda j: x[j]) == max(range(151936), key=lambda j: y[j])
+    rel = math.sqrt(sum((u - v) ** 2 for u, v in zip(x, y)) / sum(v * v for v in y))
+    rows.append((agree, rel))
+agree = sum(1 for ok, _ in rows if ok)
+med = statistics.median([r for _, r in rows])
+print(f"top-1 {agree}/{len(rows)}, relative logit error median {med:.2e}")
+sys.exit(0 if agree == len(rows) and med < 3e-2 else 1)
 EOF
 )
-  note "T7 logits against an f32 output matrix" "$q7"
+t7rc=$?
+if [ "$t7rc" -eq 0 ]; then
+  note "T7 logits against an f32 output matrix" "$t7"
+else
+  note "T7 logits against an f32 output matrix" "$t7 (bar: every prompt agrees, median under 3e-2)"
 fi
 rm -rf "$lg"
 
