@@ -1753,9 +1753,12 @@ impl Model {
     fn mm1(&self, m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
         let timed = phase::enabled();
         let t0 = std::time::Instant::now();
+        // One row through the pool costs a dispatch and a barrier per matrix, about 258 of them per
+        // token, and measured 2,6x slower than the caller reading the row itself (spec 010). The
+        // switch stays for the work that might make the pool worth it, not as a default.
         let out = match pool {
-            Some(p) => p.gemv_mat(m, act),
-            None => m.gemv(act),
+            Some(p) if crate::config::get().pool_batch1 => p.gemv_mat(m, act),
+            _ => m.gemv(act),
         };
         if timed {
             let ns = t0.elapsed().as_nanos();

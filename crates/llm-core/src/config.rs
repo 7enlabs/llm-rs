@@ -27,6 +27,12 @@ pub struct Config {
     pub q6k_v2: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
+    /// `LLM_RS_POOL_BATCH1=1`: let a one row matvec go through the worker pool.
+    ///
+    /// Off by default because it measured 2,6x slower than the caller doing the row itself: the pool
+    /// pays one dispatch and one barrier per weight matrix, and a token touches about 258 of them.
+    /// Kept as a switch so the spec 010 work has something to compare against.
+    pub pool_batch1: bool,
     /// `LLM_RS_PHASE`: collect the per-phase timings.
     pub phase: bool,
     /// `LLM_RS_PORT`: the port `llm-serve` listens on.
@@ -85,6 +91,7 @@ fn read() -> Config {
             Some("all") | Some("1") => Some("all"),
             _ => None,
         },
+        pool_batch1: std::env::var("LLM_RS_POOL_BATCH1").ok().as_deref() == Some("1"),
         logits_twice: std::env::var("LLM_RS_LOGITS_TWICE").is_ok(),
         mem: std::env::var("LLM_RS_MEM").is_ok(),
         // Leaked once, at startup: Config is Copy and this is the only string it carries.

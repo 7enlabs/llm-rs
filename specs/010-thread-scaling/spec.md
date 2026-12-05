@@ -114,3 +114,25 @@ FR-001 is closed by this. FR-002 still stands: either someone turns 258 handoffs
 handoff per layer, which is a real design change, or the pool comes out of the batch one path. Given
 that one worker wins on both prefill and decode on this box, deleting it is the cheaper honest close,
 and it keeps the pool where a measurement shows a win instead of where an instinct did.
+
+## A pool that exists costs 2,7x on decode, even when it is not used
+
+After `mm1` stopped routing one row matvecs through the pool (`LLM_RS_POOL_BATCH1` now gates it, off by
+default), the four thread decode number barely moved: 20,1 tok/s with the switch on, 17,9 with it off,
+against 53,2 with no pool at all. So the per matrix handoff cannot be the whole story.
+
+Measured with `time`, same 32 token run:
+
+| | real | user | sys |
+|---|---:|---:|---:|
+| 1 thread | 1,245 s | 0,807 | 0,352 |
+| 3 threads, pool batch1 off | 2,687 s | 2,070 | 0,453 |
+
+The pooled run spends 1,26 s more CPU while doing the same arithmetic, and total CPU stays near one
+core, so the extra work is happening somewhere but not usefully. Ruled out: repacking (`LLM_RS_NO_REPACK`
+made it worse, 15,8), pinning (off changes nothing), and the batch one dispatch path (switch above).
+
+That leaves the pool's own lifetime: three parked workers cost CPU and cache while the caller runs the
+token alone, and prefill through the pool is slower too (59,3 against 104,7 tok/s on an 86 token prompt).
+The next step is not a kernel, it is a decision about when a pool should exist at all, which is why
+FR-002 stays open with this recorded rather than guessed at.
