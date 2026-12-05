@@ -79,9 +79,7 @@ fn main() {
         .map(|n| n.get())
         .unwrap_or(4);
     let threads = llm_core::pool::workers_for(cores, llm_core::config::get().threads);
-    // The pool's v2 jobs are x86_64 only, so off x86 the pass runs on the caller thread and prints
-    // workers 0: no threading is a capability the portable build lacks, not a setting.
-    let pool = if threads > 1 && cfg!(target_arch = "x86_64") {
+    let pool = if threads > 1 {
         llm_core::pool::lower_priority();
         Some(Pool::new(threads))
     } else {

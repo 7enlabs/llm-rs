@@ -135,6 +135,52 @@ pub fn row_scalar(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
     acc
 }
 
+/// One row against the pool's pointers, row offset already applied. Same arithmetic as
+/// `row_scalar`, and the same reasoning as `q4k_v2::row_raw`: no copy of the row.
+///
+/// # Safety
+/// `ql` must cover `bpr*128` bytes, `qh` `bpr*64`, `si` `bpr*16`, `d` `bpr`; `aq` `bpr*256`
+/// values, `ad` `bpr`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn row_raw(
+    ql: *const u8,
+    qh: *const u8,
+    si: *const i8,
+    d: *const f32,
+    bpr: usize,
+    aq: *const i8,
+    ad: *const f32,
+) -> f32 {
+    let mut acc = 0f32;
+    for b in 0..bpr {
+        let mut dot = 0i32;
+        for n in 0..2usize {
+            let (qlo, qho, sco) = (n * 64, n * 32, n * 8);
+            for l in 0..32usize {
+                let is = l / 16;
+                let a0 = b * 256 + n * 128 + l;
+                let b0 = *ql.add(b * 128 + qlo + l);
+                let b1 = *ql.add(b * 128 + qlo + l + 32);
+                let h = *qh.add(b * 64 + qho + l);
+                let q1 = ((b0 & 0x0f) | ((h & 3) << 4)) as i32 - 32;
+                let q2 = ((b1 & 0x0f) | (((h >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((b0 >> 4) | (((h >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((b1 >> 4) | (((h >> 6) & 3) << 4)) as i32 - 32;
+                let s0 = *si.add(b * 16 + sco + is) as i32;
+                let s2 = *si.add(b * 16 + sco + is + 2) as i32;
+                let s4 = *si.add(b * 16 + sco + is + 4) as i32;
+                let s6 = *si.add(b * 16 + sco + is + 6) as i32;
+                dot += q1 * s0 * *aq.add(a0) as i32;
+                dot += q2 * s2 * *aq.add(a0 + 32) as i32;
+                dot += q3 * s4 * *aq.add(a0 + 64) as i32;
+                dot += q4 * s6 * *aq.add(a0 + 96) as i32;
+            }
+        }
+        acc += *d.add(b) * *ad.add(b) * dot as f32;
+    }
+    acc
+}
+
 /// Four activations through one pass over the weights.
 ///
 /// Prefill used to call `gemv` four times per batch, streaming the same Q6_K weights four times,

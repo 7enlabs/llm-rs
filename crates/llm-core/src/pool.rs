@@ -250,7 +250,28 @@ unsafe fn row_of(
             bpr,
         ),
         #[cfg(not(target_arch = "x86_64"))]
-        Kind::Q4KV2 { .. } => unreachable!("x86 only job on a portable build"),
+        Kind::Q4KV2 {
+            qs,
+            sc,
+            mn,
+            d,
+            dmin,
+        } => unsafe {
+            // No AVX2 here, so the pool computes the row with the portable kernel instead of
+            // refusing the job. One thread is the same arithmetic; several threads still overlap
+            // the memory stalls, which is where most of the win on a scalar path comes from.
+            crate::q4k_v2::row_raw(
+                qs.add(row * bpr * 128),
+                sc.add(row * bpr * 8),
+                mn.add(row * bpr * 8),
+                d.add(row * bpr),
+                dmin.add(row * bpr),
+                bpr,
+                wq,
+                wd,
+                wb,
+            )
+        },
         #[cfg(target_arch = "x86_64")]
         Kind::Q4KV2 {
             qs,
@@ -270,7 +291,17 @@ unsafe fn row_of(
             bpr,
         ),
         #[cfg(not(target_arch = "x86_64"))]
-        Kind::Q6KV2 { .. } => unreachable!("x86 only job on a portable build"),
+        Kind::Q6KV2 { ql, qh, si, d } => unsafe {
+            crate::q6k_v2::row_raw(
+                ql.add(row * bpr * 128),
+                qh.add(row * bpr * 64),
+                si.add(row * bpr * 16),
+                d.add(row * bpr),
+                bpr,
+                wq,
+                wd,
+            )
+        },
         #[cfg(target_arch = "x86_64")]
         Kind::Q6KV2 { ql, qh, si, d } => crate::q6k_v2::row_ptrs(
             ql.add(row * bpr * 128),
