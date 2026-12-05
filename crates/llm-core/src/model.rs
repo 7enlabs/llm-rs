@@ -1871,9 +1871,13 @@ impl Model {
     ///
     /// The arithmetic per token is unchanged, so the logits are identical to calling
     /// `forward_pooled` once per token. What changes is the order: every token of the chunk
-    /// uses a matrix before the next matrix is touched, so a chunk of eight reads the model
-    /// once instead of eight times. Prefill costs 418 MB per token only because the loop was
-    /// token major; this is the same loop with the two levels exchanged.
+    /// uses a matrix before the next matrix is touched.
+    ///
+    /// This used to claim a chunk of eight reads the model once instead of eight times, and that
+    /// prefill therefore costs 418 MB per token. Counting DRAM fills falsified it on 2026-12-05:
+    /// a 54 token prompt moved 551,2 MB in total against a 397 MB model, and cutting the prompt to
+    /// ten tokens still moved 411,8 MB. The weights already stream about once per prompt, so the
+    /// chunk buys unpack amortisation at best, not traffic. Do not justify this loop with bytes.
     /// Whether a prompt of `need` tokens, starting at `used` in the cache, fits.
     ///
     /// The prompt is the one input that comes from outside the engine, and an over-long one used
