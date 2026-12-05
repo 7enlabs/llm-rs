@@ -104,7 +104,7 @@ struct Job {
     out: *mut f32,
     /// Activations in this job, up to four; `aq`/`ad`/`wq`/`wd`/`wb` are the first one.
     n: usize,
-    views: [ActView; 4],
+    views: [ActView; 8],
     /// Distance between one activation's output and the next: the row count.
     stride: usize,
 }
@@ -527,7 +527,7 @@ impl Pool {
                     q: wq,
                     d: wd,
                     bsum: wb,
-                }; 4],
+                }; 8],
                 stride: items,
             };
             // SAFETY: the buffers cover every item.
@@ -564,7 +564,7 @@ impl Pool {
                         q: wq,
                         d: wd,
                         bsum: wb,
-                    }; 4],
+                    }; 8],
                     stride: items,
                 };
                 // Round robin so one worker does not always take the first range.
@@ -592,7 +592,7 @@ impl Pool {
                     q: wq,
                     d: wd,
                     bsum: wb,
-                }; 4],
+                }; 8],
                 stride: items,
             };
             // SAFETY: ranges are disjoint and inside `out`.
@@ -769,7 +769,7 @@ impl Pool {
         wait: bool,
     ) -> Option<(Vec<f32>, usize, usize, u8)> {
         let n = acts.len();
-        if !(2..=4).contains(&n) {
+        if !(2..=8).contains(&n) {
             return None;
         }
         // Measured with seven runs each, median: 303.1 tok/s against 289.9 without it, `mm_batch`
@@ -788,7 +788,7 @@ impl Pool {
                     q: std::ptr::null(),
                     d: std::ptr::null(),
                     bsum: std::ptr::null(),
-                }; 4];
+                }; 8];
                 for (k, a) in acts.iter().enumerate() {
                     views[k] = a.view();
                 }
@@ -849,7 +849,7 @@ impl Pool {
             return None;
         };
         let n = acts.len();
-        if !(2..=4).contains(&n) {
+        if !(2..=8).contains(&n) {
             return None;
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -873,7 +873,7 @@ impl Pool {
                 q: std::ptr::null(),
                 d: std::ptr::null(),
                 bsum: std::ptr::null(),
-            }; 4];
+            }; 8];
             for (k, a) in acts.iter().enumerate() {
                 views[k] = a.view();
             }
