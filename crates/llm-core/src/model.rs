@@ -157,6 +157,44 @@ pub mod phase {
         counter.fetch_add(nanos as u64, Ordering::Relaxed);
     }
 
+    /// Zeroes every counter, so `dump` reports one pass instead of a running total.
+    pub fn reset() {
+        for c in [
+            &MATMUL,
+            &ATTN,
+            &NORM_QUANT,
+            &Q4,
+            &Q6,
+            &LOGITS,
+            &BYTES,
+            &SMALL_NS,
+            &SMALL_B,
+            &MED_NS,
+            &MED_B,
+            &LARGE_NS,
+            &LARGE_B,
+            &CALLS,
+            &OTH,
+            &PREFILL,
+            &BATCH,
+            &WAIT,
+            &PRE_ATTN,
+            &ROPE,
+            &SILU,
+            &ATTVEC,
+            &KVSTORE,
+            &RESID,
+            &ATTNQ,
+            &WORKER,
+            &WQ4,
+            &WQ6,
+            &WOTHER,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        WAIT.swap(0, Ordering::Relaxed);
+    }
+
     pub fn dump() -> String {
         let m = MATMUL.load(Ordering::Relaxed) as f64 / 1e6;
         let a = ATTN.load(Ordering::Relaxed) as f64 / 1e6;
@@ -2350,6 +2388,7 @@ impl Model {
         kv: &mut KvCache,
         threads: usize,
     ) -> Result<Vec<f32>, String> {
+        let t_pass = std::time::Instant::now();
         let c = &self.cfg;
         let n = tokens.len();
         if n == 0 {
@@ -2470,6 +2509,9 @@ impl Model {
                     }
                 }
                 GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
+                if phase::enabled() {
+                    phase::add(&phase::MATMUL, t0.elapsed().as_nanos());
+                }
             };
             // The matrices that share one set of activations share one set of workers too: q, k and
             // v arrive together, and so do the gate and up halves of the feed forward.
@@ -2497,6 +2539,9 @@ impl Model {
                             crate::gemm_i8::matmul_many_threaded(&band, views, threads);
                         }
                         GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
+                        if phase::enabled() {
+                            phase::add(&phase::MATMUL, t0.elapsed().as_nanos());
+                        }
                         done = true;
                     }
                     if !done {
@@ -2720,6 +2765,16 @@ impl Model {
         let xf = rmsnorm(&x[(n - 1) * embd..n * embd], &self.out_norm, c.eps);
         SPLIT_US[0].store((t_quant * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         SPLIT_US[1].store((t_attn * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        if phase::enabled() {
+            // The integer path has no per-call counters of its own: without these three the phase
+            // report describes the float path and says nothing about the one being optimised.
+            phase::add(&phase::NORM_QUANT, (t_quant * 1e9) as u128);
+            phase::add(&phase::ATTN, (t_attn * 1e9) as u128);
+            phase::add(
+                &phase::PREFILL,
+                (std::time::Instant::now() - t_pass).as_nanos(),
+            );
+        }
         let last = quantize(&xf);
         Ok(self.tok_embd.gemv(&last))
     }
