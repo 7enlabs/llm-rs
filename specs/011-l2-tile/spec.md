@@ -62,3 +62,27 @@ single thread decode was to switch the layout back. Measured instead of assumed:
 three runs, v2 53,7 / 46,8 / 51,4 tok/s and v1 49,9 / 49,5 / 47,5, medians 51,4 against 49,5, inside
 noise. Decode is not purely streaming bound, so a faster streaming layout does not buy decode speed and
 the T1 gap is not a layout question. Nobody needs to try this again.
+
+## Widening the kernel: three attempts, all slower
+
+The re-scoped task 3 was to write a wider kernel and measure it. Written three ways on the same
+37,7 MB matrix, five runs a point:
+
+| wide kernel | B=4 | B=8 | B=16 | B=32 |
+|---|---:|---:|---:|---:|
+| four wide, called per group (control) | 5,05-5,30 ms, 28,5-29,9 GB/s | 9,97 ms, 30,3 GB/s | 20,37 ms, 29,6 GB/s | 79,36 ms, 15,2 GB/s |
+| sixteen wide, runtime length | 5,30 ms, 28,5 GB/s | 289,49 ms, **1,0 GB/s** | 562,86 ms, **1,1 GB/s** | fallback, 79,36 ms |
+| eight wide, runtime length | 4,82 ms, 31,3 GB/s | 286,84 ms, **1,1 GB/s** | fallback | fallback |
+| eight wide, const generic so the loop unrolls | 4,82 ms, 31,3 GB/s | 285,42 ms, **1,1 GB/s** | fallback | fallback |
+
+Correctness held every time: the eight wide kernel matches `gemv` per activation within 1e-3 on the
+unit test `eight_wide_matches_single_activation`. Speed did not. The inner loop runs at about 34 ns an
+iteration against 1,1 ns in the four wide kernel, a factor of thirty, and making the length a const so
+the loop unrolls changes nothing, so this is not accumulator spilling: inside the `k` loop the compiler
+is reloading something the four wide kernel keeps in registers.
+
+All three wide kernels are reverted. The four wide path is the default again, and the bench keeps the
+group replay as the control that shows a loop over it buys nothing.
+
+Next step before writing more intrinsics: dump the generated assembly for `row_n_raw::<8>` around the
+inner loop and find what reloads, instead of guessing at another shape.
