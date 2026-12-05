@@ -292,7 +292,7 @@ unsafe fn row_of(
         ),
         #[cfg(not(target_arch = "x86_64"))]
         Kind::Q6KV2 { ql, qh, si, d } => unsafe {
-            crate::q6k_v2::row_raw(
+            crate::q6k_v2::row_best(
                 ql.add(row * bpr * 128),
                 qh.add(row * bpr * 64),
                 si.add(row * bpr * 16),
