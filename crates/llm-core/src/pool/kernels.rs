@@ -58,8 +58,45 @@ pub(super) unsafe fn run_items(job: &Job) {
                 }
             }
         }
+        #[cfg(all(not(target_arch = "x86_64"), target_arch = "aarch64"))]
+        Kind::Q4KV2x4 {
+            qs,
+            sc,
+            mn,
+            d,
+            dmin,
+        } => {
+            let views = &job.views[..job.n];
+            let mut col = [0f32; 4];
+            for row in job.start..job.end {
+                // SAFETY: row is inside the caller's matrix, views point at its activations.
+                unsafe {
+                    crate::q4k_v2::row4_neon(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col);
+                }
+                for (k, v) in col[..job.n].iter().enumerate() {
+                    unsafe { *job.out.add(k * job.stride + row) = *v }
+                }
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        Kind::Q6KV2x4 { .. } => unreachable!("x86 only job on a portable build"),
+        Kind::Q6KV2x4 { ql, qh, si, d } => {
+            let views = &job.views[..job.n];
+            let mut col = [0f32; 4];
+            for row in job.start..job.end {
+                let ql0 = unsafe { ql.add(row * job.bpr * 128) };
+                let qh0 = unsafe { qh.add(row * job.bpr * 64) };
+                let si0 = unsafe { si.add(row * job.bpr * 16) };
+                let d0 = unsafe { d.add(row * job.bpr) };
+                for (k, v) in views.iter().enumerate() {
+                    // SAFETY: row is inside the caller's matrix, views point at its activations.
+                    col[k] =
+                        unsafe { crate::q6k_v2::row_best(ql0, qh0, si0, d0, job.bpr, v.q, v.d) };
+                }
+                for (k, v) in col[..job.n].iter().enumerate() {
+                    unsafe { *job.out.add(k * job.stride + row) = *v }
+                }
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         Kind::Q6KV2x4 { ql, qh, si, d } => {
             let views = &job.views[..job.n];
