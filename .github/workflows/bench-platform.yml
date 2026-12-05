@@ -73,5 +73,10 @@ jobs:
         run: LLM_RS_THREADS=1 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12
       - name: prefill with the integer path, three workers
         run: LLM_RS_THREADS=3 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12
+      # Before calling prefill compute bound, split the compute. The phase report says how much of
+      # a pass is the weight matmuls and how much is attention over the tokens already seen; only
+      # the first of those is the nibble path.
+      - name: where the prompt pass spends its time
+        run: LLM_RS_THREADS=3 LLM_RS_PHASE=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
       - name: the level this build reports
         run: cargo run -q --release --example level
