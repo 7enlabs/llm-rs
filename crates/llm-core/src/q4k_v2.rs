@@ -829,7 +829,7 @@ unsafe fn gemm_n_avx2<const N: usize>(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<V
                         acc[k],
                     );
                     let sv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
-                        act.bsum.as_ptr().add(b * 8) as *const __m256i,
+                        act.bsum.as_ptr().add(b * 8) as *const __m256i
                     ));
                     acc[k] = _mm256_fnmadd_ps(
                         _mm256_set1_ps(*dm * act.d[b]),

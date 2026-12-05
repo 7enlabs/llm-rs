@@ -51,12 +51,14 @@ unsafe fn k4(
                     iacc[k] = _mm256_add_epi32(iacc[k], _mm256_add_epi32(plo, phi));
                 }
             }
-            let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(m as *const __m128i)));
+            let mnv =
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(m as *const __m128i)));
             for k in 0..4 {
                 let act = acts[k];
                 let f = _mm256_set1_ps(*dp * *act.d.add(b));
                 acc[k] = _mm256_fmadd_ps(f, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
-                let sv = _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
+                let sv =
+                    _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
                 acc[k] = _mm256_fnmadd_ps(
                     _mm256_set1_ps(*dm * *act.d.add(b)),
                     _mm256_mul_ps(mnv, sv),
@@ -116,12 +118,14 @@ unsafe fn k8(
                     iacc[k] = _mm256_add_epi32(iacc[k], _mm256_add_epi32(plo, phi));
                 }
             }
-            let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(m as *const __m128i)));
+            let mnv =
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(m as *const __m128i)));
             for k in 0..8 {
                 let act = acts[k];
                 let f = _mm256_set1_ps(*dp * *act.d.add(b));
                 acc[k] = _mm256_fmadd_ps(f, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
-                let sv = _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
+                let sv =
+                    _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
                 acc[k] = _mm256_fnmadd_ps(
                     _mm256_set1_ps(*dm * *act.d.add(b)),
                     _mm256_mul_ps(mnv, sv),
