@@ -126,7 +126,12 @@ fn main() {
         }
         ms.push(dt);
         let g = llm_core::model::GEMM_NS.with(|c| c.get()) as f64 / 1e6;
+        // The integer kernel and its counters exist only where AVX-512 does, so on any other target
+        // this bench runs the float path and there is nothing to report as a spawn count.
+        #[cfg(target_arch = "x86_64")]
         let sp = llm_core::gemm_i8::SPAWNED.swap(0, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_arch = "x86_64"))]
+        let sp = 0usize;
         println!(
             "pass {i}: {dt:.1} ms, {:.1} tok/s, gemm {g:.0} ms, {sp} spawns, {threads} threads, quant {q:.0} ms, attn {a:.0} ms",
             n as f64 / (dt / 1000.0),
