@@ -56,9 +56,9 @@ the AVX2 variant otherwise, and it is measured on the same bench as FR-001.
 reports `avx512_vnni`, and the bench reports instructions per 256 values against the current kernel's
 count, measured with `perf stat -e instructions`.
 
-**FR-004.** The gate prints prefill milliseconds, the multiple against llama.cpp's 162 ms, the worker
-Q4_K rate and the effective rate over the prompt, so a change that only moves traffic cannot look like a
-change that cut instructions.
+**FR-004.** The gate prints prefill milliseconds and the multiple against llama.cpp's 162 ms on one line,
+never gating on the foreign baseline, with the worker Q4_K rate and the effective rate left in the phase
+output so a change that only moves traffic cannot hide there.
 
 ## Task 3 measured: the instruction budget, and why ymm VNNI cannot pay
 
