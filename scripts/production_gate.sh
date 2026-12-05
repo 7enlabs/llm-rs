@@ -194,6 +194,10 @@ for _ in 1 2 3 4 5; do
 done
 if [ -n "$t4s" ]; then
   ms=$(python3 -c "print(f'{float('$t4s')*1000:.0f}')")
+  # The number that started spec 012: llama.cpp prefills the same shape in 162 ms on its own box.
+  # Printed every run so a reader sees the distance without opening a note, and never gated,
+  # because it was measured on different hardware against a different model file.
+  note "T4 against llama.cpp" "$ms ms ($(python3 -c "print(f'{float('$ms')/162:.2f}')")x of the 162 ms reference, not gating)"
 
   # T4 is a latency, and latency on a shared box tracks the box. What the prompt pass actually
   # earns is reuse: eight tokens share one pass, so it sustains several times the ceiling a
