@@ -2,6 +2,16 @@
 //!
 //! They drive the integer job kinds, which only exist where the AVX-512 kernel does, hence the
 //! gate on the module in `pool.rs`.
+
+fn need_avx512() -> bool {
+    let ok = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vnni");
+    if !ok {
+        eprintln!("skipped: this machine has no AVX-512");
+    }
+    ok
+}
 use super::*;
 use crate::quant::quantize;
 
@@ -16,6 +26,9 @@ fn weights(rows: usize, cols: usize) -> Vec<f32> {
 /// separate claim that only a prompt pass can make.
 #[test]
 fn a_group_waits_for_its_own_jobs() {
+    if !need_avx512() {
+        return;
+    }
     let rows = 32;
     let cols = 256;
     let w = weights(rows, cols);
@@ -44,6 +57,9 @@ fn a_group_waits_for_its_own_jobs() {
 /// work for the other, then collect.
 #[test]
 fn two_batches_can_be_in_flight() {
+    if !need_avx512() {
+        return;
+    }
     let rows = 256;
     let cols = 256;
     let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
@@ -86,6 +102,9 @@ fn two_batches_can_be_in_flight() {
 /// The shape the pipeline actually uses: 1024 rows, four activations per dispatch, three mats.
 #[test]
 fn the_pipeline_shape_comes_back_whole() {
+    if !need_avx512() {
+        return;
+    }
     let rows = 1024;
     let cols = 1024;
     let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
@@ -127,6 +146,9 @@ fn the_pipeline_shape_comes_back_whole() {
 /// The pipeline pushes three mats times sixteen sub groups into one wait before collecting any.
 #[test]
 fn many_batches_in_one_group_all_arrive() {
+    if !need_avx512() {
+        return;
+    }
     let rows = 1024;
     let cols = 1024;
     let mk = |seed: f32| {
@@ -183,6 +205,9 @@ fn many_batches_in_one_group_all_arrive() {
 
 #[test]
 fn the_default_group_is_zero_and_a_group_index_is_clamped() {
+    if !need_avx512() {
+        return;
+    }
     let pool = Pool::new(1);
     pool.set_group(9);
     let rows = 32;

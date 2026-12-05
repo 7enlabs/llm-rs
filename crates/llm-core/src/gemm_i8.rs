@@ -293,6 +293,15 @@ pub unsafe fn matmul(rep: &Repacked, acts: &[ActView], out: *mut f32, stride: us
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
+    fn need_avx512() -> bool {
+        let ok = std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni");
+        if !ok {
+            eprintln!("skipped: this machine has no AVX-512");
+        }
+        ok
+    }
     use super::*;
     use crate::q4k_v2::{pack_f32, requantize, row4_raw};
     use crate::quant::quantize;
@@ -320,6 +329,9 @@ mod tests {
     /// otherwise the only thing the tile bought is speed.
     #[test]
     fn expanded_matrix_matches_the_six_bit_gemv() {
+        if !need_avx512() {
+            return;
+        }
         let (rows, cols) = (32usize, 512usize);
         let vals: Vec<f32> = (0..rows * cols)
             .map(|i| (((i * 37) % 211) as f32 - 105.0) / 29.0)
