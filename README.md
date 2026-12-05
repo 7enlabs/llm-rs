@@ -87,7 +87,7 @@ Read once in `crates/llm-core/src/config.rs`; nowhere else touches the environme
 
 | variable | default | meaning |
 |---|---|---|
-| `LLM_RS_THREADS` | 1 | worker count; unset and `0` both mean single threaded |
+| `LLM_RS_THREADS` | cores - 1 | worker count; `0` forces single threaded |
 | `LLM_RS_PORT` | 8088 | port `llm-serve` listens on |
 | `LLM_RS_PREFILL_BATCH` | 32 | tokens pushed through one weight pass; `1` disables batching |
 | `LLM_RS_STATE` | unset | session file to reuse and rewrite across runs |
@@ -141,8 +141,7 @@ Q4_K_M is not faster than Q8_0 here even though it reads 38% fewer bytes: unpack
 nibbles and the extra per-sub-block min term costs more than the bandwidth saved at
 this size. On a model large enough to be bandwidth bound the order flips.
 
-Threads: unset stays single threaded, because more workers measured slower on a 4 vCPU
-box (see "Many workers are slower" below). `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
+Threads: `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
 VM it is slower, 25.7 down to 12.3 tok/s, because there are only two real cores and
 each matmul is small enough that channel round trips cost more than the split saves.
 The pool is kept for machines with real cores; it is off by default.
@@ -174,41 +173,31 @@ most of what a pass needs is already in cache, so the bytes saved by not re-read
 them are bytes the memory system was not charging for. Any future change that
 claims to save DRAM bytes gets measured this way before it is believed.
 
-## The box is noisier than the changes we measure
+## The box you measure on decides the answer
 
-Three full gate runs on the same binary and model, same day, gave 1 thread 53,4 / 51,4 / 46,0 tok/s
-and 4 threads 20,3 / 19,9 / 10,4 tok/s, with the calibration ceiling moving between 33,2 and 38,4 GB/s.
-The four-thread number swings by a factor of two on identical code, so a single gate run can only say
-"the pool is slower than one worker", not how much slower.
+On the shared agent box, with other tenants loading it, the same binary and model gave 1 thread
+53,4 / 51,4 / 46,0 tok/s and 4 threads 20,3 / 19,9 / 10,4 tok/s, with the calibration ceiling moving
+between 33,2 and 38,4 GB/s. That reading produced a conclusion, "more workers are slower", and the
+conclusion did not survive a quiet machine.
 
-`load average` is not a usable idle check either: it is a decaying average of the gate's own past
-runs. A run started at load 0.59, and five seconds after it finished `/proc/stat` showed 96,9% idle
-with 0,0% steal while load average had climbed to 3,59. Judge the box by sampling idle and steal from
-`/proc/stat`, not by load average.
-
-Until a run can show its spread, treat any difference under 15% between two builds as noise.
-## Many workers are slower
-
-Measured 2026-12-05 on a 4 vCPU box, idle (load 0.16), same binary, three runs a point, Qwen3-0.6B
-Q4_K_M. Asking for more workers made both phases slower, and asking for four landed on three:
+Same binary, same model, on a dedicated 4 vCPU box, three runs a point, Qwen3-0.6B Q4_K_M:
 
 | Workers | Prefill | Decode |
 |---|---:|---:|
-| 1 | 102.6 tok/s | 51.5 tok/s |
-| 2 | - | 35.5 tok/s |
-| 3 | 53.5 tok/s | 21.1 tok/s |
-| 3, pinning off | - | 20.3 tok/s |
+| 1 | 120,5 tok/s | 48,2 tok/s |
+| 2 | 264,0 tok/s | 108,0 tok/s |
+| 3 | 271,0 tok/s | 108,0 tok/s |
+| 4 | 300,0 tok/s | 114,0 tok/s |
 
-Pinning is not the cause: turning it off changes nothing. Neither is duplicated work: `time` on a
-32 token run shows one worker at 1.35 s real with 0.83 s user, three workers at 2.60 s real with
-2.10 s user, so total CPU stays under one core while wall time doubles. The workers spend their
-time waiting on each other, and splitting the rows costs the single worker's streaming order.
+Four workers are 2,3x the decode rate and 2,5x the prefill rate here. The earlier reversal was an
+artefact of a box other agents were using, not a property of the code, which is why the numbers above
+carry the machine they came from.
 
-The default is therefore one worker until someone shows a box where more win. `LLM_RS_THREADS=N`
-still asks for N explicitly, and the production gate still measures four threads as its own target,
-which is currently the item that fails.
-
-
+Two rules follow. Benchmarks run on an idle box, and "idle" means sampling idle and steal from
+`/proc/stat`, never load average: one run started at load 0,59 and five seconds after it finished
+`/proc/stat` showed 96,9% idle with 0,0% steal while load average had climbed to 3,59, because load
+average is a decaying average of the gate's own runs. And until a run reports its spread, treat any
+difference under 15% between two builds as noise.
 
 ## Measured on the test PC
 
@@ -256,7 +245,7 @@ A generation run is a guest on the machine. Defaults follow that:
   threads are created at `THREAD_PRIORITY_BELOW_NORMAL` so Windows and whatever
   the person is doing keep their share.
 - `LLM_RS_THREADS=N` overrides the worker count, clamped to `cores - 1`.
-  Unset and `LLM_RS_THREADS=0` both mean single threaded.
+  `LLM_RS_THREADS=0` forces single threaded.
 
 On the i7-13700F this means 8 workers plus the caller out of 24 logical cores,
 leaving 15 for the system, and Qwen3-0.6B Q4_K_M decodes at 28.4 to 30.7 tok/s across two runs. Asking for

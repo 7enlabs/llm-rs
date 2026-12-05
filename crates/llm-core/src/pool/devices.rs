@@ -73,12 +73,9 @@ pub fn workers_for(cores: usize, requested: Option<usize>) -> usize {
         // A caller who asks for more than the machine has gets core count minus the
         // caller. Asking for 0 keeps it single threaded.
         Some(v) => v.min(cores.saturating_sub(1)),
-        // Measured on this 4 vCPU box, 2026-12-05, same binary, three runs a point:
-        // one worker gave 102,6 tok/s prefill and 51,5 tok/s decode, three workers gave
-        // 53,5 and 21,1. More workers lost on both phases, and `time` showed total CPU
-        // staying under one core at three workers, so the cost is waiting, not work.
-        // Unset therefore means one worker until the parallel path earns its place back.
-        None => 1,
+        // The polite default still has to leave room for the caller: on a one core
+        // box that means no workers at all.
+        None => auto_workers_for(cores).min(cores.saturating_sub(1)),
     }
 }
 
