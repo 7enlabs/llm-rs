@@ -58,9 +58,8 @@ pub(super) unsafe fn run_items(job: &Job) {
                 }
             }
         }
-        // Arm has no four-wide Q4_K block kernel yet, and it does not need one to stop paying for
-        // the weights four times: the row stays in L1 across the four calls, so the bytes are read
-        // once and the arithmetic is exactly the per-token kernel it replaces.
+        // One unpack per block for four activations, which is what the four-wide x86 path does.
+        // With fewer than four activations it is still cheaper than unpacking per token.
         #[cfg(target_arch = "aarch64")]
         Kind::Q4KV2x4 {
             qs,
@@ -72,17 +71,10 @@ pub(super) unsafe fn run_items(job: &Job) {
             let views = &job.views[..job.n];
             let mut col = [0f32; 4];
             for row in job.start..job.end {
-                let qs0 = unsafe { qs.add(row * job.bpr * 128) };
-                let sc0 = unsafe { sc.add(row * job.bpr * 8) };
-                let mn0 = unsafe { mn.add(row * job.bpr * 8) };
-                let d0 = unsafe { d.add(row * job.bpr) };
-                let dmin0 = unsafe { dmin.add(row * job.bpr) };
-                for (k, v) in views.iter().enumerate() {
-                    // SAFETY: row is inside the caller's matrix, views point at its activations.
-                    col[k] = unsafe {
-                        crate::q4k_v2::row_best(qs0, sc0, mn0, d0, dmin0, job.bpr, v.q, v.d, v.bsum)
-                    };
-                }
+                // SAFETY: row is inside the caller's matrix, views point at its activations.
+                unsafe {
+                    crate::q4k_v2::row4_neon_raw(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col)
+                };
                 for (k, v) in col[..job.n].iter().enumerate() {
                     unsafe { *job.out.add(k * job.stride + row) = *v }
                 }

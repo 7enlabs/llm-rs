@@ -740,6 +740,89 @@ pub unsafe fn row4_raw(
     }
 }
 
+/// Four activations against one row, with the block unpacked once and four accumulators kept
+/// side by side. The int32 sum is the same one the four-wide x86 kernel forms; it is turned into
+/// floats once per block, which is where the reference loop converts it too.
+///
+/// # Safety
+/// Same contract as [`row4_raw`]: pointers must address `bpr * rows` blocks for some `rows > r`,
+/// every view must cover `bpr * 256` values, and `out` must hold one float per act.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn row4_neon_raw(
+    qs: *const u8,
+    sc: *const i16,
+    mn: *const u8,
+    d: *const f32,
+    dmin: *const f32,
+    bpr: usize,
+    r: usize,
+    acts: &[ActView],
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let m4 = vdupq_n_u8(0x0f);
+    let n = acts.len();
+    let mut acc = [0f32; 4];
+    let mut q = qs.add(r * bpr * 128);
+    let mut s = sc.add(r * bpr * 8);
+    let mut mn = mn.add(r * bpr * 8);
+    let mut d = d.add(r * bpr);
+    let mut dmin = dmin.add(r * bpr);
+
+    for b in 0..bpr {
+        let mut iacc = [vdupq_n_s32(0); 4];
+        for c in 0..4 {
+            let r0 = vld1q_u8(q.add(c * 32));
+            let r1 = vld1q_u8(q.add(c * 32 + 16));
+            let lo0 = vreinterpretq_s8_u8(vandq_u8(r0, m4));
+            let lo1 = vreinterpretq_s8_u8(vandq_u8(r1, m4));
+            let hi0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(r0, 4), m4));
+            let hi1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(r1, 4), m4));
+            let slo = vdupq_n_s32(*s.add(c * 2) as i32);
+            let shi = vdupq_n_s32(*s.add(c * 2 + 1) as i32);
+            for k in 0..n {
+                let a = acts[k].q.add(b * 256 + c * 64);
+                let plo = vdotq_s32(
+                    vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(a)),
+                    lo1,
+                    vld1q_s8(a.add(16)),
+                );
+                let phi = vdotq_s32(
+                    vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(a.add(32))),
+                    hi1,
+                    vld1q_s8(a.add(48)),
+                );
+                iacc[k] = vaddq_s32(iacc[k], vaddq_s32(vmulq_s32(plo, slo), vmulq_s32(phi, shi)));
+            }
+        }
+        let mn16 = vmovl_u8(vld1_u8(mn));
+        let mnlo = vmovl_u16(vget_low_u16(mn16));
+        let mnhi = vmovl_u16(vget_high_u16(mn16));
+        let dv = *d;
+        let dminv = *dmin;
+        for k in 0..n {
+            let act = &acts[k];
+            let isum = vaddvq_s32(iacc[k]);
+            let dot_mn = vaddvq_s32(vaddq_s32(
+                vmulq_s32(vreinterpretq_s32_u32(mnlo), vld1q_s32(act.bsum.add(b * 8))),
+                vmulq_s32(
+                    vreinterpretq_s32_u32(mnhi),
+                    vld1q_s32(act.bsum.add(b * 8 + 4)),
+                ),
+            ));
+            acc[k] += dv * *act.d.add(b) * isum as f32 - dminv * *act.d.add(b) * dot_mn as f32;
+        }
+        q = q.add(128);
+        s = s.add(8);
+        mn = mn.add(8);
+        d = d.add(1);
+        dmin = dmin.add(1);
+    }
+    out[..n].copy_from_slice(&acc[..n]);
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32]) {
@@ -785,6 +868,41 @@ pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
             return out;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_neon_dot() {
+            let mut out = vec![vec![0f32; p.rows]; acts.len()];
+            let mut views = [ActView {
+                q: std::ptr::null(),
+                d: std::ptr::null(),
+                bsum: std::ptr::null(),
+            }; 4];
+            for (k, a) in acts.iter().enumerate() {
+                views[k] = a.view();
+            }
+            let mut col = [0f32; 4];
+            for r in 0..p.rows {
+                // SAFETY: row r is inside the packed buffers, each activation covers cols.
+                unsafe {
+                    row4_neon_raw(
+                        p.qs.as_ptr(),
+                        p.sc.as_ptr(),
+                        p.mn.as_ptr(),
+                        p.d.as_ptr(),
+                        p.dmin.as_ptr(),
+                        p.blocks_per_row(),
+                        r,
+                        &views[..acts.len()],
+                        &mut col,
+                    )
+                };
+                for k in 0..acts.len() {
+                    out[k][r] = col[k];
+                }
+            }
+            return out;
+        }
+    }
     acts.iter().map(|a| gemv(p, a)).collect()
 }
 
@@ -819,6 +937,42 @@ mod tests {
                 (got - want).abs() <= 1.01 * one.d[b],
                 "i{i}: {got} vs {want}"
             );
+        }
+    }
+
+    /// Four activations through the four-wide arm kernel must land on the four per-token
+    /// answers, which is the contract the pool relies on when it batches a chunk.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_row4_matches_four_gemv_calls() {
+        if !super::has_neon_dot() {
+            return;
+        }
+        let (rows, cols) = (5usize, 512usize);
+        let packed = pack(&synthetic(rows, cols), rows, cols);
+        let mut seed = 0x0bad_c0deu32;
+        let acts: Vec<ActQ8K> = (0..4)
+            .map(|_| {
+                let x: Vec<f32> = (0..cols)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 8) as f32 / 16_777_216.0 - 0.5
+                    })
+                    .collect();
+                requantize(&quantize(&x))
+            })
+            .collect();
+        let batched = gemm(&packed, &acts);
+        for (k, a) in acts.iter().enumerate() {
+            let one = gemv(&packed, a);
+            for r in 0..rows {
+                assert!(
+                    (batched[k][r] - one[r]).abs() <= 1e-3 * one[r].abs().max(1.0),
+                    "act {k} row {r}: batch {} vs single {}",
+                    batched[k][r],
+                    one[r]
+                );
+            }
         }
     }
 
