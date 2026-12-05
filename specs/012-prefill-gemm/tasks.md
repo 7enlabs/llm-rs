@@ -2,8 +2,8 @@
 
 | # | Task | Requirement | State |
 |---|---|---|---|
-| 1 | Bench the 8x8 structure (eight weight rows, eight Q8_K activations, repacked blocks) on the 37,7 MB Q4_K matrix next to the four wide path, three runs, median and range | FR-001 | open |
-| 2 | Write the Q4_K 8x8 GEMM, AVX2 body plus an AVX-512 body chosen at runtime, bit comparable to the row path on random matrices | FR-002 | open |
+| 1 | Bench the 8x8 structure (eight weight rows, eight Q8_K activations, repacked blocks) on the 37,7 MB Q4_K matrix next to the four wide path, three runs, median and range | FR-001 | measured and refuted: unpack is per weight block, 31,1 of 64,4 instructions per block, and eight rows each read their own block, so eight rows share nothing. Eight activations per pass already reach 0,145 instructions per pair. No 8x8 bench is worth running |
+| 2 | Write the Q4_K 8x8 GEMM, AVX2 body plus an AVX-512 body chosen at runtime, bit comparable to the row path on random matrices | FR-002 | not written, by the same measurement: a 64 cell tile shares activations (already shared at 8) and cannot share the unpack (one per weight block), so it would add register pressure for no instruction saving |
 | 3 | Count instructions per 256 values for the current dot and for the replacement, with `perf stat -e instructions` | FR-003 | measured: 0,32 instructions per value-activation pair, IPC 2,92 at 2,6 GHz. 256-bit VNNI rejected by arithmetic, see below |
 | 4 | Gate prints prefill ms and the 162 ms multiple on one line, run on 0.6B Q4_K_M | FR-004 | done: `T4 against llama.cpp  440 ms (2,72x of the 162 ms reference, not gating)`, gate PASS, worker and effective rate stay in the phase output |
 | 5 | Write the 512-bit Q4_K dot (avx512f + avx512vnni), scale applied once per 64 value group, within 1e-4 relative of the AVX2 path, and bench it | FR-005 | measured: correct to 3,4e-5, and **0,83x slower** (20,1 ms against 16,6 ms, three passes). Zen 4 double pumps 512 bit, so the width buys nothing and the forced scale multiply is added cost. Kept unwired as evidence |

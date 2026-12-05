@@ -110,6 +110,30 @@ So the instruction budget of 0,32 per value-activation pair is not reachable by 
 this hardware. What is left is register blocking across eight activations so one unpack serves eight dots,
 which is task 1 and task 2, and that is where the next measurement goes.
 
+## Task 1 and 2 measured first, and refuted before any GEMM was written
+
+`crates/llm-core/src/bin/blockcost.rs` walks one row's blocks and stops at a chosen stage, so
+`perf stat -e instructions` splits the per block cost. 786 432 blocks, 512 rows by 16384 columns,
+single activation, baseline run subtracted:
+
+| stage | instructions | per 256 value block | share |
+|---|---:|---:|---:|
+| unpack only (nibbles out, summed) | 24 461 155 | 31,1 | 48% |
+| unpack plus the four chunk multiplies | 45 467 554 | 57,8 | 42% for the dot |
+| full row, scale and min included | 50 624 111 | 64,4 | 10% for the finish |
+
+That kills the premise of tasks 1 and 2. The plan was to block eight rows against eight activations so one
+pass over the weights serves sixty-four dots. But unpacking is per weight block, and each of eight rows
+reads its own weight block, so eight rows share nothing there. What rows share is activations, and eight
+activations per pass is already what the eight wide path does: at 31,1 + 8 x 26,7 + 8 x 6,6 instructions per
+block, eight activations per block land at 0,145 instructions per value-activation pair, which is the number
+the eight wide path already reaches at 20,4 GB/s single row against 45,8 GB/s four wide.
+
+So there is no sixty-four cell tile to build. The remaining 10% is the scale and min finish, and the only
+lever left on it is more activations per block, which is register pressure, not a new tile shape. Recorded
+here rather than coded, because a GEMM written against this premise would be slower and the measurement
+says so first.
+
 ## Tasks
 
 1. Bench the 8x8 structure on the existing matrix, no engine change (FR-001).
