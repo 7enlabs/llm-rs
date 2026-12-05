@@ -38,21 +38,20 @@ fn median(v: &mut [f64]) -> f64 {
     }
 }
 
-fn main() {
+fn parse_args() -> (String, String, usize) {
     if usage::asked() {
         usage::print(
             "llm-prefill",
             "llm-prefill <model.gguf> <prompt.txt> [passes]",
             "times the prompt pass only, and reports jobs and bytes read",
         );
-        return;
+        std::process::exit(0);
     }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: llm-bench <model.gguf> <prompt.txt> [passes]");
+        eprintln!("usage: llm-prefill <model.gguf> <prompt.txt> [passes]");
         std::process::exit(2);
     }
-    let path = &args[1];
     let prompt = match std::fs::read_to_string(&args[2]) {
         Ok(s) => s,
         Err(e) => {
@@ -61,8 +60,13 @@ fn main() {
         }
     };
     let passes: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);
+    (args[1].clone(), prompt, passes)
+}
 
-    let g = match Gguf::open(path) {
+fn main() {
+    let (path, prompt, passes) = parse_args();
+
+    let g = match Gguf::open(&path) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("open failed: {e}");
@@ -77,7 +81,7 @@ fn main() {
         }
     };
     drop(g);
-    let model = match Model::load(path, llm_core::config::get().force_raw) {
+    let model = match Model::load(&path, llm_core::config::get().force_raw) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("load failed: {e}");
