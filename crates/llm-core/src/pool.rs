@@ -260,7 +260,7 @@ unsafe fn row_of(
             // No AVX2 here, so the pool computes the row with the portable kernel instead of
             // refusing the job. One thread is the same arithmetic; several threads still overlap
             // the memory stalls, which is where most of the win on a scalar path comes from.
-            crate::q4k_v2::row_raw(
+            crate::q4k_v2::row_best(
                 qs.add(row * bpr * 128),
                 sc.add(row * bpr * 8),
                 mn.add(row * bpr * 8),
