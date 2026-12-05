@@ -174,6 +174,19 @@ most of what a pass needs is already in cache, so the bytes saved by not re-read
 them are bytes the memory system was not charging for. Any future change that
 claims to save DRAM bytes gets measured this way before it is believed.
 
+## The box is noisier than the changes we measure
+
+Three full gate runs on the same binary and model, same day, gave 1 thread 53,4 / 51,4 / 46,0 tok/s
+and 4 threads 20,3 / 19,9 / 10,4 tok/s, with the calibration ceiling moving between 33,2 and 38,4 GB/s.
+The four-thread number swings by a factor of two on identical code, so a single gate run can only say
+"the pool is slower than one worker", not how much slower.
+
+`load average` is not a usable idle check either: it is a decaying average of the gate's own past
+runs. A run started at load 0.59, and five seconds after it finished `/proc/stat` showed 96,9% idle
+with 0,0% steal while load average had climbed to 3,59. Judge the box by sampling idle and steal from
+`/proc/stat`, not by load average.
+
+Until a run can show its spread, treat any difference under 15% between two builds as noise.
 ## Many workers are slower
 
 Measured 2026-12-05 on a 4 vCPU box, idle (load 0.16), same binary, three runs a point, Qwen3-0.6B
