@@ -28,7 +28,6 @@ pub mod q6k_v2;
 pub mod quality;
 pub mod quant;
 pub mod state;
-pub mod team;
 pub mod tokenizer;
 
 pub use gguf::Gguf;

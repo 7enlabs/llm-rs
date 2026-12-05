@@ -939,13 +939,13 @@ unsafe fn silu_mul_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let n = gate.len().min(up.len()).min(out.len());
     let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
     // Split so the reduction keeps its bits: `k * ln2` alone loses them once k is large.
-    let ln2hi = _mm512_set1_ps(6.93145751953125e-1);
-    let ln2lo = _mm512_set1_ps(1.428606765330187e-6);
+    let ln2hi = _mm512_set1_ps(6.931_457_5e-1);
+    let ln2lo = _mm512_set1_ps(1.428_606_8e-6);
     let one = _mm512_set1_ps(1.0);
     let c2 = _mm512_set1_ps(0.5);
     let c3 = _mm512_set1_ps(1.6666666e-1);
     let c4 = _mm512_set1_ps(4.1666666e-2);
-    let c5 = _mm512_set1_ps(8.3333333e-3);
+    let c5 = _mm512_set1_ps(8.333_333e-3);
     let lo = _mm512_set1_ps(-150.0);
     let hi = _mm512_set1_ps(150.0);
     let mut i = 0;
@@ -1946,7 +1946,7 @@ impl Model {
         if crate::config::get().pipe {
             if let Some(p) = pool {
                 let unit = (batch.max(4)) & !3;
-                if tokens.len() % unit == 0 {
+                if tokens.len().is_multiple_of(unit) {
                     return self.prefill_piped(tokens, kv, p, batch);
                 }
             }
@@ -2377,10 +2377,10 @@ impl Model {
         // The per-32 form is only read by a matrix the tile cannot take, so it is only built when
         // this model actually has one.
         let need_act8 = i8.fell_back > 0;
-        let mut quant_all = |xs: &[f32],
-                             rows: usize,
-                             act: &mut Vec<ActQ8>,
-                             wide: &mut Vec<crate::q4k_v2::ActQ8K>| {
+        let quant_all = |xs: &[f32],
+                         rows: usize,
+                         act: &mut Vec<ActQ8>,
+                         wide: &mut Vec<crate::q4k_v2::ActQ8K>| {
             wide.clear();
             for b in 0..pad {
                 let lo = b.min(n - 1) * rows;
@@ -2497,7 +2497,7 @@ impl Model {
                     }
                     if !done {
                         for (m, rep, out) in items.iter_mut() {
-                            run_into(m, *rep, views, acts, *out);
+                            run_into(m, *rep, views, acts, out);
                         }
                     }
                 };
