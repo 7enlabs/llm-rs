@@ -84,6 +84,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: it builds and runs on macOS
         run: cargo test --release --lib
+      # The device log is what the A/B runs are read from, so the level it prints has to be the
+      # level the code takes. While there is no NEON kernel this must read `scalar`; the first
+      # NEON kernel has to change this line in the same commit.
+      - name: arm64 reports the level it actually takes
+        run: cargo run -q --release --example level | grep -qx 'simd_level=scalar' 
 
   # Windows is already in the release matrix, so a Windows-only break would be found on a tag, when
   # the artifact is promised. This job moves that failure to the push, and it runs the library tests
