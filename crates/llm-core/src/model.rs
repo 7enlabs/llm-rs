@@ -119,6 +119,9 @@ pub mod phase {
     /// `kvstore` is the f16 write of one token's keys and values into the cache, `resid` is the two
     /// residual adds of a layer, and `attnq` is quantising a finished attention vector for `wo`.
     pub static KVSTORE: AtomicU64 = AtomicU64::new(0);
+    /// The per-head normalisation of q and k inside the prefill loop. `norm+quant` measured the
+    /// quantiser alone, so the norm of every head had no name and hid inside `rest`.
+    pub static NORMH: AtomicU64 = AtomicU64::new(0);
     pub static RESID: AtomicU64 = AtomicU64::new(0);
     pub static ATTNQ: AtomicU64 = AtomicU64::new(0);
     /// Nanoseconds spent inside pool workers actually running kernels. `MATMUL` and `BATCH` both
@@ -180,6 +183,7 @@ pub mod phase {
             &WAIT,
             &PRE_ATTN,
             &ROPE,
+            &NORMH,
             &SILU,
             &ATTVEC,
             &KVSTORE,
@@ -198,6 +202,7 @@ pub mod phase {
     pub fn dump() -> String {
         let m = MATMUL.load(Ordering::Relaxed) as f64 / 1e6;
         let a = ATTN.load(Ordering::Relaxed) as f64 / 1e6;
+        let nh = NORMH.load(Ordering::Relaxed) as f64 / 1e6;
         let n = NORM_QUANT.load(Ordering::Relaxed) as f64 / 1e6;
         let q4 = Q4.load(Ordering::Relaxed) as f64 / 1e6;
         let q6 = Q6.load(Ordering::Relaxed) as f64 / 1e6;
@@ -259,7 +264,7 @@ pub mod phase {
         let cl = pf - bl;
 
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} normh {nh:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
             s.0,
             s.1,
             s.2,
@@ -2611,9 +2616,18 @@ impl Model {
             std::thread::scope(|sc| {
                 for (qj, kj, vj, kcache, vcache, lo) in jobs {
                     sc.spawn(move || {
+                        let ph = phase::enabled();
+                        let (mut tn, mut tk) = (0u128, 0u128);
                         let cnt = qj.len() / qr;
                         for b in 0..cnt {
                             let tok = lo + b;
+                            // One pass per head, norm then rotation, as before: splitting them
+                            // reloads the same q and k rows twice and cost 6 to 12 percent.
+                            let t0 = if ph {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
                             for hh in 0..c.n_head {
                                 let sl = b * qr + hh * c.head_dim;
                                 let qh = &mut qj[sl..sl + c.head_dim];
@@ -2626,6 +2640,11 @@ impl Model {
                                 rmsnorm_in_place(kh, &layer.k_norm, c.eps);
                                 rope_with(kh, &tables[tok]);
                             }
+                            let t2 = if ph {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
                             let base = b * kv_dim;
                             store_f16(
                                 &mut kcache[base..base + kv_dim],
@@ -2635,6 +2654,15 @@ impl Model {
                                 &mut vcache[base..base + kv_dim],
                                 &vj[b * kr..b * kr + kv_dim],
                             );
+                            if let (Some(t0), Some(t2)) = (t0, t2) {
+                                tn += (t2 - t0).as_nanos();
+                                tk += (std::time::Instant::now() - t2).as_nanos();
+                            }
+                        }
+                        if ph {
+                            // fused norm + rotation of q and k
+                            phase::add(&phase::NORMH, tn);
+                            phase::add(&phase::KVSTORE, tk);
                         }
                     });
                 }
