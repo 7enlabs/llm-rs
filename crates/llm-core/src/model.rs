@@ -520,6 +520,17 @@ pub struct Layer {
     pub down: Mat,
 }
 
+/// One worker's share of the per-token block: its rows of q, k and v, its slots in the key and
+/// value caches, and the index of its first token in the pass.
+type TokenChunk<'a> = (
+    &'a mut [f32],
+    &'a mut [f32],
+    &'a mut [f32],
+    &'a mut [u16],
+    &'a mut [u16],
+    usize,
+);
+
 pub struct Model {
     pub cfg: Config,
     pub tok_embd: Mat,
@@ -2560,27 +2571,75 @@ impl Model {
                 &acts,
             );
 
-            // Head norms, rotation and the cache write, token by token.
-            for b in 0..n {
-                let pos = start + b;
-                let qr = layer.wq.rows();
-                let kr = layer.wk.rows();
-                for hh in 0..c.n_head {
-                    let sl = b * qr + hh * c.head_dim;
-                    rmsnorm_in_place(&mut q[sl..sl + c.head_dim], &layer.q_norm, c.eps);
-                    rope_with(&mut q[sl..sl + c.head_dim], &rope_tables[b]);
-                }
-                for hh in 0..c.n_head_kv {
-                    let sl = b * kr + hh * c.head_dim;
-                    rmsnorm_in_place(&mut k[sl..sl + c.head_dim], &layer.k_norm, c.eps);
-                    rope_with(&mut k[sl..sl + c.head_dim], &rope_tables[b]);
-                }
-                let base = li * kv.ctx * kv_dim + pos * kv_dim;
-                store_f16(&mut kv.k[base..base + kv_dim], &k[b * kr..b * kr + kv_dim]);
-                store_f16(&mut kv.v[base..base + kv_dim], &v[b * kr..b * kr + kv_dim]);
-            }
-
+            // Head norms, rotation and the cache write, token by token. Split the same way the
+            // attention block below is split: a token writes only its own rows of q, k, v and its
+            // own slot in the cache, so no two workers touch the same byte and no lock is needed.
+            // This was the largest serial block in the pass, 60 ms of 267 on three workers, and it
+            // did not get smaller when workers were added.
             let qr = layer.wq.rows();
+            let kr = layer.wk.rows();
+            let kvbase = li * kv.ctx * kv_dim;
+            let per_tok = n.div_ceil(threads.max(1));
+            // Every slice below is cut from n, never from the length of another slice, so a padded
+            // buffer cannot shift an offset and a short last chunk cannot index past the rope table.
+            let mut jobs: Vec<TokenChunk<'_>> = Vec::new();
+            {
+                let mut qrest: &mut [f32] = &mut q;
+                let mut krest: &mut [f32] = &mut k;
+                let mut vrest: &mut [f32] = &mut v;
+                let first = kvbase + start * kv_dim;
+                let mut kcache: &mut [u16] = &mut kv.k[first..];
+                let mut vcache: &mut [u16] = &mut kv.v[first..];
+                let mut lo = 0usize;
+                while lo < n {
+                    let cnt = per_tok.min(n - lo);
+                    let (qj, qtail) = qrest.split_at_mut(cnt * qr);
+                    qrest = qtail;
+                    let (kj, ktail) = krest.split_at_mut(cnt * kr);
+                    krest = ktail;
+                    let (vj, vtail) = vrest.split_at_mut(cnt * kr);
+                    vrest = vtail;
+                    let (kkj, ktail) = kcache.split_at_mut(cnt * kv_dim);
+                    kcache = ktail;
+                    let (vvj, vtail) = vcache.split_at_mut(cnt * kv_dim);
+                    vcache = vtail;
+                    jobs.push((qj, kj, vj, kkj, vvj, lo));
+                    lo += cnt;
+                }
+            }
+            let tables = &rope_tables;
+            std::thread::scope(|sc| {
+                for (qj, kj, vj, kcache, vcache, lo) in jobs {
+                    sc.spawn(move || {
+                        let cnt = qj.len() / qr;
+                        for b in 0..cnt {
+                            let tok = lo + b;
+                            for hh in 0..c.n_head {
+                                let sl = b * qr + hh * c.head_dim;
+                                let qh = &mut qj[sl..sl + c.head_dim];
+                                rmsnorm_in_place(qh, &layer.q_norm, c.eps);
+                                rope_with(qh, &tables[tok]);
+                            }
+                            for hh in 0..c.n_head_kv {
+                                let sl = b * kr + hh * c.head_dim;
+                                let kh = &mut kj[sl..sl + c.head_dim];
+                                rmsnorm_in_place(kh, &layer.k_norm, c.eps);
+                                rope_with(kh, &tables[tok]);
+                            }
+                            let base = b * kv_dim;
+                            store_f16(
+                                &mut kcache[base..base + kv_dim],
+                                &kj[b * kr..b * kr + kv_dim],
+                            );
+                            store_f16(
+                                &mut vcache[base..base + kv_dim],
+                                &vj[b * kr..b * kr + kv_dim],
+                            );
+                        }
+                    });
+                }
+            });
+
             // The head sums accumulate into the buffer, so it starts from zero for every layer.
             attn.fill(0f32);
             let ta = std::time::Instant::now();
