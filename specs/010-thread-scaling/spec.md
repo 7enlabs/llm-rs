@@ -84,7 +84,30 @@ Until then the production gate keeps failing T2, and that failure is the point: 
 to one worker to stop shipping the slower path, not to make the faster path disappear from the
 measurements.
 
-## Answer to FR-001, 2026-12-05
+## Correction, same evening: the numbers were taken on the wrong box
+
+Everything below this line was measured on the shared agent box while other tenants were loading it.
+Moved to a dedicated 4 vCPU box, same binary, same model, three runs a point, the picture flips:
+
+| Workers | Prefill | Decode |
+|---|---:|---:|
+| 1 | 120,5 tok/s | 48,2 tok/s |
+| 2 | 264,0 tok/s | 108,0 tok/s |
+| 3 | 271,0 tok/s | 108,0 tok/s |
+| 4 | 300,0 tok/s | 114,0 tok/s |
+
+More workers are faster, by 2,3x in decode and 2,5x in prefill. FR-001 is answered as before in the
+mechanism (one dispatch and one barrier per weight matrix, about 258 per token) but the conclusion
+drawn from it was wrong: the pool does not lose on this code, it lost on that machine. The gate passes
+on the quiet box with T2 at 121,0 tok/s against a target of 95.
+
+The commits that followed from the wrong reading are reverted (`0803ffd`, `82e3b9f`): the default is
+workers again, the pool is built whenever more than one worker is asked for, and it is not dropped
+before the decode loop. `LLM_RS_POOL_BATCH1` stays as a switch with no measurable difference either
+way at four workers (108,1 against 114,4 decode, inside noise).
+
+## Answer to FR-001, 2026-12-05 (mechanism, measured on the loaded box)
+
 
 The batch one call chain is `Model::mm1` -> `Pool::gemv_mat` -> `Pool::dispatch_mat` -> `split_begin`,
 then `Pool::finish` -> `wait_group(0)`. That is one dispatch and one full barrier **per weight
