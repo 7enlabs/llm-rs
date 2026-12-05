@@ -44,7 +44,7 @@ fn main() {
     let p = pack(&raw, rows, cols);
     let mb = (rows as f64 * cols as f64) * 4.5 / 8.0 / 1e6; // 4.5 bits per weight
 
-    let acts: Vec<_> = (0..16)
+    let acts: Vec<_> = (0..32)
         .map(|k| {
             let x: Vec<f32> = (0..cols)
                 .map(|i| ((i * 7 + k * 13) % 41) as f32 * 0.03 - 0.6)
@@ -99,6 +99,36 @@ fn main() {
             groups,
             best * 1e3,
             mb * per / (best * 1e3)
+        );
+    }
+    // The tile ladder from specs/011-l2-tile, FR-001 and FR-002: hold the weight tile in cache and
+    // stream more activations through it before moving on. The kernel refuses more than four
+    // activations, so 8, 16 and 32 are reached by calling it two, four and eight times over the same
+    // rows; if those rows stay in L2 the later calls are cache hits. Every activation is credited with
+    // a full pass, so effective GB/s rises exactly as the traffic falls, and the MB per activation
+    // column says by how much without asking the reader to infer it.
+    println!("tile ladder, three runs a point, median and spread:");
+    for b in [4usize, 8, 16, 32] {
+        let groups = b / 4;
+        let mut runs = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            for g in 0..groups {
+                std::hint::black_box(gemm(&p, &acts[g * 4..g * 4 + 4]));
+            }
+            runs.push(t.elapsed().as_secs_f64());
+        }
+        runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = runs[runs.len() / 2];
+        let (lo, hi) = (runs[0], runs[runs.len() - 1]);
+        println!(
+            "B={:<3} {:6.2} ms  {:5.1} GB/s effective  {:.2} MB of weights per activation  spread {:.2}-{:.2} ms",
+            b,
+            med * 1e3,
+            mb * b as f64 / (med * 1e3),
+            mb / b as f64,
+            lo * 1e3,
+            hi * 1e3
         );
     }
     println!("matrix {rows}x{cols}, {mb:.1} MB at 4.5 bits");
