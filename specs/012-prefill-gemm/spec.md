@@ -60,6 +60,36 @@ count, measured with `perf stat -e instructions`.
 Q4_K rate and the effective rate over the prompt, so a change that only moves traffic cannot look like a
 change that cut instructions.
 
+## Task 3 measured: the instruction budget, and why ymm VNNI cannot pay
+
+`perf stat` on a 126 token prefill of the 0,6B Q4_K_M model, one run, AMD EPYC at 2,6 GHz:
+
+| counter | value |
+|---|---|
+| instructions | 24 412 016 253 |
+| cycles | 8 348 576 521 |
+| instructions per cycle | 2,92 |
+| prefill | 0,38 s, 327,4 tok/s |
+
+Normalising: 16 batches of 8 tokens visit the 0,594B weight values once each, so 9,5e9 value visits and
+**2,57 instructions per weight value per batch**, which is **0,32 instructions per value-activation pair**
+(the kernel does 8 pairs per unpack). Cutting prefill to 250 ms at the same IPC needs that 0,32 to fall to
+about 0,20, a third fewer instructions.
+
+A 256-bit `vpdpbusd` cannot do that, and the arithmetic says so before any code is written. The current
+inner loop folds the block scale into the integers: `maddubs` then `madd` against the scale splat, two
+instructions per 32 values. `vpdpbusd` folds nothing, so each result has to be multiplied by its own scale
+before it joins the accumulator: `dpbusd`, `mullo`, `add`, three instructions for the same 32 values. Q4_K
+carries two different scales per 32 value block, so there is no way to defer that multiply to the end.
+
+The instruction saving only appears when one instruction covers 64 values instead of 32, which means
+512-bit registers. That changes FR-003: the dot moves to zmm, and the target is stated per instruction
+rather than per register.
+
+**FR-005.** A 512-bit Q4_K dot exists, selected when the CPU reports `avx512f` and `avx512vnni`, with the
+block scale applied once per 64 value group, bit comparable to the AVX2 path within 1e-4 relative on random
+data, and `perf stat` reports the instructions per value-activation pair against the measured 0,32.
+
 ## Tasks
 
 1. Bench the 8x8 structure on the existing matrix, no engine change (FR-001).

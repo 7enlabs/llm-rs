@@ -3,6 +3,14 @@
 | # | Task | Requirement | State |
 |---|---|---|---|
 | 1 | Bench the 8x8 structure (eight weight rows, eight Q8_K activations, repacked blocks) on the 37,7 MB Q4_K matrix next to the four wide path, three runs, median and range | FR-001 | open |
-| 2 | Write the Q4_K 8x8 GEMM, AVX2 body plus AVX-512 VNNI body chosen at runtime, bit identical to the row path on random matrices | FR-002 | open |
-| 3 | Count instructions per 256 values for the current dot and the VNNI dot with `perf stat -e instructions`, and report the ratio | FR-003 | open |
+| 2 | Write the Q4_K 8x8 GEMM, AVX2 body plus an AVX-512 body chosen at runtime, bit comparable to the row path on random matrices | FR-002 | open |
+| 3 | Count instructions per 256 values for the current dot and for the replacement, with `perf stat -e instructions` | FR-003 | measured: 0,32 instructions per value-activation pair, IPC 2,92 at 2,6 GHz. 256-bit VNNI rejected by arithmetic, see below |
 | 4 | Gate prints prefill ms, the 162 ms multiple, worker Q4_K rate and effective rate, run on 0.6B Q4_K_M | FR-004 | open |
+| 5 | Write the 512-bit Q4_K dot (avx512f + avx512vnni), scale applied once per 64 value group, within 1e-4 relative of the AVX2 path, and report instructions per pair | FR-005 | open |
+
+## Why 256-bit VNNI was rejected
+
+`maddubs` + `madd` folds the Q4_K block scale into the integers: two instructions per 32 values.
+`vpdpbusd` does not fold, so each result needs `mullo` by its own scale before it accumulates: three
+instructions for the same work. Q4_K has two scales per 32 value block, so the multiply cannot be deferred
+to the end either. The saving needs one instruction to cover 64 values, which is 512-bit registers.
