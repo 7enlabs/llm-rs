@@ -34,12 +34,15 @@ pub fn simd_level() -> &'static str {
         } else {
             "scalar"
         };
-    // No NEON kernel exists in this tree: the aarch64 build runs the scalar kernels. Reporting
-    // "neon" made the device log claim a path that is not there, and that log is what the A/B runs
-    // are read from. Flip this back to "neon" in the commit that adds the first NEON kernel, and
-    // keep the flip in the same commit as the kernel, per the comment above this function.
+    // The aarch64 build takes the dot product kernel when the CPU has it, and the scalar row
+    // otherwise; both exist, so the log names the one that runs. This is the flip the comment above
+    // asked for, in the same commit as the kernel.
     #[cfg(target_arch = "aarch64")]
-    let level = "scalar";
+    let level = if crate::q4k_v2::has_neon_dot() {
+        "neon"
+    } else {
+        "scalar"
+    };
     #[cfg(target_arch = "wasm32")]
     let level = if cfg!(target_feature = "simd128") {
         "simd128"

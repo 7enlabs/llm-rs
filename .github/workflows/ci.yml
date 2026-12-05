@@ -88,7 +88,7 @@ jobs:
       # level the code takes. While there is no NEON kernel this must read `scalar`; the first
       # NEON kernel has to change this line in the same commit.
       - name: arm64 reports the level it actually takes
-        run: cargo run -q --release --example level | grep -qx 'simd_level=scalar' 
+        run: cargo run -q --release --example level | grep -qx 'simd_level=neon' 
 
   # Windows is already in the release matrix, so a Windows-only break would be found on a tag, when
   # the artifact is promised. This job moves that failure to the push, and it runs the library tests
