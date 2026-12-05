@@ -4,9 +4,12 @@
 // stage: `unpack` just extracts nibbles, `dot` unpacks and multiplies, `full` is the real row. Run each
 // under `perf stat -e instructions` and divide by blocks * passes; the differences are the per block cost
 // of unpacking, of the multiplies, and of the scale and min finish.
+#[cfg(target_arch = "x86_64")]
 use llm_core::q4k_v2::{pack_f32, quantize_k, row_avx2, ActQ8K, PackedQ4KV2};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn unpack(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     let bpr = p.blocks_per_row();
@@ -27,6 +30,7 @@ unsafe fn unpack(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     acc as f32
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     let bpr = p.blocks_per_row();
@@ -57,6 +61,17 @@ unsafe fn dot(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
 }
 
 fn main() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        println!("x86_64 only");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    run();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run() {
     let mut args = std::env::args().skip(1);
     let variant = args.next().unwrap_or_else(|| "full".into());
     let rows: usize = args.next().and_then(|v| v.parse().ok()).unwrap_or(512);

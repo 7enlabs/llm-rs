@@ -771,12 +771,14 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
 /// 52,1 GB/s effective on a 37,7 MB matrix. The earlier attempt called the kernel once per row and
 /// measured 286 ms, which is what this shape avoids: the row loop lives inside the kernel, so the
 /// weight pointer walks the matrix once and nothing is re-derived per call.
+#[cfg(target_arch = "x86_64")]
 pub fn gemm8(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
     // SAFETY: gemm only routes here after detecting avx2 and fma.
     unsafe { gemm_n_avx2::<8>(p, acts) }
 }
 
 /// Sixteen activations per weight load.
+#[cfg(target_arch = "x86_64")]
 pub fn gemm16(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
     // SAFETY: gemm only routes here after detecting avx2 and fma.
     unsafe { gemm_n_avx2::<16>(p, acts) }
@@ -784,6 +786,7 @@ pub fn gemm16(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
 
 /// The inner loop needs the feature attribute on the function that contains it. Without it the
 /// intrinsics are called out of line one at a time, which measured 298 ms where this measures a few.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn gemm_n_avx2<const N: usize>(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
     use std::arch::x86_64::*;
@@ -858,16 +861,30 @@ unsafe fn gemm_n_avx2<const N: usize>(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<V
     out
 }
 
+/// The wide bodies, behind one x86 only door: the feature detection macro does not compile on aarch64,
+/// and the eight and sixteen wide kernels are AVX2 code.
+#[cfg(target_arch = "x86_64")]
+fn gemm_wide(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Option<Vec<Vec<f32>>> {
+    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+        return None;
+    }
+    match acts.len() {
+        8 => Some(gemm8(p, acts)),
+        16 => Some(gemm16(p, acts)),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn gemm_wide(_: &PackedQ4KV2, _: &[ActQ8K]) -> Option<Vec<Vec<f32>>> {
+    None
+}
+
 /// Batched matvec: `acts.len()` outputs of the whole matrix, weights read once.
 /// Falls back to repeated [`gemv`] on machines without AVX2 and for batches over four.
 pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        if acts.len() == 8 {
-            return gemm8(p, acts);
-        }
-        if acts.len() == 16 {
-            return gemm16(p, acts);
-        }
+    if let Some(out) = gemm_wide(p, acts) {
+        return out;
     }
     if acts.len() > 16 || acts.is_empty() {
         return acts.iter().map(|a| gemv(p, a)).collect();
@@ -946,6 +963,7 @@ pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
 // ---------------------------------------------------------------------------
 
 /// Whether this CPU can run `row_vnni512`. One probe, cached, because the model asks per row.
+#[cfg(target_arch = "x86_64")]
 pub fn has_vnni512() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| {
@@ -954,6 +972,12 @@ pub fn has_vnni512() -> bool {
             && std::arch::is_x86_feature_detected!("avx512vl")
             && std::arch::is_x86_feature_detected!("avx512vnni")
     })
+}
+
+/// There is no 512 bit integer dot to detect anywhere else.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn has_vnni512() -> bool {
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1077,6 +1101,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn eight_wide_matches_single_activation() {
         let (rows, cols) = (8, 512);

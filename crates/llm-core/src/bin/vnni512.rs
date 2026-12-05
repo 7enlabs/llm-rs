@@ -2,10 +2,22 @@
 //
 // The number that matters is effective GB/s over the weights: both kernels read the same bytes, so a
 // faster kernel shows up as a higher rate, and the diff column proves they compute the same thing.
+#[cfg(target_arch = "x86_64")]
 use llm_core::q4k_v2::{has_vnni512, pack_f32, quantize_k, row_avx2, row_vnni512};
 use std::time::Instant;
 
 fn main() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        println!("x86_64 only");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    run();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run() {
     let (rows, cols) = (4096usize, 16384usize);
     let data: Vec<f32> = (0..rows * cols)
         .map(|i| ((i as f32) * 0.00013).sin() * 0.05 + ((i % 29) as f32 - 14.0) * 0.004)

@@ -1,6 +1,7 @@
 //! Isolated probe for specs/011-l2-tile, FR-003: the same inner loop at four and at eight
 //! activations, on synthetic buffers, so the generated code can be compared without loading a model.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ struct View {
 const QK: usize = 256;
 
 /// Four activations per weight load, the shape the engine ships.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn k4(
     qs: *const u8,
@@ -81,6 +83,7 @@ unsafe fn k4(
 }
 
 /// The same loop at eight activations. Identical body, twice the accumulators.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn k8(
     qs: *const u8,
@@ -148,6 +151,17 @@ unsafe fn k8(
 }
 
 fn main() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        println!("x86_64 only");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    run();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run() {
     let (rows, bpr) = (4096usize, 64usize);
     let mb = rows as f64 * bpr as f64 * 144.0 / 1e6;
     let n = rows * bpr;
