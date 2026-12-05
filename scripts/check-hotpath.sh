@@ -6,7 +6,7 @@
 # This check must be able to fail. grep returning 2 (missing dir, unreadable file) is
 # reported as an error, never as "no hits", and aliasing std::env is rejected too.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 [ -d crates ] || { echo "error: no crates/ directory, run this from the repo root" >&2; exit 2; }
 

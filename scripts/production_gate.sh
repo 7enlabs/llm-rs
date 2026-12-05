@@ -32,6 +32,7 @@ fail() { printf 'FAIL  %-46s %s\n' "$1" "$2"; fails=$((fails + 1)); }
 [ -x "$gen" ] || { echo "build first: cargo build --release --bin llm-gen" >&2; exit 2; }
 
 median() {
+  # shellcheck disable=SC2317 # reachable, shellcheck only sees the function body
   python3 -c '
 import statistics, sys
 v = sorted(float(x) for x in sys.argv[1:])
