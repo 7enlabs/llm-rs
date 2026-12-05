@@ -329,6 +329,24 @@ unsafe fn row_of(
 /// person is doing need cores too. The policy is half the logical processors,
 /// capped at 8, which on a 24 thread desktop leaves 15 threads free. Machines with
 /// fewer than 8 logical processors stay single threaded.
+/// Whether the four-activation q4_k jobs are worth building on this CPU.
+///
+/// The kernel picks itself from the CPU inside the job, so this gate is about whether a kernel
+/// exists at all: without AVX2 on x86, or without dot product on arm, four activations would each
+/// read the row and the job would only add bookkeeping.
+#[cfg(target_arch = "x86_64")]
+fn dot_four_ok() -> bool {
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+}
+#[cfg(target_arch = "aarch64")]
+fn dot_four_ok() -> bool {
+    crate::q4k_v2::has_neon_dot()
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn dot_four_ok() -> bool {
+    false
+}
+
 impl Pool {
     pub fn new(n: usize) -> Pool {
         let n = effective_threads(
@@ -780,8 +798,12 @@ impl Pool {
             // Q6_K goes through the same row split as Q4_K: the kernel unpacks a block once for four
             // activations, but the rows still have to be shared, because the vocabulary projection
             // alone is 151936 rows and running it on one thread costs ten times what it saves.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Mat::Q6KV2(pack) = m {
+                #[cfg(target_arch = "aarch64")]
+                if !crate::q4k_v2::has_neon_dot() {
+                    return None;
+                }
                 let rows = pack.rows;
                 let bpr = pack.blocks_per_row();
                 let mut views = [ActView {
@@ -852,14 +874,14 @@ impl Pool {
         if !(2..=4).contains(&n) {
             return None;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = pack;
             None
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            if !dot_four_ok() {
                 return None;
             }
             let rows = pack.rows;
