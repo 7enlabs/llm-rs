@@ -106,3 +106,23 @@ activation, and sixteen only wins by needing fewer passes over the matrix. `gemm
 the engine: the pool still dispatches `Kind::Q4KV2x4` with at most four views, so nothing changed in
 production. Expected prefill once routed: 129 activations at 0,88 ms is about 113 ms of matrix work
 against the 440 ms the gate measures today, so the remaining step is wiring, not more kernel work.
+
+## Wiring eight wide into the pool: 10 ms, and it broke T7
+
+The eight wide kernel was routed into the pool (`Kind::Q4KV2x8`, row jobs of eight, prefill stepping
+eight activations for Q4_K and four for everything else). Against the gate on the 0.6B Q4_K_M model:
+
+| state | T4 first token, 129 prompt | T7 logits | gate |
+|---|---:|---|---|
+| commit 5fac4aa, four wide | 430 ms | top-1 8/8, error 1,63e-02 | PASS |
+| eight wide routed | 420 ms | FAIL, reference file missing mid-step | FAIL |
+
+Ten milliseconds, two percent, for a correctness failure. The wiring also raised the dispatch guard to
+eight activations globally, so the four wide Q8 arm accepted eight and wrote four columns; that is the
+likely source of the logits break, and it is exactly the class of bug the gate exists to catch. Reverted
+in full, working tree back at 5fac4aa, gate PASS again.
+
+The useful reading is not "eight wide is bad": it is that prefill at 129 tokens is **not** bound by the
+Q4_K matvec. Doubling the activation count per weight load changes the matrix work by 1,44x and the
+prompt time by 2%, so the 430 ms lives elsewhere. Before any more kernel work, profile the prefill:
+which of Q6_K matvec, attention over 129 positions, and the pool's scheduling owns the time.
