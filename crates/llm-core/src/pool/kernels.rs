@@ -47,18 +47,14 @@ pub(super) unsafe fn run_items(job: &Job) {
             dmin,
         } => {
             let views = &job.views[..job.n];
-            let mut col = [0f32; 8];
+            let mut col = [0f32; 4];
             for row in job.start..job.end {
-                for (part, chunk) in views.chunks(4).enumerate() {
-                    let mut c4 = [0f32; 4];
-                    // SAFETY: row is inside the caller's matrix, chunk points at its activations.
-                    unsafe {
-                        crate::q4k_v2::row4_raw(qs, sc, mn, d, dmin, job.bpr, row, chunk, &mut c4)
-                    };
-                    col[part * 4..part * 4 + chunk.len()].copy_from_slice(&c4[..chunk.len()]);
+                // SAFETY: row is inside the caller's matrix, views point at its activations.
+                unsafe {
+                    crate::q4k_v2::row4_raw(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col);
                 }
                 for (k, v) in col[..job.n].iter().enumerate() {
-                    unsafe { *job.out.add(k * job.stride + row) = *v }
+                    unsafe { *job.out.add(k * job.stride + row) = *v };
                 }
             }
         }
@@ -73,16 +69,12 @@ pub(super) unsafe fn run_items(job: &Job) {
             dmin,
         } => {
             let views = &job.views[..job.n];
-            let mut col = [0f32; 8];
+            let mut col = [0f32; 4];
             for row in job.start..job.end {
-                for (part, chunk) in views.chunks(4).enumerate() {
-                    let mut c4 = [0f32; 4];
-                    // SAFETY: row is inside the caller's matrix, chunk points at its activations.
-                    unsafe {
-                        crate::q4k_v2::row4_neon(qs, sc, mn, d, dmin, job.bpr, row, chunk, &mut c4)
-                    };
-                    col[part * 4..part * 4 + chunk.len()].copy_from_slice(&c4[..chunk.len()]);
-                }
+                // SAFETY: row is inside the caller's matrix, views point at its activations.
+                unsafe {
+                    crate::q4k_v2::row4_neon(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col)
+                };
                 for (k, v) in col[..job.n].iter().enumerate() {
                     unsafe { *job.out.add(k * job.stride + row) = *v }
                 }
@@ -91,7 +83,7 @@ pub(super) unsafe fn run_items(job: &Job) {
         #[cfg(not(target_arch = "x86_64"))]
         Kind::Q6KV2x4 { ql, qh, si, d } => {
             let views = &job.views[..job.n];
-            let mut col = [0f32; 8];
+            let mut col = [0f32; 4];
             for row in job.start..job.end {
                 let ql0 = unsafe { ql.add(row * job.bpr * 128) };
                 let qh0 = unsafe { qh.add(row * job.bpr * 64) };
@@ -110,6 +102,12 @@ pub(super) unsafe fn run_items(job: &Job) {
         #[cfg(target_arch = "x86_64")]
         Kind::Q6KV2x4 { ql, qh, si, d } => {
             let views = &job.views[..job.n];
+            let mut aq = [std::ptr::null(); 4];
+            let mut ad = [std::ptr::null(); 4];
+            for (k, v) in views.iter().enumerate() {
+                aq[k] = v.q;
+                ad[k] = v.d;
+            }
             // Four activations against one row, four calls of the single-row kernel. The row stays
             // in L1 across the four calls, so the weight bytes are paid for once, and the arithmetic
             // is identical to the per-token path because it is that same code. `row_ptrs` takes the
@@ -119,10 +117,10 @@ pub(super) unsafe fn run_items(job: &Job) {
                 let qh0 = unsafe { qh.add(row * job.bpr * 64) };
                 let si0 = unsafe { si.add(row * job.bpr * 16) };
                 let d0 = unsafe { d.add(row * job.bpr) };
-                for (k, view) in views.iter().enumerate() {
+                for k in 0..job.n {
                     // SAFETY: row is inside the caller's matrix, views point at its activations.
                     let v = unsafe {
-                        crate::q6k_v2::row_ptrs(ql0, qh0, si0, d0, view.q, view.d, job.bpr)
+                        crate::q6k_v2::row_ptrs(ql0, qh0, si0, d0, aq[k], ad[k], job.bpr)
                     };
                     unsafe { *job.out.add(k * job.stride + row) = v }
                 }
