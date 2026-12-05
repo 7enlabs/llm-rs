@@ -2,15 +2,12 @@
 // than given a scalar twin: a benchmark of vector code that falls back to scalar measures nothing.
 #[cfg(not(target_arch = "x86_64"))]
 fn main() {
-    if usage::asked() {
-        usage::print(
-            "stream_probe",
-            "stream_probe",
-            "x86_64 only: probes the AVX2 streaming path",
-        );
-        return;
-    }
-    eprintln!("stream_probe: this bench measures AVX2 kernels and is built for x86_64 only");
+    usage::print(
+        "stream_probe",
+        "stream_probe",
+        "x86_64 only: probes the AVX2 streaming path",
+    );
+    std::process::exit(1);
 }
 
 // The row kernel alone reads at 31.8 GB/s on one matrix. The model reads at 22-23. The
@@ -28,7 +25,9 @@ use llm_core::quant::quantize;
 #[cfg(target_arch = "x86_64")]
 use std::time::Instant;
 
+// Compiled in on every target, used only by the stub below when this is not x86_64.
 #[path = "../usage.rs"]
+#[allow(dead_code)]
 mod usage;
 
 #[cfg(target_arch = "x86_64")]
