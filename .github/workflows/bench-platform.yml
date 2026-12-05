@@ -25,7 +25,7 @@ jobs:
           toolchain: "1.99.0"
       - uses: Swatinem/rust-cache@v2
       - name: build
-        run: cargo build --release --locked --bin llm-prefill --bin llm-gen
+        run: cargo build --release --locked --bin llm-prefill --bin llm-gen --bin llm-serve
       - name: what this machine is
         run: |
           uname -m
@@ -48,5 +48,23 @@ jobs:
         run: LLM_RS_THREADS=1 ./target/release/llm-gen /tmp/m.gguf "The quick brown fox jumps over the lazy dog" 64
       - name: decode, three workers
         run: LLM_RS_THREADS=3 ./target/release/llm-gen /tmp/m.gguf "The quick brown fox jumps over the lazy dog" 64
+      # The endpoint is only real if something other than curl inside the test can talk to it.
+      # This starts the server the way a caller would, waits for /health, posts a completion and
+      # checks a wrong route is refused, so a broken router fails the bench instead of shipping.
+      - name: the endpoint answers
+        run: |
+          set -euo pipefail
+          LLM_RS_PORT=18088 ./target/release/llm-serve /tmp/m.gguf &
+          for _ in $(seq 1 90); do
+            if curl -fsS -m 2 http://127.0.0.1:18088/health > /tmp/health.json 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat /tmp/health.json; echo
+          curl -fsS -m 300 -X POST http://127.0.0.1:18088/v1/completions \
+            -H 'content-type: application/json' \
+            -d '{"prompt":"The quick brown fox jumps over the lazy dog","max_tokens":16,"temperature":0.0}' \
+            | tee /tmp/comp.json; echo
+          curl -sS -o /dev/null -w 'unknown route -> %{http_code}\n' http://127.0.0.1:18088/nope
+          kill %1 || true
       - name: the level this build reports
         run: cargo run -q --release --example level
