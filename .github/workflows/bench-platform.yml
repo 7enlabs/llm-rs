@@ -66,5 +66,12 @@ jobs:
             | tee /tmp/comp.json; echo
           curl -sS -o /dev/null -w 'unknown route -> %{http_code}\n' http://127.0.0.1:18088/nope
           kill %1 || true
+      # Decode reaches 17.7 GB/s on arm doing the same unpack per byte that prefill does at 4.6, so
+      # the gap is not the nibbles, it is which dot the prefill path uses. This runs the integer
+      # prefill next to the float one, same machine, same pass count, so the pair is comparable.
+      - name: prefill with the integer path, one worker
+        run: LLM_RS_THREADS=1 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12
+      - name: prefill with the integer path, three workers
+        run: LLM_RS_THREADS=3 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12
       - name: the level this build reports
         run: cargo run -q --release --example level
