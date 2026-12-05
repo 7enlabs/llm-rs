@@ -151,6 +151,24 @@ weight block and pay the unpack, which is 48% of a block's instructions, twice. 
 saving left and it is arithmetic, not a new tile: 31,1 / 4 + 26,7 + 6,6 is 0,160 instructions per
 value-activation pair against 0,145 at eight wide, about twelve percent of the dot.
 
+## Park the caller instead of yielding it: measured, slower, reverted
+
+`wait_group` spun briefly then called `yield_now` forever, and `perf record` put 20,7% of the run's cycles
+there. That looks like waste, so it was replaced with a real park: the caller publishes its thread handle
+per group, the worker unparks it when the group empties, and a 500 us timeout covers a lost wake-up.
+
+The cycles obeyed: `wait_group` fell from 20,7% to 3,1%. The latency did not. Two binaries, ten alternating
+runs each, same box, same prompt:
+
+| build | runs (s) | median | min | max |
+|---|---|---:|---:|---:|
+| yield (before) | ,45 ,55 ,48 ,44 ,52 ,46 ,44 ,43 ,44 ,57 | 0,455 | 0,43 | 0,57 |
+| park (after) | ,49 ,54 ,44 ,60 ,52 ,46 ,50 ,48 ,43 ,56 | 0,495 | 0,43 | 0,60 |
+
+8,8% slower at the median, same floor. The spinning is not waste: the caller is the fourth thread, and every
+park costs a wake on every group of every matmul. Cycles spent spinning are cheap, wake latency is not, and
+the gate measures latency. Reverted, and the twenty percent of cycles is the price of the number that counts.
+
 ## Tasks
 
 1. Bench the 8x8 structure on the existing matrix, no engine change (FR-001).
