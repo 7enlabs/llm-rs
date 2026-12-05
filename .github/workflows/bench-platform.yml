@@ -29,7 +29,7 @@ jobs:
       - name: what this machine is
         run: |
           uname -m
-          (lscpu | grep -E "^Model name|^CPU\(s\)|^Flags" | cut -c1-160) || true
+          (lscpu | grep -E '^Model name|^CPU\(s\)|^Flags' | cut -c1-160) || true
           ./target/release/llm-prefill --version 2>/dev/null || true
       - name: model
         run: curl -sSL --retry 3 -o /tmp/m.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf" && ls -l /tmp/m.gguf
