@@ -54,3 +54,11 @@ So the pass count is the lever, and only a kernel wider than four lowers it: 16 
 beats four by 15% on the bench") cannot fire, because the bench as built only replays the four-wide
 kernel. Task 3 is therefore re-scoped: write a 16-wide kernel and measure it against the four-wide one;
 the bench above stays as the control that proves the loop does nothing.
+
+## Control for T1 before blaming the kernel
+
+T3 measures the Q4_K v1 streaming layout at 25,9 GB/s against v2 at 21,7, so the obvious cheap move for
+single thread decode was to switch the layout back. Measured instead of assumed: 32 tokens, one thread,
+three runs, v2 53,7 / 46,8 / 51,4 tok/s and v1 49,9 / 49,5 / 47,5, medians 51,4 against 49,5, inside
+noise. Decode is not purely streaming bound, so a faster streaming layout does not buy decode speed and
+the T1 gap is not a layout question. Nobody needs to try this again.
