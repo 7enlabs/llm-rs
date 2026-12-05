@@ -17,6 +17,7 @@ const QK: usize = 256;
 /// Four activations per weight load, the shape the engine ships.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn k4(
     qs: *const u8,
     sc: *const i16,
@@ -85,6 +86,7 @@ unsafe fn k4(
 /// The same loop at eight activations. Identical body, twice the accumulators.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn k8(
     qs: *const u8,
     sc: *const i16,
@@ -194,8 +196,8 @@ fn run() {
                 dmin.as_ptr(),
                 bpr,
                 rows,
-                (&views[..4]).try_into().unwrap(),
-                (&mut out8[..4]).try_into().unwrap(),
+                &[views[0], views[1], views[2], views[3]],
+                &mut [out8[0], out8[1], out8[2], out8[3]],
             )
         };
         best4 = best4.min(t.elapsed().as_secs_f64());

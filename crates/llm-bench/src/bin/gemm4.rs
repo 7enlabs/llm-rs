@@ -97,7 +97,7 @@ fn main() {
             std::hint::black_box(gemm(&p, &acts[..n_act]));
             runs.push(t.elapsed().as_secs_f64());
         }
-        runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        runs.sort_by(f64::total_cmp);
         let med = runs[runs.len() / 2];
         let (lo, hi) = (runs[0], runs[runs.len() - 1]);
         println!(

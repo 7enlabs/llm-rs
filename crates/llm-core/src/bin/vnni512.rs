@@ -38,18 +38,13 @@ fn run() {
     }
 
     let mut worst = 0f64;
-    let mut want = vec![0f32; rows];
-    for (k, a) in acts.iter().enumerate() {
+    for a in &acts {
         for r in 0..rows {
             let v = unsafe { row_avx2(&p, r, a) };
-            want[r] = v;
             let g = unsafe { row_vnni512(&p, r, a) };
             let d = (g - v).abs() as f64 / (v.abs() as f64).max(1.0);
             if d > worst && has_vnni512() {
                 worst = d;
-            }
-            if k == 0 {
-                want[r] = v;
             }
         }
     }
