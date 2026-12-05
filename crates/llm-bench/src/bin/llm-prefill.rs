@@ -17,9 +17,11 @@ use llm_core::Gguf;
 
 fn print_shape_once() {
     let (jobs, bytes) = llm_core::pool::take_shape();
+    // `bytes` is weight traffic, summed over every job submission, not the size of the model: a
+    // 396 MB model reads roughly 66 GB in one 192-token pass. The old wording read as footprint.
     println!(
-        "first pass asked for {:.0} MB of weights in {jobs} jobs",
-        bytes as f64 / 1e6
+        "first pass read {:.1} GB of weights in {jobs} jobs",
+        bytes as f64 / 1e9
     );
 }
 
