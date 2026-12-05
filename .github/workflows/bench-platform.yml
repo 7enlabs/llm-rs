@@ -1,0 +1,41 @@
+name: bench-platform
+
+# Manual only: it downloads a 400 MB model and runs 10 prefill passes, which is fine on a person's
+# click and wasteful on every push.
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    name: prefill on ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64 linux
+          - os: ubuntu-24.04-arm
+            label: aarch64 linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: cargo build --release --locked --bin llm-prefill
+      - name: what this machine is
+        run: |
+          uname -m
+          (lscpu | grep -E "^Model name|^CPU\(s\)|^Flags" | cut -c1-160) || true
+          ./target/release/llm-prefill --version 2>/dev/null || true
+      - name: model
+        run: curl -sSL --retry 3 -o /tmp/m.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf" && ls -l /tmp/m.gguf
+      - name: prompt
+        run: python3 -c "print('the quick brown fox jumps over the lazy dog ' * 40)" > /tmp/p.txt
+      - name: prefill, 10 passes
+        run: ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 10
+      - name: the level this build reports
+        run: cargo run -q --release --example level
