@@ -126,3 +126,30 @@ The useful reading is not "eight wide is bad": it is that prefill at 129 tokens 
 Q4_K matvec. Doubling the activation count per weight load changes the matrix work by 1,44x and the
 prompt time by 2%, so the 430 ms lives elsewhere. Before any more kernel work, profile the prefill:
 which of Q6_K matvec, attention over 129 positions, and the pool's scheduling owns the time.
+
+## Where the 430 ms prefill actually goes
+
+`LLM_RS_PHASE=1` on the same 132 token prompt, one run a row, `zhermes-work`, and the box drifts so the
+band matters more than the single number:
+
+| workers | prefill | weights moved | blocked on workers | worker Q4_K rate | worker Q6_K rate |
+|---:|---:|---:|---:|---:|---:|
+| 1 (single-row path) | 1090 ms | 38,4 GB | 0 ms | n/a | n/a |
+| 2 | 456 ms | 358 MB | 74 ms | 13,1 GB/s | 7,1 GB/s |
+| 3 | 574 ms (377 ms in an earlier run) | 358 MB | 222 ms | 12,7 GB/s | 7,0 GB/s |
+
+Two facts, both measured:
+
+**Batching is what saves the traffic.** One worker without batching reads 291 MB a token, 38,4 GB for the
+prompt. With batching the whole prompt moves 358 MB, essentially the model once. That part of the design
+works.
+
+**The loss is queueing, not arithmetic.** The same kernel family reaches 38 GB/s single threaded, but the
+workers deliver 12,7-13,1 GB/s while the caller sits `blocked` for 222 ms of a 574 ms pass, and the block
+grows with the worker count. A stage dispatches four sub-jobs per matrix (`pipe_begin` chunks by four)
+across 28 layers, so the caller hands over about a hundred small jobs and waits on each in turn; adding a
+third worker adds handoffs faster than it adds throughput.
+
+So the next lever is fewer, larger jobs and two groups in flight, not a wider kernel. That also explains
+the eight wide result: it halves the job count and gains 10 ms because the wait, not the multiply, is the
+cost.
