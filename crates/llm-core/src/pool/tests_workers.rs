@@ -5,12 +5,26 @@ fn workers_plus_caller_never_exceed_cores() {
     for cores in [1usize, 2, 4, 8, 16, 24] {
         for asked in [None, Some(0usize), Some(1), Some(3), Some(8), Some(64)] {
             let w = workers_for(cores, asked);
+            // One worker means no pool at all: the caller does the work single threaded.
+            // Anything above that has to leave the caller a core of its own.
             assert!(
-                w < cores.max(1),
+                w <= 1 || w <= cores.saturating_sub(1),
                 "cores={cores} asked={asked:?} gave {w} workers plus a caller"
             );
         }
     }
+}
+
+#[test]
+fn default_is_one_worker_until_parallel_earns_its_place() {
+    // 2026-12-05: on a 4 vCPU box three workers ran prefill at 53,5 tok/s against 102,6 for one,
+    // and decode at 21,1 against 51,5, with total CPU under one core. Default stays at one until
+    // someone shows a box where more workers win.
+    for cores in [1usize, 2, 4, 8, 24] {
+        assert_eq!(workers_for(cores, None), 1, "cores={cores}");
+    }
+    assert_eq!(workers_for(4, Some(0)), 0);
+    assert_eq!(workers_for(4, Some(3)), 3);
 }
 
 #[test]

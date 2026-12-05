@@ -87,7 +87,7 @@ Read once in `crates/llm-core/src/config.rs`; nowhere else touches the environme
 
 | variable | default | meaning |
 |---|---|---|
-| `LLM_RS_THREADS` | cores - 1 | worker count; `0` forces single threaded |
+| `LLM_RS_THREADS` | 1 | worker count; unset and `0` both mean single threaded |
 | `LLM_RS_PORT` | 8088 | port `llm-serve` listens on |
 | `LLM_RS_PREFILL_BATCH` | 32 | tokens pushed through one weight pass; `1` disables batching |
 | `LLM_RS_STATE` | unset | session file to reuse and rewrite across runs |
@@ -141,7 +141,8 @@ Q4_K_M is not faster than Q8_0 here even though it reads 38% fewer bytes: unpack
 nibbles and the extra per-sub-block min term costs more than the bandwidth saved at
 this size. On a model large enough to be bandwidth bound the order flips.
 
-Threads: `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
+Threads: unset stays single threaded, because more workers measured slower on a 4 vCPU
+box (see "Many workers are slower" below). `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
 VM it is slower, 25.7 down to 12.3 tok/s, because there are only two real cores and
 each matmul is small enough that channel round trips cost more than the split saves.
 The pool is kept for machines with real cores; it is off by default.
@@ -172,6 +173,28 @@ prefill speed does not move outside the noise. The weights are small enough that
 most of what a pass needs is already in cache, so the bytes saved by not re-reading
 them are bytes the memory system was not charging for. Any future change that
 claims to save DRAM bytes gets measured this way before it is believed.
+
+## Many workers are slower
+
+Measured 2026-12-05 on a 4 vCPU box, idle (load 0.16), same binary, three runs a point, Qwen3-0.6B
+Q4_K_M. Asking for more workers made both phases slower, and asking for four landed on three:
+
+| Workers | Prefill | Decode |
+|---|---:|---:|
+| 1 | 102.6 tok/s | 51.5 tok/s |
+| 2 | - | 35.5 tok/s |
+| 3 | 53.5 tok/s | 21.1 tok/s |
+| 3, pinning off | - | 20.3 tok/s |
+
+Pinning is not the cause: turning it off changes nothing. Neither is duplicated work: `time` on a
+32 token run shows one worker at 1.35 s real with 0.83 s user, three workers at 2.60 s real with
+2.10 s user, so total CPU stays under one core while wall time doubles. The workers spend their
+time waiting on each other, and splitting the rows costs the single worker's streaming order.
+
+The default is therefore one worker until someone shows a box where more win. `LLM_RS_THREADS=N`
+still asks for N explicitly, and the production gate still measures four threads as its own target,
+which is currently the item that fails.
+
 
 
 ## Measured on the test PC
@@ -220,7 +243,7 @@ A generation run is a guest on the machine. Defaults follow that:
   threads are created at `THREAD_PRIORITY_BELOW_NORMAL` so Windows and whatever
   the person is doing keep their share.
 - `LLM_RS_THREADS=N` overrides the worker count, clamped to `cores - 1`.
-  `LLM_RS_THREADS=0` forces single threaded.
+  Unset and `LLM_RS_THREADS=0` both mean single threaded.
 
 On the i7-13700F this means 8 workers plus the caller out of 24 logical cores,
 leaving 15 for the system, and Qwen3-0.6B Q4_K_M decodes at 28.4 to 30.7 tok/s across two runs. Asking for
