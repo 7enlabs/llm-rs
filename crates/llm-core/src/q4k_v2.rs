@@ -333,6 +333,57 @@ pub fn row_scalar(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     acc
 }
 
+/// One row, against the pointers the pool already holds, with the row offset already applied.
+///
+/// The pool hands out raw pointers instead of `PackedQ4KV2`, so `row_scalar` cannot be reused
+/// without copying the row, and copying a row to read it once is the whole cost. This is the same
+/// arithmetic written against those pointers, kept next to `row_scalar` so the two can be read
+/// against each other.
+///
+/// # Safety
+/// Every pointer must cover `bpr` blocks for one row: `qs` `bpr*128` bytes, `sc` and `mn` `bpr*8`,
+/// `d` and `dmin` `bpr`. `aq` must cover `bpr*256` values, `ad` `bpr`, `bsum` `bpr*8`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn row_raw(
+    qs: *const u8,
+    sc: *const i16,
+    mn: *const u8,
+    d: *const f32,
+    dmin: *const f32,
+    bpr: usize,
+    aq: *const i8,
+    ad: *const f32,
+    bsum: *const i32,
+) -> f32 {
+    let mut acc = 0f32;
+    for b in 0..bpr {
+        let qp = b * 128;
+        let mut dot = 0i32;
+        for g in 0..8 {
+            let c = g / 2;
+            let high = g % 2 == 1;
+            let base = qp + c * 32;
+            let scale = *sc.add(b * 8 + g) as i32;
+            for i in 0..32 {
+                let byte = *qs.add(base + i);
+                let q = if high {
+                    (byte >> 4) as i32
+                } else {
+                    (byte & 0x0f) as i32
+                };
+                dot += q * scale * *aq.add(b * 256 + g * 32 + i) as i32;
+            }
+        }
+        let mut mins = 0i32;
+        for g in 0..8 {
+            mins += *mn.add(b * 8 + g) as i32 * *bsum.add(b * 8 + g);
+        }
+        let factor = *d.add(b) * *ad.add(b);
+        acc += factor * dot as f32 - *dmin.add(b) * *ad.add(b) * mins as f32;
+    }
+    acc
+}
+
 pub fn gemv(p: &PackedQ4KV2, act: &ActQ8K) -> Vec<f32> {
     let mut out = vec![0f32; p.rows];
     #[cfg(target_arch = "x86_64")]
