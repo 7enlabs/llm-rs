@@ -29,6 +29,11 @@ pub struct Config {
     pub i8_prefill: bool,
     /// `LLM_RS_PHASE`: collect the per-phase timings.
     pub phase: bool,
+    /// `LLM_RS_HOST`: where `llm-serve` listens. Defaults to the loopback address, so a box with a
+    /// public interface does not start answering the world because a binary was launched.
+    pub host: String,
+    /// `LLM_RS_PORT`: the port `llm-serve` listens on.
+    pub port: u16,
     /// `LLM_RS_EMBD_KIND=f32`: dequantise the output matrix, for the quality reference.
     pub embd_f32: bool,
     /// `LLM_RS_EMBD_KIND=q4`: requantise the output matrix to four bits per value.
@@ -66,6 +71,11 @@ fn read() -> Config {
         q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),
         q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
         phase: std::env::var("LLM_RS_PHASE").is_ok(),
+        host: std::env::var("LLM_RS_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+        port: std::env::var("LLM_RS_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8088),
         embd_f32: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("f32"),
         embd_q4: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("q4"),
         down_q5: std::env::var("LLM_RS_DOWN_Q5").ok().as_deref() == Some("1"),

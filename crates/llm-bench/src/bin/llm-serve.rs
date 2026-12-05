@@ -35,8 +35,9 @@ fn main() {
         std::process::exit(2);
     }
     let path = args[1].clone();
-    let host = std::env::var("LLM_RS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("LLM_RS_PORT").unwrap_or_else(|_| "8088".into());
+    let cfg_env = llm_core::config::get();
+    let host = cfg_env.host.clone();
+    let port = cfg_env.port.to_string();
 
     let g = match Gguf::open(&path) {
         Ok(g) => g,
