@@ -15,6 +15,14 @@ use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+fn print_shape_once() {
+    let (jobs, bytes) = llm_core::pool::take_shape();
+    println!(
+        "first pass asked for {:.0} MB of weights in {jobs} jobs",
+        bytes as f64 / 1e6
+    );
+}
+
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = v.len();
@@ -120,11 +128,7 @@ fn main() {
         }
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
         if i == 0 {
-            let (jobs, bytes) = llm_core::pool::take_shape();
-            println!(
-                "first pass asked for {:.0} MB of weights in {jobs} jobs",
-                bytes as f64 / 1e6
-            );
+            print_shape_once();
         }
         ms.push(dt);
         let g = llm_core::model::GEMM_NS.with(|c| c.get()) as f64 / 1e6;
@@ -135,8 +139,9 @@ fn main() {
         #[cfg(not(target_arch = "x86_64"))]
         let sp = 0usize;
         println!(
-            "pass {i}: {dt:.1} ms, {:.1} tok/s, gemm {g:.0} ms, {sp} spawns, {threads} threads, quant {q:.0} ms, attn {a:.0} ms",
+            "pass {i}: {dt:.1} ms, {:.1} tok/s, gemm {g:.0} ms, {sp} spawns, {w} workers, quant {q:.0} ms, attn {a:.0} ms",
             n as f64 / (dt / 1000.0),
+            w = if pool.is_some() { threads } else { 1 },
             q = llm_core::model::SPLIT_US[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
             a = llm_core::model::SPLIT_US[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
         );
