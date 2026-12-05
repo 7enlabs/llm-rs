@@ -2459,6 +2459,9 @@ impl Model {
         let mut v = Vec::new();
         let mut attn = vec![0f32; n * q_dim];
         let (mut t_quant, mut t_attn) = (0f64, 0f64);
+        // The integer path is the one being tuned, so its epilogue gets clocks too: the residual
+        // adds, the gated activation, and the quantise of the finished attention vector.
+        let (mut t_res, mut t_silu, mut t_attnq) = (0f64, 0f64, 0f64);
         // The rotation depends only on the position, so the table is built once per prompt
         // instead of a `powf` and a `sin_cos` per pair per head per layer: 5,2 million of them.
         let rope_tables: Vec<Vec<(f32, f32)>> = (0..n)
@@ -2807,13 +2810,16 @@ impl Model {
             let tq = std::time::Instant::now();
             quant_all(&attn, q_dim, &mut acts, &mut wide);
             t_quant += tq.elapsed().as_secs_f64();
+            t_attnq += tq.elapsed().as_secs_f64();
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
             run_into(&layer.wo, w.wo.as_ref(), &views, &acts, &mut scratch);
+            let tr = std::time::Instant::now();
             for b in 0..n {
                 for i in 0..embd {
                     x[b * embd + i] += scratch[b * embd + i];
                 }
             }
+            t_res += tr.elapsed().as_secs_f64();
 
             h.copy_from_slice(&x[..n * embd]);
             for b in 0..n {
@@ -2833,19 +2839,23 @@ impl Model {
             if scratch.len() != n * hidden {
                 scratch.resize(n * hidden, 0.0);
             }
+            let ts = std::time::Instant::now();
             silu_mul_in_place(
                 &gate[..n * hidden],
                 &up[..n * hidden],
                 &mut scratch[..n * hidden],
             );
+            t_silu += ts.elapsed().as_secs_f64();
             quant_all(&scratch, hidden, &mut acts, &mut wide);
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
             run_into(&layer.down, w.down.as_ref(), &views, &acts, &mut gate);
+            let tr = std::time::Instant::now();
             for b in 0..n {
                 for i in 0..embd {
                     x[b * embd + i] += gate[b * embd + i];
                 }
             }
+            t_res += tr.elapsed().as_secs_f64();
         }
         kv.len = start + n;
 
@@ -2857,6 +2867,9 @@ impl Model {
             // report describes the float path and says nothing about the one being optimised.
             phase::add(&phase::NORM_QUANT, (t_quant * 1e9) as u128);
             phase::add(&phase::ATTN, (t_attn * 1e9) as u128);
+            phase::add(&phase::RESID, (t_res * 1e9) as u128);
+            phase::add(&phase::SILU, (t_silu * 1e9) as u128);
+            phase::add(&phase::ATTNQ, (t_attnq * 1e9) as u128);
             phase::add(
                 &phase::PREFILL,
                 (std::time::Instant::now() - t_pass).as_nanos(),
