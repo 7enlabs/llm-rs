@@ -387,14 +387,18 @@ single thread table.
    loses.
 2. Q4_K int8 dot, so Q4_K_M models get the packed path instead of dequant.
    Gate: same GB/s as Q8_0 on the same tensor size.
-3. GEMM for prefill, tinyBLAS style block tiling. Gate: 512-token prompt at
-   least 1.5x faster than llama.cpp on this machine.
-4. End-to-end decode loop, so tok/s is measured rather than derived from GEMV.
+3. GEMM for prefill, in the shape llama.cpp actually uses: `ggml_gemm_q4_K_8x8_q8_K`, eight weight
+   rows by eight Q8_K activations over repacked 8-row blocks. Spec `012-prefill-gemm` holds the study,
+   the VNNI variant, and the queue fix that has to land with it. Gate: prefill ms and blocked time on
+   the same line as the multiple against 162 ms.
+4. AVX-512 VNNI for the decode dot, since the work box reports `avx512_vnni avx512_vbmi` and every
+   kernel here is AVX2. llama.cpp's VNNI Q4_K kernel is the reference implementation.
+5. End-to-end decode loop, so tok/s is measured rather than derived from GEMV.
    Gate: 0.6B Q8 at 45+ tok/s, about 27 GB/s, under the 40 GB/s ceiling.
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
 
 ## Quants, measured on the idle work box
 
