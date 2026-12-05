@@ -28,7 +28,18 @@ use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+#[path = "../usage.rs"]
+mod usage;
+
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-serve",
+            "llm-serve <model.gguf>",
+            "GET /health, POST /v1/completions, listens on 127.0.0.1:$LLM_RS_PORT",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: llm-serve <model.gguf>");

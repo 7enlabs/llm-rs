@@ -15,6 +15,9 @@ use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+#[path = "../usage.rs"]
+mod usage;
+
 fn print_shape_once() {
     let (jobs, bytes) = llm_core::pool::take_shape();
     // `bytes` is weight traffic, summed over every job submission, not the size of the model: a
@@ -36,6 +39,14 @@ fn median(v: &mut [f64]) -> f64 {
 }
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-prefill",
+            "llm-prefill <model.gguf> <prompt.txt> [passes]",
+            "times the prompt pass only, and reports jobs and bytes read",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: llm-bench <model.gguf> <prompt.txt> [passes]");

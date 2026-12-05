@@ -6,7 +6,18 @@ use llm_core::q4k_v2::{gemm, gemv, pack, requantize};
 use llm_core::quant::quantize;
 use std::time::Instant;
 
+#[path = "../usage.rs"]
+mod usage;
+
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "gemm4",
+            "gemm4 [rows]",
+            "four-activation gemm against four single rows",
+        );
+        return;
+    }
     let rows: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())

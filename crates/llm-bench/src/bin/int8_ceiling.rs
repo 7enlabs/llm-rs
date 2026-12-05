@@ -13,6 +13,9 @@
 
 use std::time::Instant;
 
+#[path = "../usage.rs"]
+mod usage;
+
 /// Eight rows, sixteen columns, inner loop unrolled by hand so the row checks leave the hot path.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 unsafe fn tile_8x16(
@@ -54,6 +57,14 @@ unsafe fn tile_8x16(
 }
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "int8_ceiling",
+            "int8_ceiling [tokens] [cols] [inner] [repeats] [variant]",
+            "best case for the integer dot product",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     let rows: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(192);
     let cols: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(3072);

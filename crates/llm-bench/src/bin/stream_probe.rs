@@ -2,6 +2,14 @@
 // than given a scalar twin: a benchmark of vector code that falls back to scalar measures nothing.
 #[cfg(not(target_arch = "x86_64"))]
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "stream_probe",
+            "stream_probe",
+            "x86_64 only: probes the AVX2 streaming path",
+        );
+        return;
+    }
     eprintln!("stream_probe: this bench measures AVX2 kernels and is built for x86_64 only");
 }
 
@@ -19,6 +27,9 @@ use llm_core::q4k_v2::{pack, requantize, PackedQ4KV2};
 use llm_core::quant::quantize;
 #[cfg(target_arch = "x86_64")]
 use std::time::Instant;
+
+#[path = "../usage.rs"]
+mod usage;
 
 #[cfg(target_arch = "x86_64")]
 const QK: usize = 256;

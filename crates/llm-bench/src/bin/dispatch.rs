@@ -16,6 +16,9 @@ use llm_core::model::Mat;
 use llm_core::pool::Pool;
 use llm_core::quant::quantize;
 
+#[path = "../usage.rs"]
+mod usage;
+
 /// Synthetic Q4_K bytes with a fixed pattern, so every size costs the same per byte.
 fn raw_q4k(rows: usize, cols: usize) -> Vec<u8> {
     let bpr = cols / 256;
@@ -40,6 +43,14 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "dispatch",
+            "dispatch [levels]",
+            "which kernel each simd level picks",
+        );
+        return;
+    }
     let levels: Vec<usize> = std::env::args()
         .nth(1)
         .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
