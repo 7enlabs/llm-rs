@@ -58,26 +58,6 @@ pub(super) unsafe fn run_items(job: &Job) {
                 }
             }
         }
-        #[cfg(all(not(target_arch = "x86_64"), target_arch = "aarch64"))]
-        Kind::Q4KV2x4 {
-            qs,
-            sc,
-            mn,
-            d,
-            dmin,
-        } => {
-            let views = &job.views[..job.n];
-            let mut col = [0f32; 4];
-            for row in job.start..job.end {
-                // SAFETY: row is inside the caller's matrix, views point at its activations.
-                unsafe {
-                    crate::q4k_v2::row4_neon(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col);
-                }
-                for (k, v) in col[..job.n].iter().enumerate() {
-                    unsafe { *job.out.add(k * job.stride + row) = *v }
-                }
-            }
-        }
         #[cfg(not(target_arch = "x86_64"))]
         Kind::Q6KV2x4 { ql, qh, si, d } => {
             let views = &job.views[..job.n];
