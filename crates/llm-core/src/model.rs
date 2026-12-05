@@ -756,6 +756,19 @@ pub fn dot8_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [
             return unsafe { dot8_f16_avx2(q, k, stride, base, n) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // fp16 doubles the lanes the conversion costs, and every phone-class core since 8.2 has
+        // it. Where it is missing the scalar loop below runs, unchanged.
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            return unsafe { dot8_f16_neon(q, k, stride, base, n) };
+        }
+    }
+    dot8_f16_scalar(q, k, stride, base, n)
+}
+
+/// The reference the vector kernels are checked against.
+fn dot8_f16_scalar(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
     let mut out = [0f32; 8];
     for (i, o) in out.iter_mut().enumerate() {
         let start = (base + i) * stride;
@@ -765,6 +778,38 @@ pub fn dot8_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [
             .zip(&k[start..start + n])
             .map(|(a, b)| a * f16_to_f32_scalar(*b))
             .sum();
+    }
+    out
+}
+
+/// Eight positions' scores in one pass, four floats at a time. `q` stays in one register while the
+/// eight K rows stream past; the f16 conversion is what the fp16 extension is for, so without it
+/// the caller gets the scalar path rather than a half-vectorised one.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn dot8_f16_neon(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    use std::arch::aarch64::*;
+    let mut acc = [vdupq_n_f32(0.0); 8];
+    let mut i = 0;
+    while i + 4 <= n {
+        let qv = vld1q_f32(q.as_ptr().add(i));
+        for (lane, a) in acc.iter_mut().enumerate() {
+            let src = k.as_ptr().add((base + lane) * stride + i) as *const u16;
+            let kv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src)));
+            *a = vfmaq_f32(*a, qv, kv);
+        }
+        i += 4;
+    }
+    let mut out = [0f32; 8];
+    for (lane, o) in out.iter_mut().enumerate() {
+        let mut v = vaddvq_f32(acc[lane]);
+        let mut j = i;
+        while j < n {
+            v += *q.get_unchecked(j)
+                * f16_to_f32_scalar(*k.get_unchecked((base + lane) * stride + j));
+            j += 1;
+        }
+        *o = v;
     }
     out
 }
@@ -2192,6 +2237,41 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
+    /// The eight-lane attention dot is the hottest thing in a prompt pass, so it has a vector
+    /// kernel per target. Each one has to answer exactly what the scalar loop answers, or the
+    /// speed shows up as a different model.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_dot8_matches_the_scalar_loop() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        let stride = 40;
+        let base = 2;
+        let mut seed = 0x1234_5678u32;
+        for n in [1usize, 3, 4, 7, 16, 37] {
+            let q: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / 16_777_216.0 - 0.5
+                })
+                .collect();
+            let k: Vec<u16> = (0..stride * 10)
+                .map(|i| super::f32_to_f16((i as f32 * 0.017).sin()))
+                .collect();
+            let want = super::dot8_f16_scalar(&q, &k, stride, base, n);
+            let got = unsafe { super::dot8_f16_neon(&q, &k, stride, base, n) };
+            for lane in 0..8 {
+                assert!(
+                    (want[lane] - got[lane]).abs() < 1e-4,
+                    "n={n} lane={lane}: scalar {} neon {}",
+                    want[lane],
+                    got[lane]
+                );
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
