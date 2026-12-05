@@ -83,3 +83,34 @@ The work is diagnosis first, code second. The unanswered questions, in order:
 Until then the production gate keeps failing T2, and that failure is the point: the default was moved
 to one worker to stop shipping the slower path, not to make the faster path disappear from the
 measurements.
+
+## Answer to FR-001, 2026-12-05
+
+The batch one call chain is `Model::mm1` -> `Pool::gemv_mat` -> `Pool::dispatch_mat` -> `split_begin`,
+then `Pool::finish` -> `wait_group(0)`. That is one dispatch and one full barrier **per weight
+matrix**. A token touches about 258 matrices, so one token costs about 258 handoffs and 258 waits, and
+the caller's own thread idles for every one of them.
+
+Measured the same evening, 16 decode tokens, phase counter on, no other load:
+
+| | 1 worker | 3 workers |
+|---|---:|---:|
+| wall | 0,32 s | 1,01 s |
+| matmul | 386,2 ms | 998,9 ms |
+| calls | 4133 | 1109 |
+| bytes counted | 8221 MB | 4089 MB |
+
+So three workers are 2,6x slower in matmul on the same 16 tokens. The call and byte columns are not
+comparable between modes: the pooled run batches four activations per pass, so it reports a quarter of
+the calls, and whatever the byte difference is, it is not a different amount of arithmetic. Wall time
+is the only column that means the same thing in both rows, and it says the pool loses.
+
+This also settles the four open questions above: the pooled path does take a different route (a
+per-matrix job, not a wider loop), the halved bytes are a counting difference from batching rather than
+less traffic, and the missing wall time was handoff and waiting, which the caller and worker timers do
+not include.
+
+FR-001 is closed by this. FR-002 still stands: either someone turns 258 handoffs per token into one
+handoff per layer, which is a real design change, or the pool comes out of the batch one path. Given
+that one worker wins on both prefill and decode on this box, deleting it is the cheaper honest close,
+and it keeps the pool where a measurement shows a win instead of where an instinct did.
