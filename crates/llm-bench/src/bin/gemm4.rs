@@ -83,24 +83,6 @@ fn main() {
     // spec turns on: does the weight matrix cross the bus once per four tokens, or once per row
     // tile? Effective GB/s credits every activation with a full pass, so it doubles when the
     // traffic halves.
-    for groups in [2usize, 4] {
-        let mut best = f64::INFINITY;
-        for _ in 0..5 {
-            let t = Instant::now();
-            for g in 0..groups {
-                std::hint::black_box(gemm(&p, &acts[g * 4..g * 4 + 4]));
-            }
-            best = best.min(t.elapsed().as_secs_f64());
-        }
-        let per = (groups * 4) as f64;
-        println!(
-            "B={:<3} batched x{} rows reused {:6.2} ms ({:5.1} GB/s effective)",
-            groups * 4,
-            groups,
-            best * 1e3,
-            mb * per / (best * 1e3)
-        );
-    }
     // The tile ladder from specs/011-l2-tile, FR-001 and FR-002: hold the weight tile in cache and
     // stream more activations through it before moving on. The kernel refuses more than four
     // activations, so 8, 16 and 32 are reached by calling it two, four and eight times over the same
@@ -108,14 +90,11 @@ fn main() {
     // a full pass, so effective GB/s rises exactly as the traffic falls, and the MB per activation
     // column says by how much without asking the reader to infer it.
     println!("tile ladder, three runs a point, median and spread:");
-    for b in [4usize, 8, 16, 32] {
-        let groups = b / 4;
+    for n_act in [4usize, 8, 16] {
         let mut runs = Vec::new();
         for _ in 0..5 {
             let t = Instant::now();
-            for g in 0..groups {
-                std::hint::black_box(gemm(&p, &acts[g * 4..g * 4 + 4]));
-            }
+            std::hint::black_box(gemm(&p, &acts[..n_act]));
             runs.push(t.elapsed().as_secs_f64());
         }
         runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -123,10 +102,10 @@ fn main() {
         let (lo, hi) = (runs[0], runs[runs.len() - 1]);
         println!(
             "B={:<3} {:6.2} ms  {:5.1} GB/s effective  {:.2} MB of weights per activation  spread {:.2}-{:.2} ms",
-            b,
+            n_act,
             med * 1e3,
-            mb * b as f64 / (med * 1e3),
-            mb / b as f64,
+            mb * n_act as f64 / (med * 1e3),
+            mb / n_act as f64,
             lo * 1e3,
             hi * 1e3
         );

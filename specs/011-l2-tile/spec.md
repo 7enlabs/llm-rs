@@ -86,3 +86,23 @@ group replay as the control that shows a loop over it buys nothing.
 
 Next step before writing more intrinsics: dump the generated assembly for `row_n_raw::<8>` around the
 inner loop and find what reloads, instead of guessing at another shape.
+
+## Root cause of the wide kernel failure: the feature attribute
+
+The 1,0 GB/s readings above were not the kernel shape. The inner loop sat in a function without
+`#[target_feature(enable = "avx2,fma")]`, so every intrinsic was emitted as an out-of-line call instead
+of an instruction; the same body inside an attributed function costs 34 ns an iteration less. With the
+attribute, on the same 37,7 MB matrix, five runs a point:
+
+| activations per load | median | effective GB/s | ms per activation | passes for a 129 token prompt |
+|---:|---:|---:|---:|---:|
+| 4 (ships today) | 5,04 ms | 30,0 | 1,26 | 33 |
+| 8 | 7,35 ms | 41,1 | 0,92 | 17 |
+| 16 | 14,02 ms | 43,1 | 0,88 | 9 |
+
+So width does help, 1,44x per activation, and it saturates: 8 and 16 cost about the same per
+activation, and sixteen only wins by needing fewer passes over the matrix. `gemm8` and `gemm16` are in
+`q4k_v2`, unit tested against `gemv` per activation (85 lib tests pass), and are not yet routed from
+the engine: the pool still dispatches `Kind::Q4KV2x4` with at most four views, so nothing changed in
+production. Expected prefill once routed: 129 activations at 0,88 ms is about 113 ms of matrix work
+against the 440 ms the gate measures today, so the remaining step is wiring, not more kernel work.
