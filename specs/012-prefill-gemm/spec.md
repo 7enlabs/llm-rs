@@ -1,12 +1,27 @@
 # 012: prefill as a blocked GEMM, the way llama.cpp already does it
 
-Spec 011 ended with a queue, not a multiply: on a 132 token prompt the caller sits blocked 222 ms of
-574 ms while three workers deliver 12,7 GB/s, and the single threaded ceiling measured for the same
-kernel family is 38 GB/s. Widening the matvec from four to eight activations changed the prompt by
-10 ms because it halves the jobs, not because it multiplies faster.
+Spec 011 left two candidate causes open: the queue, and the kernel. Measuring all three worker counts with the
+batch pinned at 8 separates them on a 126 token prompt.
 
-So the question for prefill is no longer "how wide can a matvec be" but "what does the reference
-implementation actually do", and the answer is public, in code.
+| workers | prefill | blocked | worker time | worker Q4_K rate | effective rate over the prompt |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1172 ms | 0 | 0 | n/a (falls back to one row) | 32 GB/s over 38 GB |
+| 2 | 578 ms | 147 ms | 299 ms | 12,0 GB/s | 0,62 GB/s over 358 MB |
+| 3 | 398 ms | 67 ms | 226 ms | 12,1 GB/s | 0,90 GB/s over 358 MB |
+
+Two things fall out. Scaling is fine: 1172 to 578 to 398 is 2,03x then 2,94x, so three workers are doing
+three workers' worth of work. And the prompt already moves the minimum traffic, 358 MB, which at the measured
+40 GB/s ceiling would take 9 ms. It takes 398.
+
+So prefill is not blocked on memory and not blocked on the queue (67 ms of 398). It is blocked on
+instructions per weight value: the four wide kernel unpacks each Q4_K block for four tokens, and the unpack
+costs more than the load.
+
+The piped path was built to overlap stages and it loses as written: with `LLM_RS_PIPE=1` the same prompt
+takes 477 and 528 ms against 400 and 403, with blocked rising to 125 and 173 ms. It stays off.
+
+That is what makes the llama.cpp shape the right target rather than a wider matvec: eight tokens sharing one
+unpack, and a dot product instruction replacing multiply and add.
 
 ## What llama.cpp does
 
@@ -37,13 +52,13 @@ range, next to the current four wide path.
 random matrices, with an AVX-512 VNNI variant selected at runtime when the CPU reports the flag and
 the AVX2 variant otherwise, and it is measured on the same bench as FR-001.
 
-**FR-003.** Prefill dispatch sends one job per layer stage instead of one per four activations, and
-keeps two groups in flight, so the caller's blocked time on a 132 token prompt drops under 50 ms
-against the 222 ms measured in spec 011.
+**FR-003.** Prefill instruction count per weight value drops: the Q4_K dot uses `vpdpbusd` where the CPU
+reports `avx512_vnni`, and the bench reports instructions per 256 values against the current kernel's
+count, measured with `perf stat -e instructions`.
 
-**FR-004.** The gate prints prefill milliseconds, the multiple against llama.cpp's 162 ms, and the
-blocked time, so both the queue fix and the GEMM are visible on the same line and neither can be
-claimed without the other showing.
+**FR-004.** The gate prints prefill milliseconds, the multiple against llama.cpp's 162 ms, the worker
+Q4_K rate and the effective rate over the prompt, so a change that only moves traffic cannot look like a
+change that cut instructions.
 
 ## Tasks
 
