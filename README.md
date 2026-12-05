@@ -44,6 +44,69 @@ cargo run --release -p llm-bench --bin llm-gen -- /path/to/model.gguf "The capit
 `llm-gen` arguments: model, prompt, tokens to generate, temperature (0 = greedy).
 
 
+## Commands
+
+Every binary answers `-h` / `--help`. Four are for callers, the rest are the probes that produced
+the numbers below and are kept so those numbers can be reproduced.
+
+| command | what it does |
+|---|---|
+| `llm-gen <model.gguf> <prompt> [n] [temp]` | prompt in, text out, tokens per second printed |
+| `llm-prefill <model.gguf> <prompt.txt> [passes]` | times the prompt pass only, reports jobs and bytes read |
+| `llm-serve <model.gguf>` | HTTP endpoint on `127.0.0.1:$LLM_RS_PORT` |
+| `llm-eval <model.gguf> [n]` | runs the answer cases and scores them |
+| `llm-bench <model.gguf> [tensor]` | gemv timings against one real tensor |
+| `kinds <model.gguf>` | per-tensor time by quant kind |
+| `q4kstream <model.gguf>` | how fast four-bit rows stream out of memory |
+| `dispatch [levels]` | which kernel each simd level picks |
+| `gemm4`, `gemm_real`, `gemm_ceiling` | batched matmul, on synthetic and real shapes |
+| `int8_ceiling` | best case for the integer dot product |
+| `frag`, `stream_probe`, `kernel_probe`, `llm-pool-cost`, `llm-logits-diff` | shape, streaming, pool cost, logit comparison |
+
+`kernel_probe` and `stream_probe` are x86_64 only and say so when run elsewhere.
+
+### The endpoint
+
+```bash
+LLM_RS_PORT=18088 ./target/release/llm-serve /path/to/model.gguf &
+curl -s http://127.0.0.1:18088/health
+curl -s -X POST http://127.0.0.1:18088/v1/completions \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"The capital of France is","max_tokens":16,"temperature":0}'
+```
+
+`/health` answers with the model shape, the simd level this build reports, the worker count and the
+context. `/v1/completions` answers with the text, the token counts, the seconds and tok/s, so a
+caller sees what a request cost. It is loopback only and requests are served one at a time: the
+engine owns one KV cache and one thread pool, and putting either behind a lock would slow the hot
+loop for a concurrency nobody has asked for yet. Put a proxy in front when that changes.
+
+### Environment
+
+Read once in `crates/llm-core/src/config.rs`; nowhere else touches the environment.
+
+| variable | default | meaning |
+|---|---|---|
+| `LLM_RS_THREADS` | cores - 1 | worker count; `0` forces single threaded |
+| `LLM_RS_PORT` | 8088 | port `llm-serve` listens on |
+| `LLM_RS_PREFILL_BATCH` | 32 | tokens pushed through one weight pass; `1` disables batching |
+| `LLM_RS_STATE` | unset | session file to reuse and rewrite across runs |
+| `LLM_RS_MEM` | off | print peak RSS |
+| `LLM_RS_PHASE` | off | per-phase timings |
+| `LLM_RS_PIPE` | off | `1` runs the prompt pass with two chunks in flight |
+| `LLM_RS_I8` | off | `1` prefills with the batched integer kernel |
+| `LLM_RS_FORCE_RAW` | off | take the slow dequantising path, for debugging |
+| `LLM_RS_NO_REPACK` | off | keep the plain per-row Q8_0 layout, for A/B runs |
+| `LLM_RS_NO_PIN` | off | leave workers where the scheduler put them |
+| `LLM_RS_Q4K_V1`, `LLM_RS_Q6K_V1` | off | bring back the old kernels |
+| `LLM_RS_EMBD_KIND` | unset | `f32` or `q4` for the output matrix |
+| `LLM_RS_Q6_TO_Q4` | unset | `v`, `down` or `all`: requantise those six-bit matrices |
+| `LLM_RS_DOWN_Q5` | off | `1` packs `ffn_down` into Q5_K |
+| `LLM_RS_NO_VNNI` | off | x86: ignore the VNNI path |
+| `LLM_RS_DUMP_LOGITS` | unset | write the logits of every step to this file |
+| `LLM_RS_LOGITS_TWICE` | off | run the output matrix twice, to separate cold start from slow |
+| `LLM_RS_KINDS_VERBOSE` | off | per tensor detail in the kinds report |
+
 ## Formats
 
 Native int8 kernels: Q8_0, Q4_K, Q6_K. Every other type goes through a generic

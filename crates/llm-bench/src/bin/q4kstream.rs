@@ -16,6 +16,9 @@ use llm_core::q4k::{gemv_q4k, pack_q4_k};
 use llm_core::q4k_v2;
 use llm_core::quant::quantize;
 
+#[path = "../usage.rs"]
+mod usage;
+
 /// A numeric argument, refused by name instead of panicking on a typo. The same rule llm-gen
 /// follows: a tool that exists to produce numbers must not quietly measure a default.
 fn num(s: Option<String>, fallback: usize, what: &str) -> usize {
@@ -32,6 +35,14 @@ fn num(s: Option<String>, fallback: usize, what: &str) -> usize {
 }
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "q4kstream",
+            "q4kstream <model.gguf> [cols] [repeats]",
+            "how fast the four bit rows stream out of memory",
+        );
+        return;
+    }
     let mut args = env::args().skip(1);
     let path = args
         .next()

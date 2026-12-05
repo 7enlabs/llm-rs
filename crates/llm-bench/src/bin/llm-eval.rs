@@ -12,6 +12,9 @@ use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+#[path = "../usage.rs"]
+mod usage;
+
 /// The gap between the best token and the runner up.
 ///
 /// A case whose gap is a thousandth of a logit is not a question about the model, it is a coin toss:
@@ -175,6 +178,14 @@ fn print_report(results: &[CaseResult]) -> bool {
 }
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-eval",
+            "llm-eval <model.gguf> [n_predict]",
+            "runs the answer cases in quality.rs and scores them",
+        );
+        return;
+    }
     let (path, n_predict) = parse_args();
 
     let g = match Gguf::open(&path) {

@@ -7,7 +7,18 @@
 
 use std::time::Instant;
 
+#[path = "../usage.rs"]
+mod usage;
+
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-pool-cost",
+            "llm-pool-cost",
+            "what the thread pool adds per batch",
+        );
+        return;
+    }
     let rows = 1024usize;
     let cols = 1024usize;
     let iters = 200usize;

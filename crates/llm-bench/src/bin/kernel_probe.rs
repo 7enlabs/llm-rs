@@ -2,6 +2,14 @@
 // than given a scalar twin: a benchmark of vector code that falls back to scalar measures nothing.
 #[cfg(not(target_arch = "x86_64"))]
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "kernel_probe",
+            "kernel_probe",
+            "x86_64 only: probes the AVX2 kernels",
+        );
+        return;
+    }
     eprintln!("kernel_probe: this bench measures AVX2 kernels and is built for x86_64 only");
 }
 
@@ -21,6 +29,9 @@ use llm_core::quant::quantize;
 use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
 use std::time::Instant;
+
+#[path = "../usage.rs"]
+mod usage;
 
 #[cfg(target_arch = "x86_64")]
 const QK: usize = 256;

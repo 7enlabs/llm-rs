@@ -12,6 +12,9 @@ use std::time::Instant;
 use llm_core::dequant::dequant;
 use llm_core::Gguf;
 
+#[path = "../usage.rs"]
+mod usage;
+
 /// Eight rows by eight columns: eight accumulators, one weight vector, one broadcast per row.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn gemm(a: &[f32], rows: usize, cols: usize, n: usize, wt: &[f32], c: &mut [f32]) {
@@ -51,6 +54,14 @@ unsafe fn gemm(a: &[f32], rows: usize, cols: usize, n: usize, wt: &[f32], c: &mu
 }
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "gemm_ceiling",
+            "gemm_ceiling <model.gguf> <tensor-name> [tokens]",
+            "best case for the gemm shape on this CPU",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: gemm_ceiling <model.gguf> <tensor> [tokens]");

@@ -9,7 +9,18 @@ use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+#[path = "../usage.rs"]
+mod usage;
+
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-gen",
+            "llm-gen <model.gguf> <prompt> [n_predict] [temperature]",
+            "temperature 0 is greedy; env switches are in the README",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: llm-gen <model.gguf> \"<prompt>\" [n_predict] [temperature]");

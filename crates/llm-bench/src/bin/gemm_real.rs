@@ -9,6 +9,9 @@ use llm_core::q4k_v2::{pack_f32, requantize, ActQ8K, ActView};
 use llm_core::quant::quantize;
 use llm_core::Gguf;
 
+#[path = "../usage.rs"]
+mod usage;
+
 /// The activation views are raw pointers into buffers the bench owns and never mutates, so handing
 /// them to a thread is safe here even though the compiler cannot know it.
 #[derive(Clone, Copy)]
@@ -17,6 +20,14 @@ unsafe impl Send for Shared<'_> {}
 unsafe impl Sync for Shared<'_> {}
 
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "gemm_real",
+            "gemm_real <model.gguf> <tensor> [tokens] [threads]",
+            "gemm on a real tensor, batched against one at a time",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: gemm_real <model.gguf> <tensor> [tokens] [threads]");

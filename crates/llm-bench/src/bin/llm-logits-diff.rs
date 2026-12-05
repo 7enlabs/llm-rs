@@ -9,7 +9,18 @@
 
 use std::fs;
 
+#[path = "../usage.rs"]
+mod usage;
+
 fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-logits-diff",
+            "llm-logits-diff <a.bin> <b.bin> [vocab]",
+            "compares two logit dumps token by token",
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: llm-logits-diff <a.bin> <b.bin> [vocab]");
