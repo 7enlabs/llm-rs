@@ -337,7 +337,7 @@ pub fn row_scalar(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
 #[path = "q4k_v2_neon.rs"]
 mod neon;
 #[cfg(target_arch = "aarch64")]
-pub use neon::{row4_neon, row_neon};
+pub use neon::row_neon;
 
 /// Whether this CPU can run `row_neon`. One probe, cached: the model calls this per row.
 #[cfg(target_arch = "aarch64")]
@@ -778,40 +778,6 @@ pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
             for r in 0..p.rows {
                 // SAFETY: row r is inside the packed buffers, each activation covers cols.
                 unsafe { row4_avx2(p, r, acts, &mut col) };
-                for k in 0..acts.len() {
-                    out[k][r] = col[k];
-                }
-            }
-            return out;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if has_neon_dot() {
-            let mut views = [ActView {
-                q: std::ptr::null(),
-                d: std::ptr::null(),
-                bsum: std::ptr::null(),
-            }; 4];
-            for (k, a) in acts.iter().enumerate() {
-                views[k] = a.view();
-            }
-            let mut col = [0f32; 4];
-            for r in 0..p.rows {
-                // SAFETY: row r is inside the packed buffers, each activation covers cols.
-                unsafe {
-                    row4_neon(
-                        p.qs.as_ptr(),
-                        p.sc.as_ptr(),
-                        p.mn.as_ptr(),
-                        p.d.as_ptr(),
-                        p.dmin.as_ptr(),
-                        p.blocks_per_row(),
-                        r,
-                        &views[..acts.len()],
-                        &mut col,
-                    )
-                };
                 for k in 0..acts.len() {
                     out[k][r] = col[k];
                 }
