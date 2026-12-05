@@ -73,7 +73,7 @@ pub(super) unsafe fn run_items(job: &Job) {
             for row in job.start..job.end {
                 // SAFETY: row is inside the caller's matrix, views point at its activations.
                 unsafe {
-                    crate::q4k_v2::row4_neon_raw(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col)
+                    crate::q4k_v2::row4_neon(qs, sc, mn, d, dmin, job.bpr, row, views, &mut col)
                 };
                 for (k, v) in col[..job.n].iter().enumerate() {
                     unsafe { *job.out.add(k * job.stride + row) = *v }
