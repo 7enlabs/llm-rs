@@ -2,7 +2,7 @@
 //!
 //! usage: llm-serve <model.gguf>
 //!
-//! `LLM_RS_HOST` (default 127.0.0.1) and `LLM_RS_PORT` (default 8088) say where to listen.
+//! Listens on 127.0.0.1 and `LLM_RS_PORT` (default 8088).
 //!
 //! Two routes, both answered from one process that holds the weights:
 //!
@@ -35,9 +35,10 @@ fn main() {
         std::process::exit(2);
     }
     let path = args[1].clone();
-    let cfg_env = llm_core::config::get();
-    let host = cfg_env.host.clone();
-    let port = cfg_env.port.to_string();
+    // Loopback only, and not a knob: this binary is an engine with an endpoint, not a service
+    // with an auth story. Putting it on a public interface is a decision for a proxy, not a
+    // default a flag can set by accident.
+    let port = llm_core::config::get().port;
 
     let g = match Gguf::open(&path) {
         Ok(g) => g,
@@ -76,7 +77,7 @@ fn main() {
         None
     };
 
-    let addr = format!("{host}:{port}");
+    let addr = format!("127.0.0.1:{port}");
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
         Err(e) => {
