@@ -2,15 +2,12 @@
 // than given a scalar twin: a benchmark of vector code that falls back to scalar measures nothing.
 #[cfg(not(target_arch = "x86_64"))]
 fn main() {
-    if usage::asked() {
-        usage::print(
-            "kernel_probe",
-            "kernel_probe",
-            "x86_64 only: probes the AVX2 kernels",
-        );
-        return;
-    }
-    eprintln!("kernel_probe: this bench measures AVX2 kernels and is built for x86_64 only");
+    usage::print(
+        "kernel_probe",
+        "kernel_probe",
+        "x86_64 only: probes the AVX2 kernels",
+    );
+    std::process::exit(1);
 }
 
 // What inside the row kernel actually costs the 25%?
@@ -30,7 +27,9 @@ use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
 use std::time::Instant;
 
+// Compiled in on every target, used only by the stub below when this is not x86_64.
 #[path = "../usage.rs"]
+#[allow(dead_code)]
 mod usage;
 
 #[cfg(target_arch = "x86_64")]
