@@ -1,0 +1,45 @@
+# How a change gets into `main`
+
+`main` is protected: a pull request is required, the checks below must pass on the branch head,
+and admins are not exempt. Nothing lands by pushing to `main`.
+
+## The branch
+
+One change per branch, named `feat/<topic>`, `fix/<topic>` or `chore/<topic>`. Branch from `main`.
+
+If a change cannot be reviewed in one sitting, it is two changes.
+
+## What must be green
+
+These are the gates, in the order they fail. A PR that is red on any of them is not ready.
+
+| Gate | Run by | Command |
+|---|---|---|
+| formatting | CI, pre-push | `cargo fmt --all -- --check` |
+| the environment is read only in `config.rs` | CI, pre-push | `bash scripts/check-hotpath.sh` |
+| every requirement in `specs/*/spec.md` has a task | CI, pre-push | `bash scripts/check-spec.sh` |
+| library tests | CI, pre-push | `cargo test --release --lib` |
+| slop, new findings only | CI | `aislop ci` |
+| builds and runs on aarch64 under qemu | CI | the `check` job |
+| builds and runs on macOS | CI | the `macos` job |
+
+`scripts/pre-push.sh` runs the fast half of this before the push leaves the machine. It is not a
+substitute for the CI job: it does not run aislop and cannot run qemu.
+
+## What a claim in the PR body has to carry
+
+Every number in a PR body comes from a command that was actually run, and the body names the
+command. "Faster" without the two medians is not a claim. The production gate
+(`scripts/verify.sh`, `scripts/bench.sh`) reads a real model and measures bandwidth, so it runs on
+the work box, not on a shared runner; paste its output and say which machine.
+
+When a change is measured and does not pay, say so and remove it. A reverted experiment that was
+measured is worth more than a feature that was not.
+
+## Merging
+
+Merge only when every check on the branch head is green. Squash merge, title in the imperative
+("pool: keep the workers between phases"), body saying why. Delete the branch after.
+
+`AGENTS.md` has the rule table: every rule names what enforces it. A rule with nothing enforcing it
+is either given a check in the same change, or deleted.
