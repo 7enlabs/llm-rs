@@ -26,6 +26,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build
         run: cargo build --release --locked --bin llm-prefill --bin llm-gen --bin llm-serve
+      # The kernels under the numbers have per-target versions, and the only machine that can say
+      # whether the arm one agrees with the scalar loop is an arm machine. This is that machine.
+      - name: the library's own tests
+        run: cargo test --release --locked --lib
       - name: what this machine is
         run: |
           uname -m
