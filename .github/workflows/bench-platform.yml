@@ -35,7 +35,11 @@ jobs:
         run: curl -sSL --retry 3 -o /tmp/m.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf" && ls -l /tmp/m.gguf
       - name: prompt
         run: python3 -c "print('the quick brown fox jumps over the lazy dog ' * 40)" > /tmp/p.txt
-      - name: prefill, 10 passes
-        run: ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 10
+      # Two runs, because one number cannot separate the two things being compared: one worker on
+      # each platform isolates the kernel and the CPU, three workers shows what threading adds.
+      - name: prefill, one worker
+        run: LLM_RS_THREADS=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
+      - name: prefill, three workers
+        run: LLM_RS_THREADS=3 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
       - name: the level this build reports
         run: cargo run -q --release --example level
