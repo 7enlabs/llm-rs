@@ -84,3 +84,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: it builds and runs on macOS
         run: cargo test --release --lib
+
+  # Windows is already in the release matrix, so a Windows-only break would be found on a tag, when
+  # the artifact is promised. This job moves that failure to the push, and it runs the library tests
+  # instead of only building, because `cargo check --target x86_64-pc-windows-msvc` passing says
+  # nothing about the tests that read files or touch paths.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: it builds and runs on Windows
+        run: cargo test --release --lib
+      - name: the two release binaries link on Windows
+        run: cargo build --release --locked --bin llm-gen --bin kinds
