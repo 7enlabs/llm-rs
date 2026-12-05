@@ -183,3 +183,48 @@ fn pool_matches_single_thread_q4k() {
         );
     }
 }
+
+/// A batch of eight runs as two four-wide halves inside one job, and has to land on the eight
+/// per-token answers: the halves share the row through L1, not through a wider kernel.
+#[test]
+fn a_batch_of_eight_matches_eight_single_tokens() {
+    let rows = 128;
+    let cols = 512;
+    let bpr = cols / 256;
+    let mut raw = Vec::with_capacity(rows * bpr * Q4_K_SIZE);
+    for i in 0..rows * bpr {
+        let mut b = vec![0u8; Q4_K_SIZE];
+        b[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+        b[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
+        for (j, slot) in b.iter_mut().enumerate().skip(4) {
+            *slot = ((i * 29 + j * 7) % 256) as u8;
+        }
+        raw.extend(b);
+    }
+    let p = crate::q4k_v2::pack(&raw, rows, cols);
+    let pool = Pool::new(2);
+    let narrow: Vec<crate::quant::ActQ8> = (0..8)
+        .map(|k| {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.011 * (k as f32 + 1.0)).cos())
+                .collect();
+            quantize(&x)
+        })
+        .collect();
+    let wide: Vec<crate::q4k_v2::ActQ8K> = narrow.iter().map(crate::q4k_v2::requantize).collect();
+
+    let got = pool
+        .gemm_batch(&Mat::Q4KV2(p.clone()), &wide)
+        .expect("an eight-wide batch");
+    for k in 0..8 {
+        let want = pool.gemv_mat(&Mat::Q4KV2(p.clone()), &narrow[k]);
+        for r in 0..rows {
+            assert!(
+                (got[k][r] - want[r]).abs() < 2e-3 * want[r].abs().max(1.0),
+                "act {k} row {r}: batch {} single {}",
+                got[k][r],
+                want[r]
+            );
+        }
+    }
+}

@@ -1812,7 +1812,7 @@ impl Model {
         let mut out = Vec::with_capacity(n);
         let mut i = 0;
         while i < n {
-            let end = (i + 4).min(n);
+            let end = (i + 8).min(n);
             let mut done = false;
             if end - i >= 2 {
                 if let Some(p) = pool {
@@ -1844,7 +1844,7 @@ impl Model {
         let mut out = Vec::with_capacity(acts.len());
         let mut i = 0;
         while i < acts.len() {
-            let end = (i + 4).min(acts.len());
+            let end = (i + 8).min(acts.len());
             let group = &acts[i..end];
             let mut done = false;
             if group.len() >= 2 {
@@ -1911,7 +1911,7 @@ impl Model {
     /// Push one matmul over `acts` into `group`, four activations at a time, without waiting.
     fn pipe_begin(&self, pool: &Pool, group: u8, m: &Mat, acts: &[ActQ8]) {
         let wide: Vec<crate::q4k_v2::ActQ8K> = acts.iter().map(crate::q4k_v2::requantize).collect();
-        for sub in wide.chunks(4) {
+        for sub in wide.chunks(8) {
             // A mat the pool cannot batch would silently shorten the row list and misalign every
             // stage after it, so the pipeline only runs where this holds.
             assert!(
