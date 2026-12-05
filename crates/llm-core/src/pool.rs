@@ -852,14 +852,19 @@ impl Pool {
         if !(2..=4).contains(&n) {
             return None;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = pack;
             None
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
+            #[cfg(target_arch = "x86_64")]
             if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+                return None;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if !crate::q4k_v2::has_neon_dot() {
                 return None;
             }
             let rows = pack.rows;
