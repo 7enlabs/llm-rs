@@ -1189,7 +1189,8 @@ mod tests_workers;
 #[cfg(test)]
 mod tests_extra;
 
-#[cfg(test)]
+// These drive the integer job kinds, which only exist where the AVX-512 kernel does.
+#[cfg(all(test, target_arch = "x86_64"))]
 mod group_tests {
     use super::*;
     use crate::quant::quantize;
