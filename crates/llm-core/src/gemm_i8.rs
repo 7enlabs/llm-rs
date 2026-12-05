@@ -463,6 +463,39 @@ impl Copy for Views<'_> {}
 /// # Safety
 /// Same contract as [`matmul`].
 
+/// Several matrices over one set of activations, handed to the team as one context.
+struct ManyCtx<'a> {
+    mats: Many<'a>,
+    acts: &'a [ActView],
+    fan_out: usize,
+}
+
+unsafe impl Send for ManyCtx<'_> {}
+unsafe impl Sync for ManyCtx<'_> {}
+
+/// One worker's slice of a batched matmul, called by the team with `hi` as the band width.
+///
+/// # Safety
+///
+/// `ctx` must point to a `ManyCtx` that outlives the call, with valid non-aliasing outputs.
+unsafe fn band_job(ctx: *mut u8, worker: usize, _width: usize, _hi: usize) {
+    let c = unsafe { &*(ctx as *const ManyCtx<'_>) };
+    let views = Views(c.acts);
+    for (rep, out, stride) in c.mats.0 {
+        let chunks = rep.rows.div_ceil(16 * c.fan_out);
+        let start = worker * chunks * 16;
+        if start >= rep.rows {
+            continue;
+        }
+        let end = ((worker + 1) * chunks * 16).min(rep.rows);
+        let mut j = start;
+        while j + 16 <= end {
+            unsafe { matmul_cols(rep, views.0, *out, *stride, j) };
+            j += 16;
+        }
+    }
+}
+
 /// Several matrices in one set of workers.
 ///
 /// `q`, `k` and `v` are three matrices over the same activations, and `gate` and `up` likewise. One
@@ -482,6 +515,17 @@ pub unsafe fn matmul_many_threaded(
     }
     let fan_out = threads;
     let mats = Many(mats);
+    // The team keeps its workers between phases; the band each worker owns is fixed here, so the
+    // order rows are summed in never depends on who finished first.
+    let ctx = ManyCtx {
+        mats: Many(mats.0),
+        acts,
+        fan_out,
+    };
+    let ptr = &ctx as *const ManyCtx<'_> as *mut u8;
+    if crate::team::run(fan_out, 0, ptr, band_job) {
+        return;
+    }
     std::thread::scope(|s| {
         for w in 0..fan_out {
             let views = &views;

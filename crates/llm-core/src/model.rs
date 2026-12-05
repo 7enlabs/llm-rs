@@ -2238,6 +2238,7 @@ thread_local! {
 ///
 /// `None` means the matrix is not Q4_K, and those keep the old per token path. Building this costs one
 /// pass over the weights and four times their size in memory.
+#[cfg(target_arch = "x86_64")]
 pub struct I8Layer {
     pub wq: Option<crate::gemm_i8::Repacked>,
     pub wk: Option<crate::gemm_i8::Repacked>,
@@ -2248,6 +2249,11 @@ pub struct I8Layer {
     pub down: Option<crate::gemm_i8::Repacked>,
 }
 
+/// On a target without the integer kernel the struct still exists, so the callers keep one shape,
+/// but it holds nothing and no pass can claim to use it.
+#[cfg(not(target_arch = "x86_64"))]
+pub struct I8Layer {}
+
 pub struct I8Weights {
     pub layers: Vec<I8Layer>,
     pub bytes: usize,
@@ -2255,6 +2261,18 @@ pub struct I8Weights {
     pub fell_back: usize,
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+impl I8Weights {
+    pub fn build(_m: &Model) -> Self {
+        Self {
+            layers: Vec::new(),
+            bytes: 0,
+            fell_back: 0,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 impl I8Weights {
     pub fn build(m: &Model) -> Self {
         fn one(mat: &Mat) -> Option<crate::gemm_i8::Repacked> {
@@ -2324,6 +2342,7 @@ impl Model {
     /// Every buffer here is flat and reused across layers. Anything allocated per token per matrix
     /// costs more than the arithmetic: a first version of this allocated a vector per token per
     /// matmul and ran at a third of the kernel speed for that reason alone.
+    #[cfg(target_arch = "x86_64")]
     pub fn prefill_i8(
         &self,
         i8: &I8Weights,
@@ -2699,6 +2718,18 @@ impl Model {
         SPLIT_US[1].store((t_attn * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         let last = quantize(&xf);
         Ok(self.tok_embd.gemv(&last))
+    }
+    /// The integer prefill needs AVX-512, which this target does not have. Say so once, plainly,
+    /// instead of returning numbers from a kernel that was never compiled.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn prefill_i8(
+        &self,
+        _i8: &I8Weights,
+        _tokens: &[u32],
+        _kv: &mut KvCache,
+        _threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        Err("int8 prefill needs AVX-512; unset LLM_RS_I8 and the float path runs instead".into())
     }
 }
 

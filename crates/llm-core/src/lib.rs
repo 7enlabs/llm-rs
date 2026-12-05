@@ -12,6 +12,7 @@
 pub mod config;
 pub mod dequant;
 pub mod formats;
+#[cfg(target_arch = "x86_64")]
 pub mod gemm_i8;
 pub mod gemv;
 pub mod gguf;
@@ -27,6 +28,7 @@ pub mod q6k_v2;
 pub mod quality;
 pub mod quant;
 pub mod state;
+pub mod team;
 pub mod tokenizer;
 
 pub use gguf::Gguf;
