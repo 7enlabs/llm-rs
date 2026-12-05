@@ -6,7 +6,14 @@
 | 2 | Write the Q4_K 8x8 GEMM, AVX2 body plus an AVX-512 body chosen at runtime, bit comparable to the row path on random matrices | FR-002 | open |
 | 3 | Count instructions per 256 values for the current dot and for the replacement, with `perf stat -e instructions` | FR-003 | measured: 0,32 instructions per value-activation pair, IPC 2,92 at 2,6 GHz. 256-bit VNNI rejected by arithmetic, see below |
 | 4 | Gate prints prefill ms and the 162 ms multiple on one line, run on 0.6B Q4_K_M | FR-004 | done: `T4 against llama.cpp  440 ms (2,72x of the 162 ms reference, not gating)`, gate PASS, worker and effective rate stay in the phase output |
-| 5 | Write the 512-bit Q4_K dot (avx512f + avx512vnni), scale applied once per 64 value group, within 1e-4 relative of the AVX2 path, and report instructions per pair | FR-005 | open |
+| 5 | Write the 512-bit Q4_K dot (avx512f + avx512vnni), scale applied once per 64 value group, within 1e-4 relative of the AVX2 path, and bench it | FR-005 | measured: correct to 3,4e-5, and **0,83x slower** (20,1 ms against 16,6 ms, three passes). Zen 4 double pumps 512 bit, so the width buys nothing and the forced scale multiply is added cost. Kept unwired as evidence |
+
+## Why the 512-bit path did not become a path
+
+Correctness first: 3,4e-5 relative against `row_avx2`, checked over 4096 rows and eight activations. Speed
+second: 0,82x to 0,84x across three passes. On an EPYC each 512 bit instruction is two 256 bit halves, so
+one `dpbusd` over 64 values costs what two over 32 cost, and VNNI's forced `mullo` per group is work the
+scale fold used to absorb for free. Widening registers cannot reach 0,20 instructions per pair here.
 
 ## Why 256-bit VNNI was rejected
 

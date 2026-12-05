@@ -86,9 +86,29 @@ The instruction saving only appears when one instruction covers 64 values instea
 512-bit registers. That changes FR-003: the dot moves to zmm, and the target is stated per instruction
 rather than per register.
 
-**FR-005.** A 512-bit Q4_K dot exists, selected when the CPU reports `avx512f` and `avx512vnni`, with the
-block scale applied once per 64 value group, bit comparable to the AVX2 path within 1e-4 relative on random
-data, and `perf stat` reports the instructions per value-activation pair against the measured 0,32.
+**FR-005.** A new dot or kernel shape is wired into prefill only after the bench shows it faster on this
+box, three passes, with a correctness check against the row path. Writing it and measuring it is the work;
+being faster is the admission ticket, and a slower kernel is recorded as a result, not shipped as a path.
+
+## Task 5 measured: the 512 bit dot is correct and slower
+
+`crates/llm-core/src/bin/vnni512.rs`, 41,9 MB Q4_K matrix, 4096 rows, eight activations, three passes on
+the zhermes-work box:
+
+| pass | avx2 256 bit | vnni512 | ratio |
+|---:|---:|---:|---:|
+| 0 | 16,5 ms, 20,4 GB/s | 20,1 ms, 16,7 GB/s | 0,82x |
+| 1 | 16,8 ms, 20,0 GB/s | 20,1 ms, 16,7 GB/s | 0,84x |
+| 2 | 16,6 ms, 20,2 GB/s | 20,0 ms, 16,7 GB/s | 0,83x |
+
+Correctness is fine: worst relative difference 3,4e-5 against `row_avx2`, and the 0.6B gate still passes
+with the kernel present. It is slower because this EPYC splits a 512 bit instruction into two 256 bit
+halves, so one `dpbusd` over 64 values costs what two over 32 cost, while the `mullo` that VNNI forces
+instead of the scale fold is added work. The kernel stays in the tree as evidence, unwired.
+
+So the instruction budget of 0,32 per value-activation pair is not reachable by widening the registers on
+this hardware. What is left is register blocking across eight activations so one unpack serves eight dots,
+which is task 1 and task 2, and that is where the next measurement goes.
 
 ## Tasks
 

@@ -477,7 +477,7 @@ pub fn gemv(p: &PackedQ4KV2, act: &ActQ8K) -> Vec<f32> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
+pub unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     let bpr = p.blocks_per_row();
     row_ptrs(
         p.qs.as_ptr().add(r * bpr * 128),
@@ -925,6 +925,88 @@ pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
     acts.iter().map(|a| gemv(p, a)).collect()
 }
 
+// ---------------------------------------------------------------------------
+// 512 bit dot: one instruction covers 64 values, which is what makes VNNI pay.
+//
+// The 256 bit version folds the Q4_K block scale into the integers with `maddubs` then `madd`, two
+// instructions for 32 values. The VNNI instruction folds nothing, so each 64 value group needs its own
+// `mullo` by the two scales that group spans, and the four chunks then accumulate into one 16 lane
+// register: 8 instructions per 64 values against 11 or 12, and the scale multiply happens once per
+// group instead of once per lane.
+//
+// Measured on the box these numbers come from: correct to 3,4e-5 relative against `row_avx2`, and
+// **slower**, 20,1 ms against 16,6 ms for the same eight activations over a 41,9 MB matrix, 0,83x on
+// three passes. This EPYC executes a 512 bit instruction as two 256 bit halves (Zen 4 double pumps),
+// so one `dpbusd` over 64 values costs the same as two over 32, and the extra scale multiply that VNNI
+// forces is pure addition. It is kept as evidence and is not wired into any hot path: see
+// `crates/llm-core/src/bin/vnni512.rs` for the run.
+//
+// Reference for every claim here is `row_scalar`: sub block `g` reads the nibble of chunk `g / 2` at
+// `qs[c * 32 + i]`, low nibble for even `g`, high for odd, paired with activation byte `g * 32 + i`.
+// ---------------------------------------------------------------------------
+
+/// Whether this CPU can run `row_vnni512`. One probe, cached, because the model asks per row.
+pub fn has_vnni512() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn row_vnni512_inner(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
+    use std::arch::x86_64::*;
+    let bpr = p.blocks_per_row();
+    let mut acc = 0f32;
+    let nib = _mm256_set1_epi8(0x0f);
+    for b in 0..bpr {
+        let bi = r * bpr + b;
+        let qp = bi * 128;
+        let mut iacc = _mm512_setzero_si512();
+        for c in 0..4 {
+            let raw = _mm256_loadu_si256(p.qs.as_ptr().add(qp + c * 32) as *const __m256i);
+            let lo = _mm256_and_si256(raw, nib);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), nib);
+            // [sub 2c | sub 2c + 1], matching the sub major activation layout.
+            let w = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            let a = _mm512_loadu_si512(act.q.as_ptr().add(b * 256 + c * 64) as *const __m512i);
+            let prod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, a);
+            let s_lo = *p.sc.get_unchecked(bi * 8 + c * 2) as i32;
+            let s_hi = *p.sc.get_unchecked(bi * 8 + c * 2 + 1) as i32;
+            let scale = _mm512_set_epi32(
+                s_hi, s_hi, s_hi, s_hi, s_hi, s_hi, s_hi, s_hi, s_lo, s_lo, s_lo, s_lo, s_lo, s_lo,
+                s_lo, s_lo,
+            );
+            iacc = _mm512_add_epi32(iacc, _mm512_mullo_epi32(prod, scale));
+        }
+        let sum = _mm512_reduce_add_epi32(iacc);
+        let factor = *p.d.get_unchecked(bi) * act.d[b];
+        let mut mins = 0i32;
+        for g in 0..8 {
+            mins += *p.mn.get_unchecked(bi * 8 + g) as i32 * act.bsum[b * 8 + g];
+        }
+        acc += factor * sum as f32 - *p.dmin.get_unchecked(bi) * act.d[b] * mins as f32;
+    }
+    acc
+}
+
+/// `row_vnni512_inner` where the CPU supports it, `row_avx2` everywhere else.
+///
+/// # Safety
+/// As `row_raw`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn row_vnni512(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
+    if has_vnni512() {
+        row_vnni512_inner(p, r, act)
+    } else {
+        row_avx2(p, r, act)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,5 +1239,52 @@ mod tests {
             assert_eq!(s, k.bsum[b]);
         }
         assert!(k.d[0] > 0.0);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod vnni512_tests {
+    use super::*;
+    use crate::quant::quantize;
+
+    fn weights(rows: usize, cols: usize) -> PackedQ4KV2 {
+        let mut w = vec![0u8; rows * cols.div_ceil(QK_K) * Q4_K_SIZE];
+        for (i, b) in w.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+        }
+        pack(&w, rows, cols)
+    }
+
+    fn acts(n: usize) -> ActQ8K {
+        let x: Vec<f32> = (0..n * QK_K)
+            .map(|i| ((i as f32) * 0.013).sin() * 3.0 + ((i % 11) as f32) * 0.2)
+            .collect();
+        let mut out = ActQ8K::default();
+        for b in 0..n {
+            let k = requantize(&quantize(&x[b * QK_K..(b + 1) * QK_K]));
+            out.q.extend_from_slice(&k.q);
+            out.d.push(k.d[0]);
+            out.bsum.extend_from_slice(&k.bsum[..8]);
+        }
+        out
+    }
+
+    #[test]
+    fn vnni512_matches_the_row_path() {
+        if !has_vnni512() {
+            eprintln!("no avx512vnni on this CPU, skipping");
+            return;
+        }
+        let p = weights(17, 512);
+        let act = acts(2);
+        for r in 0..17 {
+            let want = row_scalar(&p, r, &act);
+            let got = unsafe { row_vnni512(&p, r, &act) };
+            let tol = 1e-4 * want.abs().max(1.0);
+            assert!(
+                (got - want).abs() <= tol,
+                "row {r}: vnni512 {got} against scalar {want}"
+            );
+        }
     }
 }
