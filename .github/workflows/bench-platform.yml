@@ -25,7 +25,7 @@ jobs:
           toolchain: "1.99.0"
       - uses: Swatinem/rust-cache@v2
       - name: build
-        run: cargo build --release --locked --bin llm-prefill
+        run: cargo build --release --locked --bin llm-prefill --bin llm-gen
       - name: what this machine is
         run: |
           uname -m
@@ -41,5 +41,12 @@ jobs:
         run: LLM_RS_THREADS=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
       - name: prefill, three workers
         run: LLM_RS_THREADS=3 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
+      # Prefill is one axis; serving is another. A token generated reads every weight once, so
+      # decode bytes per second says whether the machine is reading weights as fast as it can, and
+      # that is the number to compare across platforms, not the tok/s alone.
+      - name: decode, one worker
+        run: LLM_RS_THREADS=1 ./target/release/llm-gen /tmp/m.gguf "The quick brown fox jumps over the lazy dog" 64
+      - name: decode, three workers
+        run: LLM_RS_THREADS=3 ./target/release/llm-gen /tmp/m.gguf "The quick brown fox jumps over the lazy dog" 64
       - name: the level this build reports
         run: cargo run -q --release --example level
