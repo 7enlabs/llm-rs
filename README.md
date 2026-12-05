@@ -146,6 +146,33 @@ VM it is slower, 25.7 down to 12.3 tok/s, because there are only two real cores 
 each matmul is small enough that channel round trips cost more than the split saves.
 The pool is kept for machines with real cores; it is off by default.
 
+## DRAM traffic, counted
+
+Wall time cannot prove a claim about bytes moved from DRAM, and a logical counter
+in the kernel only proves what the code asked for. `scripts/dram_bytes.sh` reads
+the CPU's own counter instead (AMD Zen `ls_any_fills_from_sys.dram_io_all`, one
+64 byte line per fill, encoding resolved from the running kernel). When a machine
+cannot count DRAM it prints `DRAM_COUNTER=none` and exits 1, so a run that could
+not measure can never be quoted as if it had.
+
+Self check, 400 MB working set read three times (1200 MB requested):
+`DRAM_MB` lands near 700, not near zero and not near 1200, which is what partial
+cache reuse looks like.
+
+First real use, prefill of 54 tokens, Qwen3-0.6B Q4_K_M, five interleaved pairs of
+one-token and eight-token passes (medians, range in brackets):
+
+| Pass | DRAM | Prefill |
+|---|---:|---:|
+| 1 token | 445.2 MB (403.0 to 473.2) | 57.3 tok/s (42.3 to 69.2) |
+| 8 tokens | 483.5 MB (439.5 to 546.0) | 57.2 tok/s (37.0 to 74.3) |
+
+Grouping eight tokens per pass does not cut DRAM traffic here, it adds 8.6%, and
+prefill speed does not move outside the noise. The weights are small enough that
+most of what a pass needs is already in cache, so the bytes saved by not re-reading
+them are bytes the memory system was not charging for. Any future change that
+claims to save DRAM bytes gets measured this way before it is believed.
+
 
 ## Measured on the test PC
 
