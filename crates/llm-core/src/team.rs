@@ -56,6 +56,11 @@ static PARK: Park = Park {
 /// Workers started so far, so a team of three is only built once per process.
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 
+/// One dispatch at a time. The slot is shared by the whole process, so two callers would otherwise
+/// overwrite each other's context pointer. A server that prefills two models at once waits here,
+/// which is the price of one team per process; the wait is the pass, not a phase.
+static DISPATCH: Mutex<()> = Mutex::new(());
+
 /// How long a worker spins before it parks. Sized for the gap between two bands of one layer.
 const SPIN_LIMIT: usize = 20_000;
 
@@ -113,6 +118,7 @@ pub fn run(threads: usize, bands: usize, ctx: *mut u8, f: Band) -> bool {
     if threads == 0 {
         return false;
     }
+    let _one_at_a_time = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     BAND.store(f as usize, Ordering::Relaxed);
     let have = STARTED.load(Ordering::Acquire);
     for index in have..threads {
