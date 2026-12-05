@@ -224,8 +224,9 @@ pub unsafe fn row_ptr(w: *const u8, aq: *const i8, ad: *const f32, bpr: usize) -
         let blk = std::slice::from_raw_parts(w.add(b * BLOCK_BYTES), BLOCK_BYTES);
         let vals = dequantise_block(blk);
         let d = *ad.add(b);
-        for i in 0..QK_K {
-            sum += vals[i] * (*aq.add(b * QK_K + i) as f32) * d;
+        let act_block = unsafe { std::slice::from_raw_parts(aq.add(b * QK_K), QK_K) };
+        for (v, q) in vals.iter().zip(act_block) {
+            sum += *v * (*q as f32) * d;
         }
     }
     sum
@@ -256,16 +257,16 @@ pub fn gemv(t: &PackedQ5K, act: &crate::q4k_v2::ActQ8K) -> Vec<f32> {
 pub fn row_ref(t: &PackedQ5K, act: &[f32]) -> Vec<f32> {
     assert!(act.len() >= t.cols, "activation shorter than a row");
     let mut out = vec![0f32; t.rows];
-    for r in 0..t.rows {
+    for (r, o) in out.iter_mut().enumerate() {
         let mut sum = 0f32;
         for b in 0..t.blocks_per_row() {
             let vals = dequantise_block(t.block(r, b));
             let at = b * QK_K;
-            for i in 0..QK_K {
-                sum += vals[i] * act[at + i];
+            for (v, a) in vals.iter().zip(&act[at..at + QK_K]) {
+                sum += *v * *a;
             }
         }
-        out[r] = sum;
+        *o = sum;
     }
     out
 }

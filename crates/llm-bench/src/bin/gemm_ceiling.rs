@@ -56,9 +56,9 @@ fn main() {
         eprintln!("usage: gemm_ceiling <model.gguf> <tensor> [tokens]");
         std::process::exit(2);
     }
-    let g = Gguf::open(&args[1]).unwrap();
+    let g = Gguf::open(&args[1]).expect("model opens");
     let t = g.tensor(&args[2]).expect("tensor").clone();
-    let raw = g.read_tensor(&args[1], &t.name).unwrap();
+    let raw = g.read_tensor(&args[1], &t.name).expect("tensor reads");
     let w = dequant(t.type_id, &raw).expect("dequantizable");
     let n = t.dims[0] as usize;
     let cols = t.dims[1] as usize;

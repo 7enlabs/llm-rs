@@ -22,9 +22,9 @@ fn main() {
         eprintln!("usage: gemm_real <model.gguf> <tensor> [tokens] [threads]");
         std::process::exit(2);
     }
-    let g = Gguf::open(&args[1]).unwrap();
+    let g = Gguf::open(&args[1]).expect("model opens");
     let t = g.tensor(&args[2]).expect("tensor").clone();
-    let raw = g.read_tensor(&args[1], &t.name).unwrap();
+    let raw = g.read_tensor(&args[1], &t.name).expect("tensor reads");
     let rows = t.dims[1] as usize;
     let cols = t.dims[0] as usize;
     let w = llm_core::dequant::dequant(t.type_id, &raw).expect("dequantizable");

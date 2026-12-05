@@ -41,6 +41,10 @@ enum Kind {
         asum: *const i32,
     },
     /// Q5_K blocks, 174 bytes per 256 values, one pointer and the block count in `bpr`.
+    ///
+    /// Nothing submits this job yet: the model calls `q5k` directly, so the arm is here for the
+    /// pool API to stay complete rather than because a caller exists.
+    #[allow(dead_code)]
     Q5K {
         w: *const u8,
     },
@@ -164,6 +168,8 @@ pub fn take_wait_nanos() -> u64 {
 /// when the `Vec` does, so the pointers the jobs hold stay valid while it waits here.
 struct Parked {
     group: u8,
+    /// Held only so the pointers the jobs carry stay valid while the batch waits.
+    #[allow(dead_code)]
     /// The activations the jobs read. They used to be borrowed from the caller's frame, which was
     /// safe only while the call could not return before the matmul finished. A dispatch that returns
     /// at once must own them.
@@ -689,13 +695,16 @@ impl Pool {
         self.set_group(saved);
         match got {
             Some((out, rows, n, group)) => {
-                self.parking.lock().unwrap().push(Parked {
-                    group,
-                    acts: owned,
-                    out,
-                    rows,
-                    n,
-                });
+                self.parking
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Parked {
+                        group,
+                        acts: owned,
+                        out,
+                        rows,
+                        n,
+                    });
                 true
             }
             None => false,
@@ -705,7 +714,7 @@ impl Pool {
     /// Wait for `group` and take back everything parked in it, in dispatch order.
     pub fn gemm_batch_end(&self, group: u8) -> Vec<Vec<f32>> {
         self.wait_group(group);
-        let mut parked = self.parking.lock().unwrap();
+        let mut parked = self.parking.lock().unwrap_or_else(|e| e.into_inner());
         let mut taken = Vec::new();
         let mut keep = Vec::with_capacity(parked.len());
         for p in parked.drain(..) {
@@ -995,194 +1004,9 @@ impl Drop for Pool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dequant::{Q4_K_SIZE, Q8_0_SIZE};
-    use crate::packed::pack_q8_0;
-    use crate::q4k::{gemv_q4k, pack_q4_k};
-    use crate::quant::quantize;
+#[path = "pool_tests.rs"]
+mod tests;
 
-    fn weights(rows: usize, cols: usize) -> Vec<u8> {
-        let mut w = vec![0u8; rows * (cols / 32) * Q8_0_SIZE];
-        for blk in 0..rows * (cols / 32) {
-            let off = blk * Q8_0_SIZE;
-            w[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
-            for j in 0..32 {
-                w[off + 2 + j] = ((blk * 13 + j * 7) % 251) as i8 as u8;
-            }
-        }
-        w
-    }
-
-    #[test]
-    fn a_panicking_worker_is_reported_not_awaited() {
-        // Before the poison flag, `finish` spun on `pending` and a panicking kernel hung the
-        // caller with no message. Run the call on its own thread: if it hangs, this test fails
-        // on the timeout instead of hanging the suite.
-        let rows = 300;
-        let cols = 128;
-        let w = weights(rows, cols);
-        let p = std::sync::Arc::new(pack_q8_0(&w, rows, cols));
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
-        let act = quantize(&x);
-        let pool = std::sync::Arc::new(Pool::new(2));
-        pool.panic_on_next_job();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let p2 = std::sync::Arc::clone(&p);
-        let pool2 = std::sync::Arc::clone(&pool);
-        let act2 = act.clone();
-        std::thread::spawn(move || {
-            let r =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool2.gemv(&p2, &act2)));
-            let _ = tx.send(r.is_err());
-        });
-        let panicked = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(v) => v,
-            Err(_) => panic!("the caller hung instead of being told the worker died"),
-        };
-        assert!(
-            panicked,
-            "an injected kernel panic must surface to the caller"
-        );
-    }
-
-    #[test]
-    fn a_pool_that_refused_once_keeps_refusing() {
-        // The batch that panicked had jobs after the one that panicked, and those never ran while
-        // `pending` still counted them. So the pool may not serve the next caller as if nothing
-        // happened: it fails stop, and it has to say so promptly rather than hang.
-        let rows = 300;
-        let cols = 128;
-        let w = weights(rows, cols);
-        let p = std::sync::Arc::new(pack_q8_0(&w, rows, cols));
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
-        let act = quantize(&x);
-        let pool = std::sync::Arc::new(Pool::new(2));
-        pool.panic_on_next_job();
-
-        let call = |pool: std::sync::Arc<Pool>,
-                    p: std::sync::Arc<crate::packed::PackedQ8>,
-                    act: crate::quant::ActQ8| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.gemv(&p, &act)));
-                let _ = tx.send(r.is_err());
-            });
-            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                Ok(v) => v,
-                Err(_) => panic!("the caller hung instead of being told the pool had stopped"),
-            }
-        };
-
-        assert!(
-            call(
-                std::sync::Arc::clone(&pool),
-                std::sync::Arc::clone(&p),
-                act.clone()
-            ),
-            "the injected panic must reach the caller"
-        );
-        assert!(
-            call(
-                std::sync::Arc::clone(&pool),
-                std::sync::Arc::clone(&p),
-                act.clone()
-            ),
-            "a later call must be refused too, not served from a batch that half ran"
-        );
-    }
-
-    #[test]
-    fn pool_matches_single_thread() {
-        let rows = 300;
-        let cols = 128;
-        let w = weights(rows, cols);
-        let p = pack_q8_0(&w, rows, cols);
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
-        let act = quantize(&x);
-        let one = crate::packed::gemv_fast(&p, &act);
-        let pool = Pool::new(2);
-        let two = pool.gemv(&p, &act);
-        assert_eq!(one.len(), two.len());
-        for i in 0..rows {
-            assert!(
-                (one[i] - two[i]).abs() < 1e-4,
-                "row {i}: {} vs {}",
-                one[i],
-                two[i]
-            );
-        }
-    }
-
-    /// The parallel path is the default one now, so it has to be checked against the
-    /// single threaded kernel, not only against itself.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn pool_matches_single_thread_q4k_v2() {
-        let rows = 200;
-        let cols = 512;
-        let bpr = cols / 256;
-        let mut raw = Vec::with_capacity(rows * bpr * Q4_K_SIZE);
-        for i in 0..rows * bpr {
-            let mut b = vec![0u8; Q4_K_SIZE];
-            b[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
-            b[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
-            for (j, slot) in b.iter_mut().enumerate().skip(4) {
-                *slot = ((i * 23 + j * 11) % 256) as u8;
-            }
-            raw.extend(b);
-        }
-        let p = crate::q4k_v2::pack(&raw, rows, cols);
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).cos()).collect();
-        let act = quantize(&x);
-        let one = crate::q4k_v2::gemv(&p, act.wide());
-        let pool = Pool::new(2);
-        let two = pool.gemv_mat(&Mat::Q4KV2(p), &act);
-        for i in 0..rows {
-            assert!(
-                (one[i] - two[i]).abs() < 1e-4,
-                "row {i}: {} vs {}",
-                one[i],
-                two[i]
-            );
-        }
-    }
-
-    #[test]
-    fn pool_matches_single_thread_q4k() {
-        let rows = 200;
-        let cols = 512;
-        let bpr = cols / 256;
-        let mut raw = Vec::with_capacity(rows * bpr * Q4_K_SIZE);
-        for i in 0..rows * bpr {
-            let mut b = vec![0u8; Q4_K_SIZE];
-            b[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
-            b[2..4].copy_from_slice(&0x1800u16.to_le_bytes());
-            for (j, slot) in b.iter_mut().enumerate().skip(4) {
-                *slot = ((i * 31 + j * 17) % 256) as u8;
-            }
-            raw.extend(b);
-        }
-        let p = pack_q4_k(&raw, rows, cols);
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).cos()).collect();
-        let act = quantize(&x);
-        let one = gemv_q4k(&p, &act);
-        let pool = Pool::new(2);
-        let two = pool.gemv_mat(&Mat::Q4K(p), &act);
-        for i in 0..rows {
-            assert!(
-                (one[i] - two[i]).abs() < 1e-4,
-                "row {i}: {} vs {}",
-                one[i],
-                two[i]
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 #[cfg(test)]
 mod tests_workers;
 
@@ -1191,203 +1015,8 @@ mod tests_extra;
 
 // These drive the integer job kinds, which only exist where the AVX-512 kernel does.
 #[cfg(all(test, target_arch = "x86_64"))]
-mod group_tests {
-    use super::*;
-    use crate::quant::quantize;
-
-    fn weights(rows: usize, cols: usize) -> Vec<f32> {
-        (0..rows * cols)
-            .map(|i| ((i as f32) * 0.0011).sin())
-            .collect()
-    }
-
-    /// A dispatch sent to group 1 is waited on by `wait_group(1)` and produces the same numbers as a
-    /// single thread. This is the plumbing the two chunk pipeline needs; the speed it buys is a
-    /// separate claim that only a prompt pass can make.
-    #[test]
-    fn a_group_waits_for_its_own_jobs() {
-        let rows = 32;
-        let cols = 256;
-        let w = weights(rows, cols);
-        let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(&w, rows, cols));
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.05).cos()).collect();
-        let act = quantize(&x);
-        let pool = Pool::new(2);
-
-        let want = pool.gemv_mat(&mat, &act);
-        pool.set_group(1);
-        let got = pool.gemv_mat(&mat, &act);
-        pool.wait_group(1);
-        pool.set_group(0);
-
-        assert_eq!(want.len(), got.len());
-        for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-6,
-                "row {i}: group one said {b} and the default group said {a}"
-            );
-        }
-    }
-
-    /// Two four-wide batches can be in flight at once and both come back with the numbers a blocking
-    /// call produces. This is the shape the two chunk pipeline needs: dispatch into one group, do
-    /// work for the other, then collect.
-    #[test]
-    fn two_batches_can_be_in_flight() {
-        let rows = 256;
-        let cols = 256;
-        let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
-            &(0..rows * cols)
-                .map(|i| ((i as f32) * 0.0007).sin())
-                .collect::<Vec<f32>>(),
-            rows,
-            cols,
-        ));
-        let pool = Pool::new(2);
-        let a1: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.01).sin()).collect();
-        let a2: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.02).cos()).collect();
-        let acts: Vec<crate::q4k_v2::ActQ8K> = [a1, a2]
-            .iter()
-            .map(|v| crate::q4k_v2::requantize(&quantize(v)))
-            .collect();
-
-        let want = pool.gemm_batch(&mat, &acts).expect("single batch");
-        assert!(pool.gemm_batch_begin(1, &mat, &acts));
-        assert!(pool.gemm_batch_begin(0, &mat, &acts));
-        let first = pool.gemm_batch_end(0);
-        let second = pool.gemm_batch_end(1);
-        assert_eq!(first.len(), want.len());
-        assert_eq!(second.len(), want.len());
-        for (i, (a, b)) in want
-            .iter()
-            .zip(first.iter())
-            .chain(want.iter().zip(second.iter()))
-            .enumerate()
-        {
-            for (j, (x, y)) in a.iter().zip(b.iter()).enumerate() {
-                assert!(
-                    (x - y).abs() < 1e-6,
-                    "row {i} col {j}: blocking {x} against pipelined {y}"
-                );
-            }
-        }
-    }
-
-    /// The shape the pipeline actually uses: 1024 rows, four activations per dispatch, three mats.
-    #[test]
-    fn the_pipeline_shape_comes_back_whole() {
-        let rows = 1024;
-        let cols = 1024;
-        let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
-            &(0..rows * cols)
-                .map(|i| ((i as f32) * 0.00013).sin())
-                .collect::<Vec<f32>>(),
-            rows,
-            cols,
-        ));
-        let pool = Pool::new(3);
-        let acts: Vec<crate::q4k_v2::ActQ8K> = (0..4)
-            .map(|b| {
-                let v: Vec<f32> = (0..cols).map(|i| ((i + b) as f32 * 0.01).sin()).collect();
-                crate::q4k_v2::requantize(&quantize(&v))
-            })
-            .collect();
-
-        let want = pool.gemm_batch(&mat, &acts).expect("blocking batch");
-        for sub in acts.chunks(4) {
-            assert!(pool.gemm_batch_begin(0, &mat, sub));
-        }
-        let got = pool.gemm_batch_end(0);
-        assert_eq!(got.len(), want.len(), "rows came back");
-        for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
-            let d = a
-                .iter()
-                .zip(b.iter())
-                .map(|(x, y)| (x - y).abs())
-                .fold(0f32, f32::max);
-            assert!(
-                d < 0.5,
-                "row {i}: {d} apart, first {:.6} against {:.6}",
-                a[0],
-                b[0]
-            );
-        }
-    }
-
-    /// The pipeline pushes three mats times sixteen sub groups into one wait before collecting any.
-    #[test]
-    fn many_batches_in_one_group_all_arrive() {
-        let rows = 1024;
-        let cols = 1024;
-        let mk = |seed: f32| {
-            crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(
-                &(0..rows * cols)
-                    .map(|i| ((i as f32) * 0.00013 + seed).sin())
-                    .collect::<Vec<f32>>(),
-                rows,
-                cols,
-            ))
-        };
-        let mats = [mk(0.0), mk(1.0), mk(2.0)];
-        let acts: Vec<crate::q4k_v2::ActQ8K> = (0..64)
-            .map(|b| {
-                let v: Vec<f32> = (0..cols).map(|i| ((i + b) as f32 * 0.01).sin()).collect();
-                crate::q4k_v2::requantize(&quantize(&v))
-            })
-            .collect();
-        let pool = Pool::new(3);
-        let want: Vec<Vec<Vec<f32>>> = mats
-            .iter()
-            .map(|m| {
-                acts.chunks(4)
-                    .flat_map(|sub| pool.gemm_batch(m, sub).unwrap())
-                    .collect()
-            })
-            .collect();
-        for m in mats.iter() {
-            for sub in acts.chunks(4) {
-                assert!(pool.gemm_batch_begin(0, m, sub));
-            }
-        }
-        // Allocate and touch memory before collecting: a dispatch that returned at once used to keep
-        // pointers into the caller's activations, which this would have overwritten.
-        let mut churn: Vec<f32> = vec![7.0; 1 << 20];
-        for v in churn.iter_mut() {
-            *v = v.sin();
-        }
-        let got = pool.gemm_batch_end(0);
-        assert!(churn[0] > -2.0);
-        assert_eq!(got.len(), 3 * 64, "every row came back");
-        for (mi, w) in want.iter().enumerate() {
-            for (i, a) in w.iter().enumerate() {
-                let b = &got[mi * 64 + i];
-                let d = a
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(x, y)| (x - y).abs())
-                    .fold(0f32, f32::max);
-                assert!(d < 0.5, "mat {mi} token {i}: {d} apart");
-            }
-        }
-    }
-
-    #[test]
-    fn the_default_group_is_zero_and_a_group_index_is_clamped() {
-        let pool = Pool::new(1);
-        pool.set_group(9);
-        let rows = 32;
-        let cols = 256;
-        let mat =
-            crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(&weights(rows, cols), rows, cols));
-        let act = quantize(&[0.5f32; 256]);
-        // Clamped into range, so this dispatch still completes and can be waited on.
-        let _ = pool.gemv_mat(&mat, &act);
-        pool.set_group((GROUPS - 1) as u8);
-        pool.wait_group((GROUPS - 1) as u8);
-        pool.set_group(0);
-        pool.wait_group(0);
-    }
-}
+#[path = "pool_group_tests.rs"]
+mod group_tests;
 
 #[cfg(test)]
 mod thread_tests {

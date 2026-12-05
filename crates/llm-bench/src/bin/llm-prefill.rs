@@ -16,7 +16,7 @@ use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
 fn median(v: &mut [f64]) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = v.len();
     if n % 2 == 1 {
         v[n / 2]

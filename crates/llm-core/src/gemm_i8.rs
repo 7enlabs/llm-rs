@@ -256,11 +256,11 @@ unsafe fn tile(
             wide[q] = _mm512_fnmadd_ps(_mm512_mul_ps(dminv, _mm512_set1_ps(ad)), m, wide[q]);
         }
     }
-    for q in 0..ROWS {
+    for (q, w) in wide.iter().enumerate().take(ROWS) {
         let mut buf = [0f32; COLS];
-        _mm512_storeu_ps(buf.as_mut_ptr(), wide[q]);
-        for j in 0..COLS {
-            *out.add(q * stride + j0 + j) = buf[j];
+        _mm512_storeu_ps(buf.as_mut_ptr(), *w);
+        for (j, v) in buf.iter().enumerate() {
+            *out.add(q * stride + j0 + j) = *v;
         }
     }
 }
@@ -448,21 +448,15 @@ struct Many<'a>(&'a [(&'a Repacked, *mut f32, usize)]);
 unsafe impl Send for Many<'_> {}
 unsafe impl Sync for Many<'_> {}
 
+#[derive(Clone, Copy)]
 struct Views<'a>(&'a [ActView]);
 unsafe impl Send for Views<'_> {}
 unsafe impl Sync for Views<'_> {}
-impl Clone for Views<'_> {
-    fn clone(&self) -> Self {
-        Self(self.0)
-    }
-}
-impl Copy for Views<'_> {}
 
 /// Every token row against every output row, split across threads by output rows.
 ///
 /// # Safety
 /// Same contract as [`matmul`].
-
 /// Several matrices in one set of workers.
 ///
 /// `q`, `k` and `v` are three matrices over the same activations, and `gate` and `up` likewise. One
@@ -503,6 +497,9 @@ pub unsafe fn matmul_many_threaded(
     });
 }
 
+/// # Safety
+/// `out` must hold `rep.rows()` floats, and every `ActView` in `acts` must stay alive and unmoved
+/// until this returns.
 pub unsafe fn matmul_threaded(
     rep: &Repacked,
     acts: &[ActView],

@@ -47,8 +47,8 @@ unsafe fn tile_8x16(
         acc[7] = _mm512_dpbusd_epi32(acc[7], w, a7);
     }
     let mut out = [0i32; 128];
-    for q in 0..8 {
-        std::arch::x86_64::_mm512_storeu_si512(out.as_mut_ptr().add(q * 16) as *mut _, acc[q]);
+    for (q, a) in acc.iter().enumerate() {
+        std::arch::x86_64::_mm512_storeu_si512(out.as_mut_ptr().add(q * 16) as *mut _, *a);
     }
     out
 }

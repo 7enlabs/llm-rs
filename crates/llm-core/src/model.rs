@@ -2382,14 +2382,14 @@ impl Model {
                          act: &mut Vec<ActQ8>,
                          wide: &mut Vec<crate::q4k_v2::ActQ8K>| {
             wide.clear();
-            for b in 0..pad {
+            (0..pad).for_each(|b| {
                 let lo = b.min(n - 1) * rows;
                 let a = &xs[lo..lo + rows];
                 wide.push(crate::q4k_v2::quantize_k(a));
                 if need_act8 {
                     act[b] = quantize(a);
                 }
-            }
+            });
         };
 
         let mut x = vec![0f32; n * embd];
@@ -2453,8 +2453,9 @@ impl Model {
                                 }
                                 let hi = (lo + slice).min(pad);
                                 sc.spawn(move || {
-                                    for b in lo..hi {
-                                        let row = m.gemv(&act[b]);
+                                    for (off, a) in act[lo..hi].iter().enumerate() {
+                                        let b = lo + off;
+                                        let row = m.gemv(a);
                                         unsafe {
                                             std::ptr::copy_nonoverlapping(
                                                 row.as_ptr(),
@@ -2486,7 +2487,10 @@ impl Model {
                         }
                         let band: Vec<(&crate::gemm_i8::Repacked, *mut f32, usize)> = items
                             .iter()
-                            .map(|(m, rep, out)| (rep.unwrap(), out.as_ptr() as *mut f32, m.rows()))
+                            .map(|(m, rep, out)| {
+                                let rep = rep.expect("a layer listed for the batch was repacked");
+                                (rep, out.as_ptr() as *mut f32, m.rows())
+                            })
                             .collect();
                         let t0 = std::time::Instant::now();
                         unsafe {
@@ -2781,8 +2785,12 @@ unsafe fn dot8x2_f16(
 }
 
 /// The weighted sum for two tokens against the same eight cache rows.
+///
+/// Eight arguments on purpose: the body is the register layout, and bundling them into a struct
+/// would move the same values through memory once per call.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn axpy8x2_f16(
     out0: &mut [f32],
     w0: [f32; 8],
