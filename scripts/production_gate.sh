@@ -92,7 +92,7 @@ for t in 1 4; do
     # "how fast was the box before anything started", which is not the load the engine meets.
     # Pairing them in time is what makes the ratio mean something.
     c_now=$(calibrate)
-    got_one=$(LLM_RS_THREADS=$t LLM_RS_POOL=1 "$gen" "$model" "hi" "$tokens" 0 2>/dev/null |
+    got_one=$(LLM_RS_THREADS=$t "$gen" "$model" "hi" "$tokens" 0 2>/dev/null |
       grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)
     runs+=("$got_one")
     if [ -n "$c_now" ] && [ -n "$got_one" ]; then

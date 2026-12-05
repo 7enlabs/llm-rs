@@ -93,17 +93,12 @@ fn main() {
         .unwrap_or(4);
     // Unset means "leave the machine usable"; LLM_RS_THREADS=0 means single thread.
     let threads = llm_core::pool::workers_for(cores, llm_core::config::get().threads);
-    let mut pool = if threads > 1 && llm_core::config::get().pool {
+    let pool = if threads > 1 {
         llm_core::pool::lower_priority();
         Some(Pool::new(threads))
     } else {
         None
     };
-    if pool.is_none() && threads > 1 {
-        // The device line above reports what the core count would allow, not what was built. Say the
-        // truth here so a 3 worker reading is never mistaken for a pool that exists.
-        println!("pool: not built (LLM_RS_POOL=0), the caller runs every matrix itself");
-    }
     if let Some(p) = &pool {
         println!(
             "threads: {} + caller ({} logical cores, {} left for the system)",
@@ -191,15 +186,6 @@ fn main() {
         }
     };
     let prefill_s = t1.elapsed().as_secs_f64();
-
-    // The pool exists for the prompt pass and nothing else. A pool that merely exists costs about
-    // 1,26 s of CPU over 32 decode tokens and drags decode from 53,2 to 17,9 tok/s, even with no
-    // matvec sent to it (spec 010): parked workers the caller will never wake are not free. Drop it
-    // here, before the decode loop, so the prompt keeps whatever parallelism it earns and the
-    // decode loop runs on the caller alone.
-    if pool.is_some() {
-        drop(pool.take());
-    }
 
     // `LLM_RS_DUMP_LOGITS=path` appends the f32 logits of every decoding step, so two builds
     // can be compared token by token instead of by eyeballing the text.

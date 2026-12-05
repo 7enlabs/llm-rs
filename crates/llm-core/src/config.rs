@@ -27,14 +27,6 @@ pub struct Config {
     pub q6k_v2: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
-    /// `LLM_RS_POOL=1`: build a worker pool for the prompt pass.
-    ///
-    /// Off by default because the pool lost both phases on the 4 vCPU box: prompt 45,8 against 106,7
-    /// tok/s, and a pool that merely exists dragged decode from 53,1 to 17,9 until it was dropped
-    /// before the decode loop (spec 010). `LLM_RS_THREADS` still says how many workers to build, but
-    /// it no longer builds them unless this is set, so asking for threads cannot silently cost half
-    /// the speed again.
-    pub pool: bool,
     /// `LLM_RS_POOL_BATCH1=1`: let a one row matvec go through the worker pool.
     ///
     /// Off by default because it measured 2,6x slower than the caller doing the row itself: the pool
@@ -99,7 +91,6 @@ fn read() -> Config {
             Some("all") | Some("1") => Some("all"),
             _ => None,
         },
-        pool: std::env::var("LLM_RS_POOL").ok().as_deref() == Some("1"),
         pool_batch1: std::env::var("LLM_RS_POOL_BATCH1").ok().as_deref() == Some("1"),
         logits_twice: std::env::var("LLM_RS_LOGITS_TWICE").is_ok(),
         mem: std::env::var("LLM_RS_MEM").is_ok(),

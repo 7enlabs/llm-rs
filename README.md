@@ -87,7 +87,6 @@ Read once in `crates/llm-core/src/config.rs`; nowhere else touches the environme
 
 | variable | default | meaning |
 |---|---|---|
-| `LLM_RS_POOL` | 0 | build a worker pool for the prompt pass; 0 means threads are a no-op |
 | `LLM_RS_THREADS` | 1 | worker count; unset and `0` both mean single threaded |
 | `LLM_RS_PORT` | 8088 | port `llm-serve` listens on |
 | `LLM_RS_PREFILL_BATCH` | 32 | tokens pushed through one weight pass; `1` disables batching |
