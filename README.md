@@ -382,9 +382,8 @@ single thread table.
 
 ## Next steps, in order
 
-1. Persistent pool of 2 threads with a short spin then futex, so a call does
-   not create threads. Gate: parallel must beat single threaded, it currently
-   loses.
+1. Done, and it holds: the pool is persistent with a short spin then park, and parallel wins on prefill,
+   1172 ms on one worker against 578 on two and 398 on three for the same 126 token prompt.
 2. Q4_K int8 dot, so Q4_K_M models get the packed path instead of dequant.
    Gate: same GB/s as Q8_0 on the same tensor size.
 3. GEMM for prefill, in the shape llama.cpp actually uses: `ggml_gemm_q4_K_8x8_q8_K`, eight weight
