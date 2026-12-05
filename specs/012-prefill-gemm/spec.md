@@ -134,6 +134,23 @@ lever left on it is more activations per block, which is register pressure, not 
 here rather than coded, because a GEMM written against this premise would be slower and the measurement
 says so first.
 
+## Where the 96 token prompt actually spends its time
+
+The gate prefills 96 tokens against the 0,6B file, 396,7 MB on disk. Eight tokens share one pass over the
+weights, so twelve passes read 4,76 GB. At the measured 440 ms that is **10,8 GB/s, a third of the 32,4 GB/s
+ceiling**, and the 398 ms seen on the quieter box is 12,0 GB/s. So prefill is not bandwidth bound and the
+gap to llama.cpp is not traffic.
+
+`perf record` over the run agrees that nothing dominates: no symbol carries more than 1,5%, and the visible
+work is `prefill_inner` 1,5%, `pool::kernels::run_items` 1,2%, `q4k_v2::row4_raw` 1,2%, `pack_stream` 1,1%,
+with the rest under one percent each and a large kernel side spent in `read` on the model file.
+
+What the profile does name is the shape: prefill reaches the dot through `pool::kernels::run_items`, which
+calls `row4_raw` with a slice of views. Four activations per pass, so eight tokens take two passes over every
+weight block and pay the unpack, which is 48% of a block's instructions, twice. That is the one concrete
+saving left and it is arithmetic, not a new tile: 31,1 / 4 + 26,7 + 6,6 is 0,160 instructions per
+value-activation pair against 0,145 at eight wide, about twelve percent of the dot.
+
 ## Tasks
 
 1. Bench the 8x8 structure on the existing matrix, no engine change (FR-001).

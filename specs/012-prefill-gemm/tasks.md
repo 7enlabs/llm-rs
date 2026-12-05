@@ -8,6 +8,15 @@
 | 4 | Gate prints prefill ms and the 162 ms multiple on one line, run on 0.6B Q4_K_M | FR-004 | done: `T4 against llama.cpp  440 ms (2,72x of the 162 ms reference, not gating)`, gate PASS, worker and effective rate stay in the phase output |
 | 5 | Write the 512-bit Q4_K dot (avx512f + avx512vnni), scale applied once per 64 value group, within 1e-4 relative of the AVX2 path, and bench it | FR-005 | measured: correct to 3,4e-5, and **0,83x slower** (20,1 ms against 16,6 ms, three passes). Zen 4 double pumps 512 bit, so the width buys nothing and the forced scale multiply is added cost. Kept unwired as evidence |
 
+## What is left, and its size
+
+Prefill runs at 440 ms for 96 tokens, 10,8 GB/s against a 32,4 GB/s ceiling, so traffic is not the problem
+and no symbol in the profile exceeds 1,5%. The dot is reached through `pool::kernels::run_items` and
+`row4_raw`, four activations per pass: eight tokens cost two passes and two unpacks per weight block.
+Summing the measured stage counts, four wide costs 0,160 instructions per value-activation pair and eight
+wide costs 0,145, so an eight view `row8_raw` in the pool is worth about 12% of dot instructions. It is the
+only change in this spec with a number behind it that has not been made yet.
+
 ## Why the 512-bit path did not become a path
 
 Correctness first: 3,4e-5 relative against `row_avx2`, checked over 4096 rows and eight activations. Speed
