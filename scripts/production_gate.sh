@@ -258,9 +258,9 @@ EOF
 )
 t7rc=$?
 if [ "$t7rc" -eq 0 ]; then
-  note "T7 logits against an f32 output matrix" "$t7"
+  pass "T7 logits against an f32 output matrix" "$t7"
 else
-  note "T7 logits against an f32 output matrix" "$t7 (bar: every prompt agrees, median under 3e-2)"
+  fail "T7 logits against an f32 output matrix" "$t7 (bar: every prompt agrees, median under 3e-2)"
 fi
 rm -rf "$lg"
 
