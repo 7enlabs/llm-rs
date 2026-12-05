@@ -133,6 +133,12 @@ fn main() {
             q = llm_core::model::SPLIT_US[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
             a = llm_core::model::SPLIT_US[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
         );
+        if llm_core::config::get().phase {
+            // One report per pass, and the counters start clean, so the line describes this pass
+            // rather than everything since the process started.
+            println!("pass {i} {}", llm_core::model::phase::dump());
+            llm_core::model::phase::reset();
+        }
     }
     let mut sorted = ms.clone();
     let med = median(&mut sorted);
