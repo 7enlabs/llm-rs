@@ -171,12 +171,16 @@ the gate measures latency. Reverted, and the twenty percent of cycles is the pri
 
 ## Tasks
 
-1. Bench the 8x8 structure on the existing matrix, no engine change (FR-001).
+1. Bench the 8x8 structure on the existing matrix, no engine change (FR-001). Done, refuted in
+   "Task 1 and 2 measured first".
 2. Write the Q4_K 8x8 GEMM with an AVX2 body and a VNNI body, unit tested against the row path
-   (FR-002).
-3. Rework stage dispatch to one job per stage with two groups in flight (FR-003).
+   (FR-002). Not built: the instruction count put the whole gain at 10 ms of 430, and the 8x8 body
+   would have had to reproduce the row path's logits bit for bit to stay admissible.
+3. Rework stage dispatch to one job per stage with two groups in flight (FR-003). Done, refuted in
+   "Park the caller instead of yielding it": 477 and 528 ms against 400 and 403, so the piped path
+   stays behind `LLM_RS_PIPE` and off.
 4. Extend `scripts/production_gate.sh` with prefill ms, the 162 ms multiple and blocked time, and run
-   it on the 0.6B Q4_K_M model (FR-004).
+   it on the 0.6B Q4_K_M model (FR-004). Done; `T4` prints all three on one line.
 
 ## Sources
 
@@ -232,14 +236,41 @@ closure profile carries as one lump.
 | 2.77% | `core::hash` |
 | 2.59% | `_copy_to_iter` |
 
-`row_avx2` is the single activation row: per block it unpacks 128 bytes into eight scaled groups and spends
-them on one dot. That is where 42% of the prefill goes, and it is not the dot, which is one instruction per
-group: it is the unpack that has exactly one consumer.
+Before the batch landed, `row_avx2` was the single activation row: per block it unpacks 128 bytes into eight
+scaled groups and spends them on one dot. That was 42% of the prefill, and it was not the dot, which is one
+instruction per group: it was the unpack that had exactly one consumer.
 
-The batched body already exists, `row4_avx2`, and it unpacks once for four activations. Nothing calls it in
-the model: the pool sends one activation per job (`pool.rs` `n: 1`, and `row_best` takes one activation), and
-`gemm4` is a probe binary. So the eight wide dot really has no one to serve, and the cheaper change is the
-other direction: four tokens per job, so the unpack is shared four ways instead of once.
+## Update 2026-12-06: the four token job landed, and the batch size is not a lever
 
-Rough ceiling: half of `row_avx2` is the unpack, three of four activations then ride free, so about 15% of
-the prefill, against 3.6% for the wider dot that the same batches would have allowed.
+The batched body is called now. `6efd10d` made the pool carry four activations per job, `edef282` put two
+batches in flight, `63c763e` turned the Q6 four-activation path off until it was fixed, `598529b` fixed it,
+and `ca983f0` widens the chunk once per block. `mm_batch` splits activations into fours and `gemm_batch` runs
+`q4k_v2::row4_raw`. `perf record` on one 99 token prefill, single thread, no longer has `row_avx2` in the top:
+
+| self | symbol |
+|---:|---|
+| 28.3% | `Pool::new` worker loop |
+| 23.0% | `q4k_v2::row4_raw` |
+| 10.2% | `q6k_v2::row_ptrs` |
+| 4.1% | `Pool::wait_group` |
+| 3.1% | `_copy_to_iter` |
+| 1.1% | `core::hash` |
+
+The dot went from 42% of the pass to 23%, and the largest single self time is now the worker loop idling,
+not arithmetic. The 15% estimate did not hold: the commit that landed the change measured 570 to 550 ms on
+the 96 token prompt, about 3.5%. The unpack was not on the critical path the way the row profile suggested;
+it runs behind the memory reads that the same batch does not remove.
+
+Two more levers measured on 2026-12-06, both flat, so neither is built:
+
+- Batch size: 144 tokens, 4 threads, `LLM_RS_PREFILL_BATCH` of 8, 16, 32, 64 and 96 gave medians 0.52,
+  0.48, 0.50, 0.50 and 0.50 s over five runs each, spread 0.42 to 0.98 s. Every difference sits inside the
+  noise of a shared four vCPU box. The default stays 32, and `plan_prefill` (choosing the chunk from a memory
+  budget) has nothing to buy.
+- The integer pass: `LLM_RS_I8=1` prefill measures 0.96 to 0.97 s against 0.49 s for the Q4_K path, stable
+  to 1% across five runs, so twice as slow. It stays off by default.
+
+At the default, the same 144 token prompt takes a median 0.50 s end to end (about 288 prompt tok/s), with
+`mm_batch` taking 525 of 653 ms in a slow run. What is left is dispatch and memory, not the kernel and not
+the batch: a next pass should attack the 28% worker loop and the caller's rest time, on a quiet box, or it
+will only measure noise.
