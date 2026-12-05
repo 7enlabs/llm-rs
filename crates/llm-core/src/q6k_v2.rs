@@ -181,6 +181,111 @@ pub unsafe fn row_raw(
     acc
 }
 
+/// One row on aarch64 through the dot product instruction, when the CPU has it.
+///
+/// `row_raw`'s arithmetic, chunk for chunk. A chunk is the 16 values that share one scale, so the
+/// scale stays outside the dot: `vdotq_s32` accumulates the products, and the sum is multiplied by
+/// the scale once. That is exact because the scale is constant inside the chunk, and the four
+/// chunk sums per group are added in the same order as the scalar loop.
+///
+/// # Safety
+/// Same buffers as `row_raw`, and the CPU must have `dotprod`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn row_neon(
+    ql: *const u8,
+    qh: *const u8,
+    si: *const i8,
+    d: *const f32,
+    bpr: usize,
+    aq: *const i8,
+    ad: *const f32,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let low = vdupq_n_u8(0x0f);
+    let three = vdupq_n_u8(3);
+    let bias = vdupq_n_s8(32);
+    let mut acc = 0f32;
+    for b in 0..bpr {
+        let mut dot = 0i32;
+        for n in 0..2usize {
+            for is in 0..2usize {
+                let l = n * 64 + is * 16;
+                let h = n * 32 + is * 16;
+                let b0 = vld1q_u8(ql.add(b * 128 + l));
+                let b1 = vld1q_u8(ql.add(b * 128 + l + 32));
+                let hv = vld1q_u8(qh.add(b * 64 + h));
+                // Same packing as the scalar loop: two bits of qh are the top two of each value.
+                let q1 = vsubq_s8(
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vandq_u8(b0, low),
+                        vshlq_n_u8(vandq_u8(hv, three), 4),
+                    )),
+                    bias,
+                );
+                let q2 = vsubq_s8(
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vandq_u8(b1, low),
+                        vshlq_n_u8(vandq_u8(vshrq_n_u8(hv, 2), three), 4),
+                    )),
+                    bias,
+                );
+                let q3 = vsubq_s8(
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(b0, 4),
+                        vshlq_n_u8(vandq_u8(vshrq_n_u8(hv, 4), three), 4),
+                    )),
+                    bias,
+                );
+                let q4 = vsubq_s8(
+                    vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(b1, 4),
+                        vshlq_n_u8(vandq_u8(vshrq_n_u8(hv, 6), three), 4),
+                    )),
+                    bias,
+                );
+                let a0 = b * 256 + n * 128 + is * 16;
+                let zero = vdupq_n_s32(0);
+                let d1 = vaddvq_s32(vdotq_s32(zero, q1, vld1q_s8(aq.add(a0))));
+                let d2 = vaddvq_s32(vdotq_s32(zero, q2, vld1q_s8(aq.add(a0 + 32))));
+                let d3 = vaddvq_s32(vdotq_s32(zero, q3, vld1q_s8(aq.add(a0 + 64))));
+                let d4 = vaddvq_s32(vdotq_s32(zero, q4, vld1q_s8(aq.add(a0 + 96))));
+                let base = b * 16 + n * 8 + is;
+                dot += d1 * *si.add(base) as i32;
+                dot += d2 * *si.add(base + 2) as i32;
+                dot += d3 * *si.add(base + 4) as i32;
+                dot += d4 * *si.add(base + 6) as i32;
+            }
+        }
+        acc += *d.add(b) * *ad.add(b) * dot as f32;
+    }
+    acc
+}
+
+/// `row_raw`, or the dot product kernel where one exists. See `q4k_v2::row_best`.
+///
+/// # Safety
+/// As `row_raw`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn row_best(
+    ql: *const u8,
+    qh: *const u8,
+    si: *const i8,
+    d: *const f32,
+    bpr: usize,
+    aq: *const i8,
+    ad: *const f32,
+) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::q4k_v2::has_neon_dot() {
+            return row_neon(ql, qh, si, d, bpr, aq, ad);
+        }
+    }
+    row_raw(ql, qh, si, d, bpr, aq, ad)
+}
+
 /// Four activations through one pass over the weights.
 ///
 /// Prefill used to call `gemv` four times per batch, streaming the same Q6_K weights four times,
@@ -246,6 +351,27 @@ pub fn gemv(p: &PackedQ6KV2, act: &ActQ8K) -> Vec<f32> {
             return out;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let bpr = p.blocks_per_row();
+        let (wq, wd) = (act.q.as_ptr(), act.d.as_ptr());
+        for (r, slot) in out.iter_mut().enumerate() {
+            // SAFETY: the row is inside the packed buffers, the activation covers cols.
+            *slot = unsafe {
+                row_best(
+                    p.ql.as_ptr().add(r * bpr * 128),
+                    p.qh.as_ptr().add(r * bpr * 64),
+                    p.si.as_ptr().add(r * bpr * 16),
+                    p.d.as_ptr().add(r * bpr),
+                    bpr,
+                    wq,
+                    wd,
+                )
+            };
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
     for (r, slot) in out.iter_mut().enumerate() {
         *slot = row_scalar(p, r, act);
     }
@@ -427,6 +553,55 @@ unsafe fn row_avx2(p: &PackedQ6KV2, r: usize, act: &ActQ8K) -> f32 {
     let q = _mm_hadd_ps(q, q);
     let q = _mm_hadd_ps(q, q);
     _mm_cvtss_f32(q)
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_tests {
+    use super::*;
+
+    /// The dot product kernel against the scalar loop, bit for bit, on the same bytes.
+    #[test]
+    fn neon_matches_scalar_row_for_row() {
+        if !crate::q4k_v2::has_neon_dot() {
+            eprintln!("skipped: this CPU has no dotprod");
+            return;
+        }
+        let (rows, cols) = (8, 512);
+        let bpr = cols / QK_K;
+        let mut raw = Vec::new();
+        for i in 0..rows * bpr {
+            let mut b = vec![0u8; Q6_K_SIZE];
+            for (j, slot) in b.iter_mut().enumerate().take(192) {
+                *slot = ((i * 37 + j * 7) % 256) as u8;
+            }
+            for j in 0..16 {
+                b[192 + j] = ((i * 5 + j * 3) % 41) as i64 as u8 - 20i64 as u8;
+            }
+            b[208..210].copy_from_slice(&0x2000u16.to_le_bytes());
+            raw.extend(b);
+        }
+        let p = pack(&raw, rows, cols);
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let a8 = crate::quant::quantize(&x);
+        let act = a8.wide();
+        let (wq, wd) = (act.q.as_ptr(), act.d.as_ptr());
+        for r in 0..rows {
+            let want = row_scalar(&p, r, &act);
+            // SAFETY: the row is inside the packed buffers, the activation covers cols.
+            let got = unsafe {
+                row_best(
+                    p.ql.as_ptr().add(r * bpr * 128),
+                    p.qh.as_ptr().add(r * bpr * 64),
+                    p.si.as_ptr().add(r * bpr * 16),
+                    p.d.as_ptr().add(r * bpr),
+                    bpr,
+                    wq,
+                    wd,
+                )
+            };
+            assert_eq!(want.to_bits(), got.to_bits(), "row {r}: {want} vs {got}");
+        }
+    }
 }
 
 #[cfg(test)]
