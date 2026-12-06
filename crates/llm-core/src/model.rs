@@ -849,15 +849,15 @@ fn f16_to_f32_scalar(h: u16) -> f32 {
         if man == 0 {
             sign
         } else {
-            // subnormal: scale up by 2^14 and re-read
-            let mut e = -1i32;
-            let mut m = man;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                e -= 1;
+            // Subnormal: the value is man * 2^-24. Building the exponent by shifting the
+            // mantissa was wrong: 0x0001 came back as 16.0 and 0x00fc as 4032.0, which is how a
+            // cache holding a small key turned into NaN downstream.
+            let v = (man as f32) * (1.0 / 16_777_216.0);
+            if sign != 0 {
+                (-v).to_bits()
+            } else {
+                v.to_bits()
             }
-            let e = (e + 15 + 127) as u32;
-            sign | (e << 23) | ((m & 0x3ff) << 13)
         }
     } else if exp == 31 {
         sign | 0x7f80_0000 | (man << 13)
@@ -4526,5 +4526,29 @@ unsafe fn axpy8_f16_avx512(
             out[i] += wt * f16_to_f32_scalar(v[(base + lane) * stride + i]);
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod f16_tests {
+    use super::*;
+
+    /// Subnormals are where this went wrong: 0x0001 read back as 16.0 and 0x00fc as 4032.0, so a
+    /// cache row holding a small key came back thousands of times too large and poisoned the
+    /// accumulation.
+    #[test]
+    fn half_round_trip_keeps_small_values_small() {
+        for v in [
+            0.0f32, 1.0, -1.0, 0.001, 123.456, -0.0, 3.0e-8, 1.5e-5, 65504.0,
+        ] {
+            let back = f16_to_f32_scalar(f32_to_f16(v));
+            assert!(
+                // A subnormal has a spacing of 6e-8, so the tolerance carries that floor.
+                (back - v).abs() <= v.abs() * 1e-2 + 6.1e-8,
+                "{v} came back as {back}"
+            );
+        }
+        assert_eq!(f16_to_f32_scalar(0x0001), 5.9604645e-8);
+        assert!((f16_to_f32_scalar(0x00fc) - 1.5e-5).abs() < 1e-7);
     }
 }
