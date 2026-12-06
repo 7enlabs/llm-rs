@@ -32,6 +32,10 @@ fn bytes_to_unicode() -> [char; 256] {
 }
 
 pub struct Tokenizer {
+    /// SentencePiece-style vocabulary: a space is U+2581 and an unknown byte is `<0xXX>`.
+    spm: bool,
+    /// BOS in front of a prompt, as `tokenizer.ggml.add_bos_token` asks (true for SentencePiece).
+    add_bos: bool,
     /// id -> token string
     pub id_to_token: Vec<String>,
     /// token string -> id
@@ -75,6 +79,11 @@ impl Tokenizer {
                 }
             }
         }
+        let spm = matches!(g.kv.get("tokenizer.ggml.model"), Some(Value::Str(s)) if s == "llama" || s == "spm");
+        let add_bos = match g.kv.get("tokenizer.ggml.add_bos_token") {
+            Some(Value::Bool(b)) => *b,
+            _ => spm,
+        };
         let byte_enc = bytes_to_unicode();
         let mut byte_dec = HashMap::with_capacity(256);
         for (b, c) in byte_enc.iter().enumerate() {
@@ -87,6 +96,8 @@ impl Tokenizer {
             }
         };
         Some(Tokenizer {
+            spm,
+            add_bos,
             id_to_token,
             token_to_id,
             ranks,
@@ -182,11 +193,25 @@ impl Tokenizer {
     }
 
     fn bpe(&self, chunk: &str) -> Vec<u32> {
-        // bytes -> printable chars -> symbols
-        let mut syms: Vec<String> = Vec::new();
-        for b in chunk.as_bytes() {
-            syms.push(self.byte_enc[*b as usize].to_string());
-        }
+        // Two vocabularies, two symbol alphabets.
+        let mut syms: Vec<String> = if self.spm {
+            chunk
+                .chars()
+                .map(|c| {
+                    if c == ' ' {
+                        "\u{2581}".to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect()
+        } else {
+            chunk
+                .as_bytes()
+                .iter()
+                .map(|b| self.byte_enc[*b as usize].to_string())
+                .collect()
+        };
         if syms.is_empty() {
             return Vec::new();
         }
@@ -210,9 +235,38 @@ impl Tokenizer {
                 break;
             }
         }
-        syms.iter()
-            .map(|s| self.token_to_id.get(s).copied().unwrap_or(0))
-            .collect()
+        let mut out = Vec::with_capacity(syms.len());
+        for s in &syms {
+            match self.token_to_id.get(s) {
+                Some(id) => out.push(*id),
+                None if self.spm => out.extend(self.byte_fallback(s)),
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    /// The `<0xXX>` tokens a SentencePiece vocabulary carries for bytes no merge produced.
+    fn byte_fallback(&self, piece: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for b in piece.as_bytes() {
+            if let Some(id) = self.token_to_id.get(&format!("<0x{b:02X}>")) {
+                out.push(*id);
+            }
+        }
+        if out.is_empty() {
+            out.push(0);
+        }
+        out
+    }
+
+    /// Encode a prompt the way the file asks; `encode` stays a plain tokenizer for round trips.
+    pub fn encode_prompt(&self, text: &str) -> Vec<u32> {
+        let mut ids = self.encode(text);
+        if self.add_bos && ids.first() != Some(&self.bos) {
+            ids.insert(0, self.bos);
+        }
+        ids
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -223,11 +277,19 @@ impl Tokenizer {
         out
     }
 
-    pub fn decode_token(&self, id: u32) -> String {
+    fn token_bytes(&self, id: u32) -> Vec<u8> {
         let tok = match self.id_to_token.get(id as usize) {
             Some(t) => t,
-            None => return String::new(),
+            None => return Vec::new(),
         };
+        if self.spm {
+            if let Some(hex) = tok.strip_prefix("<0x").and_then(|r| r.strip_suffix('>')) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    return vec![b];
+                }
+            }
+            return tok.replace('\u{2581}', " ").into_bytes();
+        }
         let mut bytes = Vec::with_capacity(tok.len());
         for c in tok.chars() {
             match self.byte_dec.get(&c) {
@@ -238,15 +300,20 @@ impl Tokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 
+    pub fn decode_token(&self, id: u32) -> String {
+        String::from_utf8_lossy(&self.token_bytes(id)).into_owned()
+    }
+
+    /// Bytes first, then UTF-8: a SentencePiece file stores one token per byte.
     pub fn decode(&self, ids: &[u32]) -> String {
-        let mut s = String::new();
+        let mut bytes = Vec::new();
         for id in ids {
-            s.push_str(&self.decode_token(*id));
+            bytes.extend_from_slice(&self.token_bytes(*id));
         }
-        s
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub fn n_merges(&self) -> usize {
@@ -266,6 +333,56 @@ mod tests {
             assert!(seen.insert(*c), "duplicate {c}");
         }
         assert_eq!(seen.len(), 256);
+    }
+
+    fn spm_vocab() -> Tokenizer {
+        let byte_enc = bytes_to_unicode();
+        let mut byte_dec = HashMap::new();
+        for (b, c) in byte_enc.iter().enumerate() {
+            byte_dec.insert(*c, b as u8);
+        }
+        let id_to_token: Vec<String> = [
+            "<unk>", "\u{2581}", "h", "e", "l", "o", "<0x41>", "<0xE2>", "<0x82>", "<0xAC>",
+        ]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+        let mut token_to_id = HashMap::new();
+        for (i, t) in id_to_token.iter().enumerate() {
+            token_to_id.insert(t.clone(), i as u32);
+        }
+        Tokenizer {
+            spm: true,
+            add_bos: true,
+            id_to_token,
+            token_to_id,
+            ranks: HashMap::new(),
+            merges: Vec::new(),
+            byte_enc,
+            byte_dec,
+            eos: 0,
+            bos: 0,
+        }
+    }
+
+    /// A SentencePiece file stores a space as U+2581, not as the printable byte table, and an
+    /// unknown byte as `<0xXX>`. Before this the encoder fed `▁` nowhere and the decoder printed
+    /// `▁` literally, which is what a Llama file looked like: `hthej,▁ I,▁ Io`.
+    #[test]
+    fn a_sentencepiece_space_is_u2581_and_bytes_fall_back() {
+        let t = spm_vocab();
+        assert_eq!(t.bpe(" hello"), vec![1, 2, 3, 4, 4, 5]);
+        assert_eq!(t.decode(&[1, 2, 3, 4, 4, 5]), " hello");
+        assert_eq!(t.decode(&[6]), "A");
+        // Three one byte tokens, one three byte character: the bytes are joined before UTF-8.
+        assert_eq!(t.decode(&[7, 8, 9]), "\u{20AC}");
+    }
+
+    #[test]
+    fn a_prompt_gets_its_bos_when_the_file_asks() {
+        let t = spm_vocab();
+        assert_eq!(t.encode_prompt("hello").first(), Some(&0));
+        assert_eq!(t.encode("hello").first(), Some(&2));
     }
 
     #[test]

@@ -27,6 +27,11 @@ pub struct Config {
     pub n_ffn: usize,
     pub eps: f32,
     pub rope_base: f32,
+    /// A Llama GGUF is converted with q and k permuted so the rotation pairs adjacent values;
+    /// the half split layout is what Qwen and GPT-NeoX files carry. Both rotate by the same angle
+    /// per pair, only the pairing differs, so a wrong choice matches at position 0 and diverges
+    /// from position 1 on.
+    pub rope_interleaved: bool,
     pub vocab: usize,
     pub ctx: usize,
 }
@@ -517,9 +522,11 @@ impl Mat {
 pub struct Layer {
     pub attn_norm: Vec<f32>,
     pub wq: Mat,
-    pub q_norm: Vec<f32>,
+    /// Per-head QK norm, as Qwen3 has it. Llama, Mistral and Qwen2 do not, so this is optional:
+    /// a missing tensor means the model simply has no norm there, not that the file is broken.
+    pub q_norm: Option<Vec<f32>>,
     pub wk: Mat,
-    pub k_norm: Vec<f32>,
+    pub k_norm: Option<Vec<f32>>,
     pub wv: Mat,
     pub wo: Mat,
     pub ffn_norm: Vec<f32>,
@@ -542,6 +549,9 @@ type TokenChunk<'a> = (
 pub struct Model {
     pub cfg: Config,
     pub tok_embd: Mat,
+    /// Separate lm_head when the file carries `output.weight`. Llama and many Qwen2 files do;
+    /// Qwen3 ties it to `token_embd`, which is the fallback.
+    pub output: Option<Mat>,
     pub layers: Vec<Layer>,
     pub out_norm: Vec<f32>,
 }
@@ -1284,26 +1294,48 @@ pub fn rope_table(pos: usize, dim: usize, base: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// Rotate a head with a table from [`rope_table`].
+/// Rotate a head with a table from [`rope_table`], half split layout.
 pub fn rope_with(v: &mut [f32], table: &[(f32, f32)]) {
+    rope_with_style(v, table, false);
+}
+
+/// Rotate a head with a table, choosing the pairing.
+///
+/// `interleaved` pairs adjacent values `(2i, 2i + 1)`, the layout a Llama GGUF carries after
+/// conversion; the default pairs `(i, i + half)`. Same angle per pair either way, so a wrong
+/// choice is invisible on the first token (theta = 0) and wrong from the second.
+pub fn rope_with_style(v: &mut [f32], table: &[(f32, f32)], interleaved: bool) {
     let half = v.len() / 2;
     for (i, (s, c)) in table.iter().enumerate().take(half) {
-        let a = v[i];
-        let b = v[i + half];
-        v[i] = a * c - b * s;
-        v[i + half] = a * s + b * c;
+        let (lo, hi) = if interleaved {
+            (2 * i, 2 * i + 1)
+        } else {
+            (i, i + half)
+        };
+        let (a, b) = (v[lo], v[hi]);
+        v[lo] = a * c - b * s;
+        v[hi] = a * s + b * c;
     }
 }
 
 pub fn rope(v: &mut [f32], pos: usize, base: f32) {
-    let half = v.len() / 2;
+    rope_style(v, pos, base, false);
+}
+
+pub fn rope_style(v: &mut [f32], pos: usize, base: f32, interleaved: bool) {
+    let dim = v.len();
+    let half = dim / 2;
     for i in 0..half {
-        let theta = (pos as f32) / base.powf((2 * i) as f32 / v.len() as f32);
+        let theta = (pos as f32) / base.powf((2 * i) as f32 / dim as f32);
         let (s, c) = theta.sin_cos();
-        let a = v[i];
-        let b = v[i + half];
-        v[i] = a * c - b * s;
-        v[i + half] = a * s + b * c;
+        let (lo, hi) = if interleaved {
+            (2 * i, 2 * i + 1)
+        } else {
+            (i, i + half)
+        };
+        let (a, b) = (v[lo], v[hi]);
+        v[lo] = a * c - b * s;
+        v[hi] = a * s + b * c;
     }
 }
 
@@ -1432,15 +1464,27 @@ impl Model {
             Some(Value::F(f)) => *f as f32,
             _ => 10_000.0,
         };
+        let n_embd = get_u(&p("embedding_length"))? as usize;
+        let n_head = get_u(&p("attention.head_count"))? as usize;
+        // Llama records `key_length`; older files leave it out and mean `embedding / head_count`.
+        let head_dim = match get_u(&p("attention.key_length")) {
+            Ok(v) => v as usize,
+            Err(_) if n_head > 0 => n_embd / n_head,
+            Err(e) => return Err(e),
+        };
+        // A file with no `head_count_kv` is plain multi head attention, not a broken file.
+        let n_head_kv = get_u(&p("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
+        let rope_interleaved = arch == "llama";
         let cfg = Config {
             n_layer: get_u(&p("block_count"))? as usize,
-            n_head: get_u(&p("attention.head_count"))? as usize,
-            n_head_kv: get_u(&p("attention.head_count_kv"))? as usize,
-            head_dim: get_u(&p("attention.key_length"))? as usize,
-            n_embd: get_u(&p("embedding_length"))? as usize,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_embd,
             n_ffn: get_u(&p("feed_forward_length"))? as usize,
             eps,
             rope_base,
+            rope_interleaved,
             vocab: g
                 .tensor("token_embd.weight")
                 .map(|t| t.rows() as usize)
@@ -1589,38 +1633,36 @@ impl Model {
             }
         }
 
-        let mut take_mat = |n: &str| -> io::Result<Mat> {
-            mats.remove(n)
+        fn take<T>(map: &mut HashMap<String, T>, n: &str) -> io::Result<T> {
+            map.remove(n)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
-        };
-        let mut take_f32 = |n: &str| -> io::Result<Vec<f32>> {
-            f32s.remove(n)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
-        };
+        }
 
-        let tok_embd = take_mat("token_embd.weight")?;
-        let out_norm = take_f32("output_norm.weight")?;
+        let tok_embd = take(&mut mats, "token_embd.weight")?;
+        let output = mats.remove("output.weight");
+        let out_norm = take(&mut f32s, "output_norm.weight")?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let b = |s: &str| format!("blk.{i}.{s}");
             layers.push(Layer {
-                attn_norm: take_f32(&b("attn_norm.weight"))?,
-                wq: take_mat(&b("attn_q.weight"))?,
-                q_norm: take_f32(&b("attn_q_norm.weight"))?,
-                wk: take_mat(&b("attn_k.weight"))?,
-                k_norm: take_f32(&b("attn_k_norm.weight"))?,
-                wv: take_mat(&b("attn_v.weight"))?,
-                wo: take_mat(&b("attn_output.weight"))?,
-                ffn_norm: take_f32(&b("ffn_norm.weight"))?,
-                gate: take_mat(&b("ffn_gate.weight"))?,
-                up: take_mat(&b("ffn_up.weight"))?,
-                down: take_mat(&b("ffn_down.weight"))?,
+                attn_norm: take(&mut f32s, &b("attn_norm.weight"))?,
+                wq: take(&mut mats, &b("attn_q.weight"))?,
+                q_norm: f32s.remove(&b("attn_q_norm.weight")),
+                wk: take(&mut mats, &b("attn_k.weight"))?,
+                k_norm: f32s.remove(&b("attn_k_norm.weight")),
+                wv: take(&mut mats, &b("attn_v.weight"))?,
+                wo: take(&mut mats, &b("attn_output.weight"))?,
+                ffn_norm: take(&mut f32s, &b("ffn_norm.weight"))?,
+                gate: take(&mut mats, &b("ffn_gate.weight"))?,
+                up: take(&mut mats, &b("ffn_up.weight"))?,
+                down: take(&mut mats, &b("ffn_down.weight"))?,
             });
         }
 
         Ok(Model {
             cfg,
             tok_embd,
+            output,
             layers,
             out_norm,
         })
@@ -1712,16 +1754,20 @@ impl Model {
             for hh in 0..c.n_head {
                 let s = hh * c.head_dim;
                 let head = &mut q[s..s + c.head_dim];
-                rmsnorm_into(head, &layer.q_norm, c.eps, &mut head_buf);
-                head.copy_from_slice(&head_buf);
-                rope(head, pos, c.rope_base);
+                if let Some(n) = &layer.q_norm {
+                    rmsnorm_into(head, n, c.eps, &mut head_buf);
+                    head.copy_from_slice(&head_buf);
+                }
+                rope_style(head, pos, c.rope_base, c.rope_interleaved);
             }
             for hh in 0..c.n_head_kv {
                 let s = hh * c.head_dim;
                 let head = &mut k[s..s + c.head_dim];
-                rmsnorm_into(head, &layer.k_norm, c.eps, &mut head_buf);
-                head.copy_from_slice(&head_buf);
-                rope(head, pos, c.rope_base);
+                if let Some(n) = &layer.k_norm {
+                    rmsnorm_into(head, n, c.eps, &mut head_buf);
+                    head.copy_from_slice(&head_buf);
+                }
+                rope_style(head, pos, c.rope_base, c.rope_interleaved);
             }
 
             // append to cache
@@ -1820,10 +1866,10 @@ impl Model {
         };
         if twice {
             let t0 = std::time::Instant::now();
-            let first = mm(&self.tok_embd, &last, pool);
+            let first = mm(self.lm(), &last, pool);
             let first_ms = t0.elapsed().as_secs_f64() * 1e3;
             let t1 = std::time::Instant::now();
-            let second = mm(&self.tok_embd, &last, pool);
+            let second = mm(self.lm(), &last, pool);
             let second_ms = t1.elapsed().as_secs_f64() * 1e3;
             if phase::enabled() {
                 eprintln!("logits pass 1 {first_ms:.2} ms, pass 2 {second_ms:.2} ms");
@@ -1831,8 +1877,15 @@ impl Model {
             std::hint::black_box(&first);
             second
         } else {
-            mm(&self.tok_embd, &last, pool)
+            mm(self.lm(), &last, pool)
         }
+    }
+
+    /// The matrix the logits come from: a separate `output.weight` when the file has one, and the
+    /// tied embedding otherwise.
+    #[inline]
+    pub fn lm(&self) -> &Mat {
+        self.output.as_ref().unwrap_or(&self.tok_embd)
     }
 
     /// One matmul with the phase accounting forward_pooled does, callable from any method.
@@ -2065,13 +2118,17 @@ impl Model {
                     let kk = &mut st.ks[b];
                     for hh in 0..c.n_head {
                         let sl = hh * pc.hd..(hh + 1) * pc.hd;
-                        rmsnorm_in_place(&mut q[sl.clone()], &layer.q_norm, c.eps);
-                        rope_with(&mut q[sl], &pc.rope[pos - pc.start]);
+                        if let Some(n) = &layer.q_norm {
+                            rmsnorm_in_place(&mut q[sl.clone()], n, c.eps);
+                        }
+                        rope_with_style(&mut q[sl], &pc.rope[pos - pc.start], c.rope_interleaved);
                     }
                     for hh in 0..c.n_head_kv {
                         let sl = hh * pc.hd..(hh + 1) * pc.hd;
-                        rmsnorm_in_place(&mut kk[sl.clone()], &layer.k_norm, c.eps);
-                        rope_with(&mut kk[sl], &pc.rope[pos - pc.start]);
+                        if let Some(n) = &layer.k_norm {
+                            rmsnorm_in_place(&mut kk[sl.clone()], n, c.eps);
+                        }
+                        rope_with_style(&mut kk[sl], &pc.rope[pos - pc.start], c.rope_interleaved);
                     }
                     let base = li * pc.kv.ctx * pc.kv_dim + pos * pc.kv_dim;
                     store_f16(&mut pc.kv.k[base..base + pc.kv_dim], kk);
@@ -2209,7 +2266,7 @@ impl Model {
                 self.pipe_finish(&mut b, stages - 1, pool, 1, &mut pc);
                 if cursor + n1 + n2 == tokens.len() {
                     let xf = rmsnorm(&b.x[b.n - 1], &self.out_norm, c.eps);
-                    logits = self.mm1(&self.tok_embd, &quantize(&xf), Some(pool));
+                    logits = self.mm1(self.lm(), &quantize(&xf), Some(pool));
                 }
                 cursor += n1 + n2;
             } else {
@@ -2220,7 +2277,7 @@ impl Model {
                 self.pipe_finish(&mut a, stages - 1, pool, 0, &mut pc);
                 if cursor + n1 == tokens.len() {
                     let xf = rmsnorm(&a.x[a.n - 1], &self.out_norm, c.eps);
-                    logits = self.mm1(&self.tok_embd, &quantize(&xf), Some(pool));
+                    logits = self.mm1(self.lm(), &quantize(&xf), Some(pool));
                 }
                 cursor += n1;
             }
@@ -2305,8 +2362,10 @@ impl Model {
                         let s = hh * hd;
                         let head = &mut q[s..s + hd];
                         let t_rp = phase::enabled().then(std::time::Instant::now);
-                        rmsnorm_in_place(head, &layer.q_norm, c.eps);
-                        rope_with(head, &rope_tables[cursor + b]);
+                        if let Some(n) = &layer.q_norm {
+                            rmsnorm_in_place(head, n, c.eps);
+                        }
+                        rope_with_style(head, &rope_tables[cursor + b], c.rope_interleaved);
                         if let Some(t) = t_rp {
                             phase::add(&phase::ROPE, t.elapsed().as_nanos());
                         }
@@ -2315,8 +2374,10 @@ impl Model {
                         let s = hh * hd;
                         let head = &mut k[s..s + hd];
                         let t_rp = phase::enabled().then(std::time::Instant::now);
-                        rmsnorm_in_place(head, &layer.k_norm, c.eps);
-                        rope_with(head, &rope_tables[cursor + b]);
+                        if let Some(n) = &layer.k_norm {
+                            rmsnorm_in_place(head, n, c.eps);
+                        }
+                        rope_with_style(head, &rope_tables[cursor + b], c.rope_interleaved);
                         if let Some(t) = t_rp {
                             phase::add(&phase::ROPE, t.elapsed().as_nanos());
                         }
@@ -2437,7 +2498,7 @@ impl Model {
 
             if cursor + n == tokens.len() {
                 let xf = rmsnorm(&x[n - 1], &self.out_norm, c.eps);
-                logits = self.mm1(&self.tok_embd, &quantize(&xf), pool);
+                logits = self.mm1(self.lm(), &quantize(&xf), pool);
             }
             cursor += n;
         }
@@ -2572,6 +2633,48 @@ mod tests {
             "fits exactly"
         );
         assert!(Model::check_prompt_fits(1, 0, 4096).is_ok(), "one token");
+    }
+
+    /// The two layouts rotate by the same angle per pair, so they agree at position 0 and differ
+    /// everywhere else. That is why a wrong choice looks correct on a single token prompt: the
+    /// Llama files were rotated with the half split layout for a day and matched on one token.
+    #[test]
+    fn the_two_rope_layouts_agree_only_at_zero() {
+        let v: Vec<f32> = (0..8).map(|i| i as f32 + 1.0).collect();
+        let mut neox = v.clone();
+        rope_style(&mut neox, 0, 10_000.0, false);
+        let mut interleaved = v.clone();
+        rope_style(&mut interleaved, 0, 10_000.0, true);
+        for (a, b) in neox.iter().zip(&interleaved) {
+            assert!((a - b).abs() < 1e-6, "position zero must be the identity");
+        }
+        for (a, b) in neox.iter().zip(&v) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        let mut neox = v.clone();
+        rope_style(&mut neox, 1, 10_000.0, false);
+        let mut interleaved = v.clone();
+        rope_style(&mut interleaved, 1, 10_000.0, true);
+        assert!(
+            neox.iter()
+                .zip(&interleaved)
+                .any(|(a, b)| (a - b).abs() > 1e-3),
+            "from position one the layouts must differ"
+        );
+
+        // The interleaved form rotates adjacent values.
+        let mut want = v.clone();
+        for i in 0..4usize {
+            let theta = 1.0f32 / 10_000f32.powf((2 * i) as f32 / 8.0);
+            let (s, c) = theta.sin_cos();
+            let (x, y) = (v[2 * i], v[2 * i + 1]);
+            want[2 * i] = x * c - y * s;
+            want[2 * i + 1] = x * s + y * c;
+        }
+        for (a, b) in interleaved.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
     }
 
     #[test]
@@ -3022,14 +3125,18 @@ impl Model {
                             for hh in 0..c.n_head {
                                 let sl = b * qr + hh * c.head_dim;
                                 let qh = &mut qj[sl..sl + c.head_dim];
-                                rmsnorm_in_place(qh, &layer.q_norm, c.eps);
-                                rope_with(qh, &tables[tok]);
+                                if let Some(n) = &layer.q_norm {
+                                    rmsnorm_in_place(qh, n, c.eps);
+                                }
+                                rope_with_style(qh, &tables[tok], c.rope_interleaved);
                             }
                             for hh in 0..c.n_head_kv {
                                 let sl = b * kr + hh * c.head_dim;
                                 let kh = &mut kj[sl..sl + c.head_dim];
-                                rmsnorm_in_place(kh, &layer.k_norm, c.eps);
-                                rope_with(kh, &tables[tok]);
+                                if let Some(n) = &layer.k_norm {
+                                    rmsnorm_in_place(kh, n, c.eps);
+                                }
+                                rope_with_style(kh, &tables[tok], c.rope_interleaved);
                             }
                             let t2 = if ph {
                                 Some(std::time::Instant::now())
@@ -3264,7 +3371,7 @@ impl Model {
             );
         }
         let last = quantize(&xf);
-        Ok(self.tok_embd.gemv(&last))
+        Ok(self.lm().gemv(&last))
     }
     /// The integer prefill needs AVX-512, which this target does not have. Say so once, plainly,
     /// instead of returning numbers from a kernel that was never compiled.
