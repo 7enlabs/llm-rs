@@ -595,6 +595,35 @@ fn experts(
             format!("{name}: expert dimension does not match expert_count"),
         ));
     }
+    if crate::config::get().expert_stream {
+        // Read each expert's rows from the file when a token uses them: 64 experts of 1408 by 2048
+        // is most of the model, and a token uses 6.
+        let base = g.data_start + info.offset;
+        let per = info
+            .checked_n_elements()
+            .map(|n| n / n_expert as u64)
+            .unwrap_or(0);
+        let row_bytes = if rows == 0 { 0 } else { (per as usize) / rows };
+        if row_bytes == 0 || rows * row_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name}: cannot work out the size of one expert row"),
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        let mut out = Vec::with_capacity(n_expert);
+        for e in 0..n_expert {
+            out.push(Mat::File(std::sync::Arc::new(crate::model::FileMat {
+                file: file.try_clone()?,
+                offset: base + e as u64 * per,
+                row_bytes,
+                rows,
+                cols,
+                kind: info.kind.to_string(),
+            })));
+        }
+        return Ok(out);
+    }
     let raw = g.read_tensor(path, name)?;
     if raw.len() % n_expert != 0 {
         return Err(io::Error::new(
