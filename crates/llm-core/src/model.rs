@@ -33,7 +33,7 @@ pub fn rope_is_interleaved(arch: &str) -> bool {
 pub fn supported_arch(arch: &str) -> bool {
     matches!(
         arch,
-        "qwen3" | "qwen2" | "llama" | "mistral" | "phi2" | "gemma2" | "gemma"
+        "qwen3" | "qwen2" | "llama" | "mistral" | "phi2" | "gemma2" | "gemma" | "deepseek2"
     )
 }
 
@@ -620,6 +620,9 @@ pub struct Model {
     pub phi2: Option<Phi2Arch>,
     /// Present only for a Gemma file, same rule.
     pub gemma: Option<GemmaArch>,
+    /// Present only for a deepseek2 file: its attention is compressed and its FFN is a mixture,
+    /// so it runs its own forward instead of the Llama block.
+    pub ds2: Option<crate::ds2::Ds2>,
 }
 
 #[inline]
@@ -1567,7 +1570,7 @@ impl St {
 
 /// Build a [`Mat`] from the raw bytes of one tensor, choosing the same layout the loader would
 /// have chosen. Used for the rows of a fused matrix that has to be split before packing.
-fn mat_from_raw(
+pub(crate) fn mat_from_raw(
     kind: &str,
     raw: Vec<u8>,
     rows: usize,
@@ -1659,7 +1662,8 @@ impl Model {
         // The Q4_K path works in whole 256 value super blocks: `requantize` refuses anything else,
         // and a model with, say, a hidden size of 896 (Qwen2.5-0.5B) used to reach that assert and
         // abort mid generation. Say it at load, before a token is spent.
-        if !n_embd.is_multiple_of(256) {
+        // deepseek2 runs its own block and never touches the Q4_K super-block path.
+        if arch != "deepseek2" && !n_embd.is_multiple_of(256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1685,6 +1689,22 @@ impl Model {
             ctx: get_u(&p("context_length")).unwrap_or(4096) as usize,
         };
 
+        if arch == "deepseek2" {
+            // Compressed attention and a mixture of experts: a block of its own, with its own
+            // key and value caches, so the Llama fields below stay empty on purpose.
+            let d = crate::ds2::Ds2::load(&g, path, force_raw)?;
+            return Ok(Model {
+                cfg,
+                tok_embd: Mat::F32 { data: Vec::new(), rows: 0, cols: 0 },
+                output: None,
+                layers: Vec::new(),
+                out_norm: Vec::new(),
+                phi2: None,
+                gemma: None,
+                ds2: Some(d),
+            });
+        }
+        let ds2 = None;
         let is_phi2 = arch == "phi2";
         // Gemma 1 and 2 share a block; the second adds two soft caps and a sliding window, both
         // read from the file, so one loader covers both.
@@ -2048,6 +2068,7 @@ impl Model {
             out_norm,
             phi2,
             gemma,
+            ds2,
         })
     }
 
@@ -2069,6 +2090,9 @@ impl Model {
         }
         if let Some(pa) = &self.phi2 {
             return self.forward_phi2(token, pos, kv, pool, pa);
+        }
+        if let Some(d) = &self.ds2 {
+            return d.forward(token, pos, pool);
         }
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
@@ -2715,7 +2739,7 @@ impl Model {
         batch: usize,
     ) -> Result<Vec<f32>, String> {
         let t_all = std::time::Instant::now();
-        if self.phi2.is_some() || self.gemma.is_some() {
+        if self.phi2.is_some() || self.gemma.is_some() || self.ds2.is_some() {
             // The batched prefill paths are written for the Llama block. Phi-2 runs the same
             // single token step per position: correct, and slow only on long prompts.
             let mut logits = Vec::new();
@@ -3374,11 +3398,11 @@ mod tests {
         assert!(!rope_is_interleaved("phi2"));
 
         for arch in [
-            "qwen3", "qwen2", "llama", "mistral", "phi2", "gemma", "gemma2",
+            "qwen3", "qwen2", "llama", "mistral", "phi2", "gemma", "gemma2", "deepseek2",
         ] {
             assert!(super::supported_arch(arch), "{arch}");
         }
-        for arch in ["phi3", "deepseek2", "stablelm", ""] {
+        for arch in ["phi3", "stablelm", ""] {
             assert!(!super::supported_arch(arch), "{arch}");
         }
     }
