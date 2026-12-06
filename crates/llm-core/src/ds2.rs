@@ -603,19 +603,25 @@ fn experts(
             .checked_n_elements()
             .and_then(|n| n.checked_div(n_expert as u64))
             .unwrap_or(0);
-        let row_bytes = (per as usize).checked_div(rows).unwrap_or(0);
+        // A row is `cols` values, and a value is not always a byte: this has to be the on disk
+        // width of one row, which for a quantised type is cols/block_values * block_size.
+        let bs = crate::formats::block_size(info.kind).unwrap_or(0);
+        let bv = crate::formats::block_values(info.kind).max(1);
+        let row_bytes = (cols / bv) * bs;
+        // The step between two experts is in bytes too, not in values.
+        let per_bytes = (per as usize / bv) * bs;
         if row_bytes == 0 || rows * row_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{name}: cannot work out the size of one expert row"),
             ));
         }
-        let file = std::fs::File::open(path)?;
+        let file = std::sync::Arc::new(std::fs::File::open(path)?);
         let mut out = Vec::with_capacity(n_expert);
         for e in 0..n_expert {
             out.push(Mat::File(std::sync::Arc::new(crate::model::FileMat {
-                file: file.try_clone()?,
-                offset: base + e as u64 * per,
+                file: std::sync::Arc::clone(&file),
+                offset: base + (e * per_bytes) as u64,
                 row_bytes,
                 rows,
                 cols,

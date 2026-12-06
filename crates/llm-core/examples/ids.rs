@@ -27,7 +27,10 @@ fn main() {
     }
     let m = llm_core::model::Model::load(&path, false).expect("model loads");
     let kv_dim = m.cfg.n_head_kv * m.cfg.head_dim;
-    let mut kv = llm_core::model::KvCache::new(m.cfg.n_layer, m.cfg.ctx, kv_dim);
+    // A deepseek2 file runs its own cache, so the Llama one would only be a reservation: with a
+    // 163840 context it asked for 27 GB and the allocation aborted the process.
+    let ctx = if m.ds2.is_some() { 8 } else { m.cfg.ctx };
+    let mut kv = llm_core::model::KvCache::new(m.cfg.n_layer, ctx, kv_dim);
     let logits = m.prefill(&ids, &mut kv, None, 32).expect("prefill");
     let mut idx: Vec<usize> = (0..logits.len()).collect();
     idx.sort_by(|x, y| {
