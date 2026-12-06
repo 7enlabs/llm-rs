@@ -505,11 +505,7 @@ impl Ds2 {
                         *s = e;
                         denom += e;
                     }
-                    if std::env::var("LLM_RS_ATTN_STATS").ok().as_deref() == Some("1")
-                        && li == 0
-                        && hh == 0
-                        && pos + 1 == 6
-                    {
+                    if crate::config::get().attn_stats && li == 0 && hh == 0 && pos + 1 == 6 {
                         // Saturation check: if these scores are tens apart the softmax has already
                         // picked one key, and no weight side hypothesis can explain a logit gap.
                         let lo = scores.iter().cloned().fold(f32::INFINITY, f32::min);
