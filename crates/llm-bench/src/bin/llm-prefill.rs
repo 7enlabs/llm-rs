@@ -115,7 +115,7 @@ fn main() {
     } else {
         None
     };
-    let ids = tok.encode(&prompt);
+    let ids = tok.encode_prompt(&prompt);
     let n = ids.len();
     println!(
         "{} tokens, workers {} + caller, {} passes",

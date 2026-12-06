@@ -81,7 +81,7 @@ fn run_case(
     case: &llm_core::quality::Case,
     n_predict: usize,
 ) -> CaseResult {
-    let ids = tok.encode(&llm_core::quality::framed(case));
+    let ids = tok.encode_prompt(&llm_core::quality::framed(case));
     let name = case.name.to_string();
     if ids.is_empty() {
         return CaseResult {

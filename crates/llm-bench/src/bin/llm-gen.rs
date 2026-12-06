@@ -118,7 +118,7 @@ fn main() {
         let kv_mb = (kv.k.len() + kv.v.len()) as f64 * 4.0 / 1e6;
         println!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
     }
-    let ids = tok.encode(prompt);
+    let ids = tok.encode_prompt(prompt);
     println!(
         "prompt: {} chars -> {} tokens: {:?}",
         prompt.chars().count(),
