@@ -203,7 +203,7 @@ fn completions(
     if !(0.0..=4.0).contains(&temp) {
         return Err("temperature must be between 0 and 4".into());
     }
-    let ids = tok.encode(&prompt);
+    let ids = tok.encode_prompt(&prompt);
     if ids.is_empty() {
         return Err("empty prompt".into());
     }

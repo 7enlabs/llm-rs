@@ -6,6 +6,17 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+- Llama architecture files load and answer: the loader takes a missing `attn_q_norm`/`attn_k_norm`
+  as "this model has no QK norm", uses a separate `output.weight` when the file carries one, and
+  fills `key_length` and `head_count_kv` from the model shape when the file omits them. The
+  tokenizer reads SentencePiece vocabularies (space is U+2581, unknown bytes are `<0xXX>`), joins
+  bytes before the UTF-8 conversion, and adds the BOS the file asks for.
+- The rotation layout follows the architecture: a Llama GGUF is converted with q and k permuted so
+  RoPE pairs adjacent values `(2i, 2i+1)`, while Qwen files pair `(i, i + dim/2)`. Both rotate by
+  the same angle, so the wrong layout is invisible on a one token prompt and wrong after it.
+  Verified against llama.cpp on the same file and the same ids: top-1 to top-5 match on a ten
+  token prompt (`17366, 425, 19575, 285, 301`), and TinyLlama now answers "The capital of France
+  is" with " Paris".
 - `Pool::finish` waited on group 0 whatever group the jobs were pushed into. A blocking call made
   while another group had work in flight returned as soon as that work finished, handing back a
   buffer its own workers were still writing; the caller drops that buffer, so it is a
