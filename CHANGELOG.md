@@ -6,6 +6,20 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Phi-2
+- `phi2` files load and answer. The block is not the Qwen block: LayerNorm with a bias on both
+  ends and one per layer, a fused `attn_qkv` matrix (split by rows, each part packed by the same
+  packer as any other matrix), biases on every projection, GELU in a sequential FFN, and an FFN
+  that reads the same normalised tensor the attention saw. Partial RoPE rotates 32 of the 80
+  values per head and leaves the rest alone.
+- Verified against llama.cpp on `phi-2.Q4_K_M`: the ids match exactly (`464 3139 286 4881 318`)
+  and the top logits keep their order, with a 2.4% gap on top-1 (`llama.cpp 6342 18.83 | 1 15.90 |
+  25 15.42`, `llm-rs 18.37 | 15.71 | 15.25`). `The capital of France is` -> `Paris.`
+- Speed, stated plainly: this file puts its fused qkv in **Q5_K**, and there is no Q5_K kernel
+  here — the module in `q5k` is a 174 byte prototype without the second scale a `.gguf` carries,
+  so its bytes cannot be taken across. Those rows run raw, exact but slow: about **1.1 tok/s** on
+  four cores. Q4_K and Q6_K tensors keep their kernels.
+
 - Mistral files run. The tokenizer had to learn the third vocabulary shape: SentencePiece without
   merges, where the encoder starts from characters and merges the adjacent pair whose
   concatenation is in the vocabulary, highest piece score first. Reading those scores as costs (a
