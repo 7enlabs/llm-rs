@@ -898,6 +898,30 @@ mod tests {
         );
     }
 
+    /// A rotation keeps the norm, so the only thing that can change it is the magnitude: llama.cpp
+    /// cancels the kernel factor for deepseek2 (`get_yarn_attn_factor` returns 1.0 when the file's
+    /// config has mscale == mscale_all_dim, which DeepSeek-V2-Lite does), so the net is 1.0 and the
+    /// norm must not move. It grew by (one/all)^2 = 1.18 before this was pinned, which is the 6
+    /// percent logit gap #79 chased.
+    #[test]
+    fn yarn_rope_keeps_the_norm() {
+        let mut y = cfg();
+        y.yarn = Some(Yarn {
+            factor: 40.0,
+            orig_ctx: 4096,
+            log_mul: 0.0707,
+        });
+        let (fs, ext, at, corr) = rope_params(&y);
+        let mut v = vec![1.0f32, 2.0, -3.0, 0.5];
+        let before: f32 = v.iter().map(|x| x * x).sum();
+        rope_apply(&mut v, 5, &y, fs, ext, at, corr);
+        let after: f32 = v.iter().map(|x| x * x).sum();
+        assert!(
+            (before - after).abs() < 1e-4,
+            "rope must keep the norm when the kernel factor cancels: {before} -> {after}"
+        );
+    }
+
     #[test]
     fn a_bad_expert_count_is_an_error_not_a_panic() {
         // 3 experts declared but the tensor carries 4 means the split would misalign every row.
