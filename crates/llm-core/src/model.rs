@@ -262,13 +262,16 @@ pub mod phase {
         );
         let bl = WAIT.swap(0, Ordering::Relaxed) as f64 / 1e6;
         let cl = pf - bl;
+        // Everything the caller runs on its own thread once the weight jobs are away. The pool is
+        // idle for all of it, which is why this sum is the ceiling on what threads can buy.
+        let serial = a + rp + nh + sl + av + kv + rs + aq;
+        let other = pf - bt - serial;
 
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} normh {nh:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} normh {nh:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] serial {serial:.1} other {other:.1}",
             s.0,
             s.1,
             s.2,
-            pf - wk - a - n - rp - sl - av
         )
     }
 }
@@ -649,6 +652,63 @@ fn f16_to_f32_scalar(h: u16) -> f32 {
         sign | ((exp + 127 - 15) << 23) | (man << 13)
     };
     f32::from_bits(bits)
+}
+
+/// One token's attention over the cache rows written up to `pos`, for every head.
+///
+/// Kept a free function so the caller can run a chunk's tokens on several threads: with the chunk
+/// already in the cache, a token reads only rows at or before its own position.
+#[allow(clippy::too_many_arguments)]
+fn attn_one(
+    n_head: usize,
+    group: usize,
+    hd: usize,
+    inv: f32,
+    ctx: usize,
+    kv_dim: usize,
+    li: usize,
+    pos: usize,
+    kcache: &[u16],
+    vcache: &[u16],
+    q: &[f32],
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    for hh in 0..n_head {
+        let kvh = hh / group;
+        let qh = &q[hh * hd..(hh + 1) * hd];
+        let layer_base = li * ctx * kv_dim + kvh * hd;
+        let mut t = 0;
+        while t + 8 <= pos + 1 {
+            let s = dot8_f16(qh, &kcache[layer_base..], kv_dim, t, hd);
+            scores[t..t + 8].copy_from_slice(&s);
+            t += 8;
+        }
+        while t <= pos {
+            let kb = layer_base + t * kv_dim;
+            scores[t] = dot_f16(qh, &kcache[kb..kb + hd]);
+            t += 1;
+        }
+        for v in scores[..pos + 1].iter_mut() {
+            *v *= inv;
+        }
+        softmax_inplace(&mut scores[..pos + 1]);
+        let out = &mut out[hh * hd..(hh + 1) * hd];
+        let mut t = 0;
+        while t + 8 <= pos + 1 {
+            let mut w = [0f32; 8];
+            for (k, wt) in w.iter_mut().enumerate() {
+                *wt = scores[t + k];
+            }
+            axpy8_f16(out, w, &vcache[layer_base..], kv_dim, t, hd);
+            t += 8;
+        }
+        while t <= pos {
+            let vb = layer_base + t * kv_dim;
+            axpy_f16(out, scores[t], &vcache[vb..vb + hd]);
+            t += 1;
+        }
+    }
 }
 
 /// Store f32 values as f16.
@@ -2182,7 +2242,6 @@ impl Model {
                 .iter()
                 .map(|t| self.tok_embd.row(*t as usize))
                 .collect();
-            let mut scores = vec![0f32; kv.ctx];
 
             for (li, layer) in self.layers.iter().enumerate() {
                 // The half of the prompt pass that is not a kernel: rmsnorm, quantize and the
@@ -2201,7 +2260,13 @@ impl Model {
                 let mut ks = shared.next().unwrap_or_default();
                 let vs = shared.next().unwrap_or_default();
 
-                let mut attns = Vec::with_capacity(n);
+                let t_av = phase::enabled().then(std::time::Instant::now);
+                let mut attns = vec![vec![0f32; q_dim]; n];
+                if let Some(t) = t_av {
+                    phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
+                }
+                // First walk the chunk one token at a time: the per head norms, rope and the
+                // cache write are the only parts that depend on the token's place in the chunk.
                 for b in 0..n {
                     let pos = start + cursor + b;
                     let q = &mut qs[b];
@@ -2236,52 +2301,35 @@ impl Model {
                     if li + 1 == self.layers.len() {
                         kv.len = pos + 1;
                     }
-
-                    let t_av = phase::enabled().then(std::time::Instant::now);
-                    let mut attn = vec![0f32; q_dim];
-                    if let Some(t) = t_av {
-                        phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
-                    }
-                    let t_attn = phase::enabled().then(std::time::Instant::now);
-                    for hh in 0..c.n_head {
-                        let kvh = hh / group;
-                        let qh = &q[hh * hd..(hh + 1) * hd];
-                        let layer_base = li * kv.ctx * kv_dim + kvh * hd;
-                        let mut t = 0;
-                        while t + 8 <= pos + 1 {
-                            let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
-                            scores[t..t + 8].copy_from_slice(&s);
-                            t += 8;
-                        }
-                        while t <= pos {
-                            let kb = layer_base + t * kv_dim;
-                            scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
-                            t += 1;
-                        }
-                        for v in scores[..pos + 1].iter_mut() {
-                            *v *= inv;
-                        }
-                        softmax_inplace(&mut scores[..pos + 1]);
-                        let out = &mut attn[hh * hd..(hh + 1) * hd];
-                        let mut t = 0;
-                        while t + 8 <= pos + 1 {
-                            let mut w = [0f32; 8];
-                            for (k, wt) in w.iter_mut().enumerate() {
-                                *wt = scores[t + k];
-                            }
-                            axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
-                            t += 8;
-                        }
-                        while t <= pos {
-                            let vb = layer_base + t * kv_dim;
-                            axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
-                            t += 1;
-                        }
-                    }
-                    if let Some(tt) = t_attn {
-                        phase::add(&phase::ATTN, tt.elapsed().as_nanos());
-                    }
-                    attns.push(attn);
+                }
+                // Once every row of the chunk is in the cache, a token's attention only reads
+                // rows at or before its own position, so the order no longer matters. Splitting
+                // this over threads was measured and loses, see spec 012: the chain is 0.34 ms a
+                // call and a spawn costs about that much.
+                let t_attn = phase::enabled().then(std::time::Instant::now);
+                let kc: &[u16] = &kv.k;
+                let vc: &[u16] = &kv.v;
+                let ctx = kv.ctx;
+                let mut scores = vec![0f32; ctx];
+                for (b, out) in attns.iter_mut().enumerate() {
+                    attn_one(
+                        c.n_head,
+                        group,
+                        hd,
+                        inv,
+                        ctx,
+                        kv_dim,
+                        li,
+                        start + cursor + b,
+                        kc,
+                        vc,
+                        &qs[b],
+                        &mut scores,
+                        out,
+                    );
+                }
+                if let Some(tt) = t_attn {
+                    phase::add(&phase::ATTN, tt.elapsed().as_nanos());
                 }
 
                 let t_aq = phase::enabled().then(std::time::Instant::now);

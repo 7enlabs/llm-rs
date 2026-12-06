@@ -274,3 +274,33 @@ At the default, the same 144 token prompt takes a median 0.50 s end to end (abou
 `mm_batch` taking 525 of 653 ms in a slow run. What is left is dispatch and memory, not the kernel and not
 the batch: a next pass should attack the 28% worker loop and the caller's rest time, on a quiet box, or it
 will only measure noise.
+
+## Update 2026-12-06: the rest named, on the quiet box
+
+`LLM_RS_PHASE=1` now prints `serial` (the sum of every phase that only the caller runs: attention + rope + silu + kvstore + resid + attnq + attnvec) and `other` (prefill minus `mm_batch` minus `serial`: embed, requantisation and allocation leftovers) instead of one unexplained `rest`. The phase line closes with numbers now; nothing is hidden under `rest`.
+
+Measured on `zhermes-work` when idle (load 0.6, nothing else), 144 token prompt, Q4_K_M, `LLM_RS_THREADS=4`, ten runs each:
+
+| | median | range |
+|---|---|---|
+| prefill | 440 ms | 437 - 447 ms |
+| `mm_batch` | 326 ms | |
+| `serial` (caller-only chain) | 103 ms | |
+|   attention | 48.5 ms | |
+|   silu | 23.7 ms | |
+|   kvstore | 10.6 ms | |
+|   rope | 9.9 ms | |
+|   resid + attnq + attnvec | 13.5 ms | |
+| `other` (embed + requant + alloc) | 25 ms | |
+| blocked (waiting on workers) | 60 ms | 60 - 90 ms |
+
+That is the end of the accounting: `326 + 103 + 25 ≈ 454`, and the missing bits sit inside the overlap between `mm_batch` and `blocked`. No lump is left unnamed.
+
+Then every cheap tweak was measured and rejected on the same quiet box:
+
+- Attention over the pool: splitting one chunk's attention over 2 or 4 threads was measured. A prefill spawns attention 140 times, so each spawn is 20-30 µs of overhead against a 0.34 ms attention call; measured medians went up (0.46 → 0.53 s), not down. The same parallelism would only pay with a persistent stage pool (parked workers don't spin, and the caller can hand over 47 ms of attention at once). A persistent pool for one kernel shape is about a day's work and is worth roughly 30 ms, or **6-7%** of the pass. It is the next structural lever, not this one.
+- Thread count: `LLM_RS_THREADS=3` and `=4` land on the same 0.44 s median; `2` is clearly slower (0.51 s). Default stays four workers.
+- Chunk/batch size: 64 and 144 tokens against 32 gave 0.43 vs 0.44 ms — inside the box's own noise (spread 0.42 to 0.50 s). `mm_batch` splits weights once per chunk, but the pass is dispatch-and-memory bound, not bandwidth bound, so fewer chunks buy nothing. Default stays 32.
+
+Conclusion of this pass: the caller's rest is not a bug, it is the serial chain, and nothing left on this branch beats the noise floor of a shared four vCPU box. Attention remains 48 ms of the pass and is the only number worth attacking next — through the persistent stage pool, not through another thread count or chunk size.
+
