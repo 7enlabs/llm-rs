@@ -2108,9 +2108,7 @@ impl Model {
                 let mut buf = vec![0f32; st.gates[0].len()];
                 st.mlp = Vec::with_capacity(n);
                 for b in 0..n {
-                    for ((slot, g), u) in buf.iter_mut().zip(&st.gates[b]).zip(&st.ups[b]) {
-                        *slot = silu(*g) * u;
-                    }
+                    silu_mul_in_place(&st.gates[b], &st.ups[b], &mut buf);
                     st.mlp.push(quantize(&buf));
                 }
             }
@@ -2392,9 +2390,7 @@ impl Model {
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
                 let mut act_buf = vec![0f32; gates[0].len()];
                 for b in 0..n {
-                    for ((slot, g), u) in act_buf.iter_mut().zip(&gates[b]).zip(&ups[b]) {
-                        *slot = silu(*g) * u;
-                    }
+                    silu_mul_in_place(&gates[b], &ups[b], &mut act_buf);
                     mlp_acts.push(quantize(&act_buf));
                 }
                 if let Some(t) = t_sl {

@@ -320,3 +320,20 @@ Paired difference: median -20 ms, 19 of 30 pairs faster with the pool, so roughl
 Attention itself halves, so where do the other 16 ms go? The stage runs 140 times a prefill (28 layers, 5 chunks) and each one costs a wake of three threads, about 60 us, which is 8 ms of the saving back; the rest goes to running the stage over four cores instead of one, which leaves the next layer's matmul with colder caches. Zero, one, two and three stage threads were measured; three plus the caller is the best of them.
 
 Default is one stage thread per gemm worker, which is three here. `LLM_RS_ATTN_POOL=0` puts attention back on the caller, and the number itself sets the thread count.
+
+## Update 2026-12-06: the silu stage now calls the kernel that was already there
+
+`silu_mul_in_place` (AVX-512, degree-6 reduction to `2^k * poly(r)`, accurate to a few parts in 1e8) has existed in `model.rs` and was used by the decode path, but both prefill paths still ran the scalar `silu(g) * u` zip loop over the same 3072 values, token by token. Replacing those two loops with the kernel is the whole change.
+
+Measured on `zhermes-work`, 144 tokens, four threads, same binary pair (old and new side by side in `/tmp`), forty paired runs:
+
+| | median | trimmed mean | SILU phase | serial phase |
+|---|---|---|---|---|
+| scalar loop | 0.470 s | 0.477 s | 23.9 ms | 97.1 ms |
+| kernel | 0.450 s | 0.449 s | 7.9 ms | 62.0 ms |
+
+Paired difference: median -20 ms, mean -30 ms, 22 of 40 pairs faster. `mm_batch`, `blocked` and `other` did not move, so this is the caller chain getting shorter, not work moving sideways.
+
+The generated 48 tokens on this prompt are identical old against new. The logits are not: at the last dumped step max |difference| is 0.66 on a 19.5 logit, mean 0.118. The kernel is accurate to 1e-8, so this is the Q8 activation quantization downstream: `ActQ8` scales by `maxabs / 127`, and a one-ulp change in `maxabs` re-rounds all 3072 values of the token. Worth knowing before reading a diff like this as a kernel bug.
+
+Next lever visible in the same phase line: `q6k` runs at 6.7 GB/s against 12.5 GB/s for `q4k`, and `kvstore` is 10.5 ms with `rope` at 10.0 ms.
