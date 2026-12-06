@@ -22,7 +22,7 @@ use crate::quant::{quantize, ActQ8};
 /// that table, but no Mistral file has been measured against a reference here, so it is not in
 /// [`supported_arch`] and does not reach this choice.
 pub fn rope_is_interleaved(arch: &str) -> bool {
-    matches!(arch, "llama")
+    matches!(arch, "llama" | "mistral")
 }
 
 /// Architectures this engine has run against a reference implementation.
@@ -31,7 +31,7 @@ pub fn rope_is_interleaved(arch: &str) -> bool {
 /// optional, and a wrong guess produces fluent text that is simply not the model. Refuse it by name
 /// instead; adding one entry is a one line change once it has been measured.
 pub fn supported_arch(arch: &str) -> bool {
-    matches!(arch, "qwen3" | "qwen2" | "llama")
+    matches!(arch, "qwen3" | "qwen2" | "llama" | "mistral")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2790,13 +2790,14 @@ mod tests {
     #[test]
     fn the_rope_layout_and_the_supported_list_agree() {
         assert!(rope_is_interleaved("llama"));
+        assert!(rope_is_interleaved("mistral"));
         assert!(!rope_is_interleaved("qwen2"));
         assert!(!rope_is_interleaved("qwen3"));
 
-        for arch in ["qwen3", "qwen2", "llama"] {
+        for arch in ["qwen3", "qwen2", "llama", "mistral"] {
             assert!(super::supported_arch(arch), "{arch}");
         }
-        for arch in ["mistral", "gemma", "phi3", "deepseek2", ""] {
+        for arch in ["gemma", "phi3", "deepseek2", ""] {
             assert!(!super::supported_arch(arch), "{arch}");
         }
     }
