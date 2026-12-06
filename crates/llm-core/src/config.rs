@@ -109,11 +109,13 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v| *v > 0)
-            // Thirty-two, not eight: a prompt pass pays one round trip per chunk per layer, and
-            // `rest` in the phase report, which is that round trip, was a quarter of the wall clock.
-            // Measured on a 193 token prompt, six alternating runs each, medians 281,5 against 245,1
-            // tok/s. The buffers a chunk needs are 32 x 3072 f32, about 400 KB.
-            .unwrap_or(32),
+            // A prompt pass streams every weight once per chunk per layer, so a bigger chunk buys
+            // fewer passes at the cost of less overlap with the caller chain. Two hundred and
+            // fifty-six is where that curve flattens on this box: 576 tokens, twelve alternating
+            // runs each, medians 1.76 s against 1.99 s for 32, paired median -230 ms, 11 of 12
+            // faster. At 144 tokens the two are equal (0.41 s), at 1026 the medians of four are
+            // 3.44 against 3.91. The buffers a chunk needs are 256 x 3072 f32, about 3 MB.
+            .unwrap_or(256),
     }
 }
 
