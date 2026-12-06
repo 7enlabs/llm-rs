@@ -493,6 +493,10 @@ impl Ds2 {
                 }
                 let keys = &keys[li];
                 let vals = &vals[li];
+                // One scratch row per layer, reused by every head: the score loop overwrites all of
+                // it before reading, so allocating (and zeroing) it inside the head loop was work
+                // with no purpose, once per head per token.
+                let mut krow = vec![0f32; c.key_len];
                 for hh in 0..c.n_head {
                     let qo = hh * c.key_len;
                     let mut sum = 0f32;
@@ -503,7 +507,6 @@ impl Ds2 {
                         crate::config::get().attn_stats && li == 0 && hh == 0 && pos + 1 == 6;
                     let mut lo = f32::INFINITY;
                     let mut hi = f32::NEG_INFINITY;
-                    let mut krow = vec![0f32; c.key_len];
                     for (j, sc) in scores.iter_mut().enumerate().take(pos + 1) {
                         let ko = (j * c.n_head + hh) * c.key_len;
                         for (d, slot) in krow.iter_mut().enumerate() {
