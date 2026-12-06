@@ -651,6 +651,23 @@ impl Ds2 {
             eprintln!("trace end {:.6}", norm2(&x));
         }
         let xn = rmsnorm(&x, &self.out_norm, c.eps);
+        // The vector the output projection reads, which is `result_norm` in llama.cpp and the value
+        // its embeddings API returns: the only checkpoint both engines expose at the same place.
+        if trace {
+            eprintln!("trace xn {:.6}", norm2(&xn));
+        }
+        if let Some(path) = crate::config::get().dump_xn {
+            if pos + 1 == 6 {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::File::create(path) {
+                    let mut bytes = Vec::with_capacity(xn.len() * 4);
+                    for v in &xn {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let _ = f.write_all(&bytes);
+                }
+            }
+        }
         let lm = self.output.as_ref().unwrap_or(&self.tok_embd);
         let mut logits = mv(lm, &xn);
         logits.truncate(self.cfg.n_vocab);
