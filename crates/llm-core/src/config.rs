@@ -14,6 +14,11 @@ pub struct Config {
     pub threads: Option<usize>,
     /// `LLM_RS_FORCE_RAW`: take the slow dequantising path, for debugging.
     pub force_raw: bool,
+    /// `LLM_RS_EXPERT_STREAM=0` disables reading the mixture of experts from the file on demand.
+    ///
+    /// The 16B DeepSeek file keeps about 5 GB of experts; holding them in memory needs more RAM
+    /// than the machine running it has, so every expert row is read from the file when it is used.
+    pub expert_stream: bool,
     /// `LLM_RS_NO_REPACK`: keep the plain per-row Q8_0 layout, for A/B runs.
     pub repack: bool,
     /// `LLM_RS_NO_PIN`: leave worker threads where the scheduler put them, for A/B runs.
@@ -70,6 +75,7 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
+        expert_stream: std::env::var("LLM_RS_EXPERT_STREAM").ok().as_deref() != Some("0"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
         pin: std::env::var("LLM_RS_NO_PIN").is_err(),
         // v2 reads 25% fewer bytes (i16 scales instead of f32) and measured faster in
