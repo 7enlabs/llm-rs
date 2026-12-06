@@ -1805,3 +1805,30 @@ measured with the two binaries interleaved over three rounds, and it was a wash 
 row came back as a write of the multiplied row into a scratch buffer. Reverted rather than kept for
 the idea behind it. A version that multiplies inside the quantiser's own loops, with no scratch, is
 still open and worth about 4 ms.
+
+## Amendment, 2026-12-05: the traffic premise does not hold on this box
+
+The arithmetic above assumes the engine reads the weight file once per four tokens. Counting DRAM
+fills on the CPU (`scripts/dram_bytes.sh`) says otherwise. Prefill, Qwen3-0.6B Q4_K_M, one decode
+token, prompt cut to four lengths:
+
+| Prompt tokens | DRAM moved | DRAM per token | Prefill time |
+|---:|---:|---:|---:|
+| 10 | 411,8 MB | 41,2 MB | 1,58 s |
+| 20 | 415,2 MB | 20,8 MB | 0,82 s |
+| 40 | 509,7 MB | 12,7 MB | 1,89 s |
+| 54 | 551,2 MB | 10,2 MB | 2,89 s |
+
+Traffic is flat in tokens, not linear in tokens over four. The weights stream roughly once per
+prompt (551 MB against a 397 MB file), so per token traffic falls only because one pass is being
+amortised, and adding activations to a pass cannot save bytes the memory system never charged.
+
+Corollary: llama.cpp's 162 ms cannot be explained by holding a weight tile in L2 to avoid DRAM,
+because llm-rs is not paying that DRAM bill either. Time scales with tokens while DRAM stays flat,
+so the prompt pass here is instruction bound, not bandwidth bound. That is the same thing spec 005
+measured from the other side: 2,8 multiply-adds per instruction overall against 6,5 inside the row
+kernel.
+
+What survives: the goal, and the tile as a way to amortise the *unpack*. What does not survive: any
+target written in GB/s, and any claim that batching activations saves DRAM bytes. Measured the other
+way, eight activations per pass raised DRAM by 8,6% and left throughput inside the noise.

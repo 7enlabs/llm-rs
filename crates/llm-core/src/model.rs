@@ -262,13 +262,16 @@ pub mod phase {
         );
         let bl = WAIT.swap(0, Ordering::Relaxed) as f64 / 1e6;
         let cl = pf - bl;
+        // Everything the caller runs on its own thread once the weight jobs are away. The pool is
+        // idle for all of it, which is why this sum is the ceiling on what threads can buy.
+        let serial = a + rp + nh + sl + av + kv + rs + aq;
+        let other = pf - bt - serial;
 
         format!(
-            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} normh {nh:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] rest {}",
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} normh {nh:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] serial {serial:.1} other {other:.1}",
             s.0,
             s.1,
             s.2,
-            pf - wk - a - n - rp - sl - av
         )
     }
 }
@@ -651,10 +654,94 @@ fn f16_to_f32_scalar(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// One token's attention over the cache rows written up to `pos`, for every head.
+///
+/// Kept a free function so the caller can run a chunk's tokens on several threads: with the chunk
+/// already in the cache, a token reads only rows at or before its own position.
+#[allow(clippy::too_many_arguments)]
+fn attn_one(
+    n_head: usize,
+    group: usize,
+    hd: usize,
+    inv: f32,
+    ctx: usize,
+    kv_dim: usize,
+    li: usize,
+    pos: usize,
+    kcache: &[u16],
+    vcache: &[u16],
+    q: &[f32],
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    for hh in 0..n_head {
+        let kvh = hh / group;
+        let qh = &q[hh * hd..(hh + 1) * hd];
+        let layer_base = li * ctx * kv_dim + kvh * hd;
+        let mut t = 0;
+        while t + 8 <= pos + 1 {
+            let s = dot8_f16(qh, &kcache[layer_base..], kv_dim, t, hd);
+            scores[t..t + 8].copy_from_slice(&s);
+            t += 8;
+        }
+        while t <= pos {
+            let kb = layer_base + t * kv_dim;
+            scores[t] = dot_f16(qh, &kcache[kb..kb + hd]);
+            t += 1;
+        }
+        for v in scores[..pos + 1].iter_mut() {
+            *v *= inv;
+        }
+        softmax_inplace(&mut scores[..pos + 1]);
+        let out = &mut out[hh * hd..(hh + 1) * hd];
+        let mut t = 0;
+        while t + 8 <= pos + 1 {
+            let mut w = [0f32; 8];
+            for (k, wt) in w.iter_mut().enumerate() {
+                *wt = scores[t + k];
+            }
+            axpy8_f16(out, w, &vcache[layer_base..], kv_dim, t, hd);
+            t += 8;
+        }
+        while t <= pos {
+            let vb = layer_base + t * kv_dim;
+            axpy_f16(out, scores[t], &vcache[vb..vb + hd]);
+            t += 1;
+        }
+    }
+}
+
 /// Store f32 values as f16.
+///
+/// Eight per instruction with F16C. The hardware rounds to nearest even; the scalar fallback below
+/// rounds ties away from zero, so the two differ by one ulp on an exact tie and nowhere else,
+/// which is about one value in eight thousand.
 pub fn store_f16(dst: &mut [u16], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+        unsafe { store_f16_avx2(dst, src) };
+        return;
+    }
     for (d, s) in dst.iter_mut().zip(src) {
         *d = f32_to_f16(*s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn store_f16_avx2(dst: &mut [u16], src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(src.as_ptr().add(i));
+        let h = _mm256_cvtps_ph::<0>(v);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, h);
+        i += 8;
+    }
+    while i < n {
+        dst[i] = f32_to_f16(src[i]);
+        i += 1;
     }
 }
 
@@ -1753,9 +1840,12 @@ impl Model {
     fn mm1(&self, m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
         let timed = phase::enabled();
         let t0 = std::time::Instant::now();
+        // One row through the pool costs a dispatch and a barrier per matrix, about 258 of them per
+        // token, and measured 2,6x slower than the caller reading the row itself (spec 010). The
+        // switch stays for the work that might make the pool worth it, not as a default.
         let out = match pool {
-            Some(p) => p.gemv_mat(m, act),
-            None => m.gemv(act),
+            Some(p) if crate::config::get().pool_batch1 => p.gemv_mat(m, act),
+            _ => m.gemv(act),
         };
         if timed {
             let ns = t0.elapsed().as_nanos();
@@ -1871,9 +1961,13 @@ impl Model {
     ///
     /// The arithmetic per token is unchanged, so the logits are identical to calling
     /// `forward_pooled` once per token. What changes is the order: every token of the chunk
-    /// uses a matrix before the next matrix is touched, so a chunk of eight reads the model
-    /// once instead of eight times. Prefill costs 418 MB per token only because the loop was
-    /// token major; this is the same loop with the two levels exchanged.
+    /// uses a matrix before the next matrix is touched.
+    ///
+    /// This used to claim a chunk of eight reads the model once instead of eight times, and that
+    /// prefill therefore costs 418 MB per token. Counting DRAM fills falsified it on 2026-12-05:
+    /// a 54 token prompt moved 551,2 MB in total against a 397 MB model, and cutting the prompt to
+    /// ten tokens still moved 411,8 MB. The weights already stream about once per prompt, so the
+    /// chunk buys unpack amortisation at best, not traffic. Do not justify this loop with bytes.
     /// Whether a prompt of `need` tokens, starting at `used` in the cache, fits.
     ///
     /// The prompt is the one input that comes from outside the engine, and an over-long one used
@@ -2041,9 +2135,7 @@ impl Model {
                 let mut buf = vec![0f32; st.gates[0].len()];
                 st.mlp = Vec::with_capacity(n);
                 for b in 0..n {
-                    for ((slot, g), u) in buf.iter_mut().zip(&st.gates[b]).zip(&st.ups[b]) {
-                        *slot = silu(*g) * u;
-                    }
+                    silu_mul_in_place(&st.gates[b], &st.ups[b], &mut buf);
                     st.mlp.push(quantize(&buf));
                 }
             }
@@ -2161,6 +2253,11 @@ impl Model {
         let inv = 1.0 / (hd as f32).sqrt();
         let start = kv.len;
         let batch = batch.max(1);
+        // One stage pool per prefill, not one per attention call: see `stage`.
+        let stage_threads = crate::config::get()
+            .attn_pool
+            .unwrap_or_else(|| pool.map(|p| p.size()).unwrap_or(0));
+        let stage = crate::stage::StagePool::new(stage_threads);
         // One table per position, shared by every head of every layer.
         let rope_tables: Vec<Vec<(f32, f32)>> = (0..tokens.len())
             .map(|i| rope_table(start + i, hd, c.rope_base))
@@ -2175,7 +2272,6 @@ impl Model {
                 .iter()
                 .map(|t| self.tok_embd.row(*t as usize))
                 .collect();
-            let mut scores = vec![0f32; kv.ctx];
 
             for (li, layer) in self.layers.iter().enumerate() {
                 // The half of the prompt pass that is not a kernel: rmsnorm, quantize and the
@@ -2194,7 +2290,13 @@ impl Model {
                 let mut ks = shared.next().unwrap_or_default();
                 let vs = shared.next().unwrap_or_default();
 
-                let mut attns = Vec::with_capacity(n);
+                let t_av = phase::enabled().then(std::time::Instant::now);
+                let mut attns = vec![vec![0f32; q_dim]; n];
+                if let Some(t) = t_av {
+                    phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
+                }
+                // First walk the chunk one token at a time: the per head norms, rope and the
+                // cache write are the only parts that depend on the token's place in the chunk.
                 for b in 0..n {
                     let pos = start + cursor + b;
                     let q = &mut qs[b];
@@ -2229,52 +2331,59 @@ impl Model {
                     if li + 1 == self.layers.len() {
                         kv.len = pos + 1;
                     }
-
-                    let t_av = phase::enabled().then(std::time::Instant::now);
-                    let mut attn = vec![0f32; q_dim];
-                    if let Some(t) = t_av {
-                        phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
+                }
+                // Once every row of the chunk is in the cache, a token's attention only reads
+                // rows at or before its own position, so the order no longer matters. This goes
+                // through the stage pool: a spawn per stage was measured and loses, a wake wins,
+                // 49 ms to 33 ms of attention and 20 ms off the pass (spec 012).
+                let t_attn = phase::enabled().then(std::time::Instant::now);
+                let kc: &[u16] = &kv.k;
+                let vc: &[u16] = &kv.v;
+                let ctx = kv.ctx;
+                if stage.workers() > 0 && n > 1 {
+                    let outs = crate::stage::SharedMut::new(&mut attns);
+                    let qs_ref = &qs;
+                    stage.run(n, &move |b| {
+                        let mut scores = vec![0f32; ctx];
+                        let out = unsafe { &mut *outs.slot(b) };
+                        attn_one(
+                            c.n_head,
+                            group,
+                            hd,
+                            inv,
+                            ctx,
+                            kv_dim,
+                            li,
+                            start + cursor + b,
+                            kc,
+                            vc,
+                            &qs_ref[b],
+                            &mut scores,
+                            out,
+                        );
+                    });
+                } else {
+                    let mut scores = vec![0f32; ctx];
+                    for (b, out) in attns.iter_mut().enumerate() {
+                        attn_one(
+                            c.n_head,
+                            group,
+                            hd,
+                            inv,
+                            ctx,
+                            kv_dim,
+                            li,
+                            start + cursor + b,
+                            kc,
+                            vc,
+                            &qs[b],
+                            &mut scores,
+                            out,
+                        );
                     }
-                    let t_attn = phase::enabled().then(std::time::Instant::now);
-                    for hh in 0..c.n_head {
-                        let kvh = hh / group;
-                        let qh = &q[hh * hd..(hh + 1) * hd];
-                        let layer_base = li * kv.ctx * kv_dim + kvh * hd;
-                        let mut t = 0;
-                        while t + 8 <= pos + 1 {
-                            let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
-                            scores[t..t + 8].copy_from_slice(&s);
-                            t += 8;
-                        }
-                        while t <= pos {
-                            let kb = layer_base + t * kv_dim;
-                            scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
-                            t += 1;
-                        }
-                        for v in scores[..pos + 1].iter_mut() {
-                            *v *= inv;
-                        }
-                        softmax_inplace(&mut scores[..pos + 1]);
-                        let out = &mut attn[hh * hd..(hh + 1) * hd];
-                        let mut t = 0;
-                        while t + 8 <= pos + 1 {
-                            let mut w = [0f32; 8];
-                            for (k, wt) in w.iter_mut().enumerate() {
-                                *wt = scores[t + k];
-                            }
-                            axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
-                            t += 8;
-                        }
-                        while t <= pos {
-                            let vb = layer_base + t * kv_dim;
-                            axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
-                            t += 1;
-                        }
-                    }
-                    if let Some(tt) = t_attn {
-                        phase::add(&phase::ATTN, tt.elapsed().as_nanos());
-                    }
-                    attns.push(attn);
+                }
+                if let Some(tt) = t_attn {
+                    phase::add(&phase::ATTN, tt.elapsed().as_nanos());
                 }
 
                 let t_aq = phase::enabled().then(std::time::Instant::now);
@@ -2308,9 +2417,7 @@ impl Model {
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
                 let mut act_buf = vec![0f32; gates[0].len()];
                 for b in 0..n {
-                    for ((slot, g), u) in act_buf.iter_mut().zip(&gates[b]).zip(&ups[b]) {
-                        *slot = silu(*g) * u;
-                    }
+                    silu_mul_in_place(&gates[b], &ups[b], &mut act_buf);
                     mlp_acts.push(quantize(&act_buf));
                 }
                 if let Some(t) = t_sl {
@@ -2340,10 +2447,9 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    /// The eight-lane attention dot is the hottest thing in a prompt pass, so it has a vector
-    /// kernel per target. Each one has to answer exactly what the scalar loop answers, or the
-    /// speed shows up as a different model.
     /// A tiny deterministic source, so the two kernels see the same numbers without a crate.
+    /// Every caller is an aarch64 test, so on x86 it would be dead code.
+    #[cfg(target_arch = "aarch64")]
     fn lcg(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (*seed >> 8) as f32 / 16_777_216.0 - 0.5
@@ -2492,6 +2598,31 @@ mod tests {
         softmax_inplace(&mut s);
         let sum: f32 = s.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn store_f16_agrees_with_the_scalar_conversion_up_to_one_ulp() {
+        let src: Vec<f32> = (0..5003)
+            .map(|i| ((i as f32) - 2500.0) / 97.0 * (1.0 + (i % 7) as f32 * 0.25))
+            .collect();
+        let mut got = vec![0u16; src.len()];
+        store_f16(&mut got, &src);
+        let mut exact = 0;
+        for (i, x) in src.iter().enumerate() {
+            let want = f32_to_f16(*x);
+            let diff = got[i].abs_diff(want);
+            assert!(diff <= 1, "i{i}: {want:#06x} vs {:#06x}", got[i]);
+            assert_eq!(got[i] & 0x8000, want & 0x8000, "sign at {i}");
+            if diff == 0 {
+                exact += 1;
+            }
+        }
+        // Rounding only differs on ties, which are rare but not absent in this range.
+        assert!(
+            exact > src.len() * 999 / 1000,
+            "exact {exact}/{}",
+            src.len()
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 # must exist in the spec. A requirement with no task is unfinished work; a task citing a
 # requirement nobody wrote is scope creep with a paper trail.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 fail=0
 shopt -s nullglob
 for spec in specs/*/spec.md; do

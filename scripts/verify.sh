@@ -12,7 +12,7 @@
 #     the floor now only applies to the 0.6B Q8_0 reference, and header.txt records the
 #     model path, size and sha256 prefix.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 model=${1:-/data/workspace/models/Qwen3-0.6B-Q8_0.gguf}
 [ -f "$model" ] || { echo "fail: model not found at $model"; exit 1; }

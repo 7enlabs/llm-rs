@@ -247,6 +247,43 @@ pub fn gemv_q6k(p: &PackedQ6K, act: &ActQ8) -> Vec<f32> {
     out
 }
 
+/// Every value of a packed matrix, in row major order.
+///
+/// The batched integer kernel only understands four bit and eight bit blocks, and `ffn_down` is six
+/// bit, so it is expanded once at load: one matrix per layer, run per token it cost a quarter of the
+/// pass, run in the tile it costs a fifteenth.
+pub fn to_f32(p: &PackedQ6K) -> Vec<f32> {
+    let bpr = p.cols / QK_K;
+    let mut out = vec![0f32; p.rows * p.cols];
+    for r in 0..p.rows {
+        for b in 0..bpr {
+            let lb = (r * bpr + b) * 128;
+            let hb = (r * bpr + b) * 64;
+            let sb = (r * bpr + b) * 16;
+            let base = r * p.cols + b * QK_K;
+            for n in 0..2 {
+                let (qlo, qho, sco) = (lb + n * 64, hb + n * 32, sb + n * 8);
+                for l in 0..32usize {
+                    let is = l / 16;
+                    let q1 = ((p.ql[qlo + l] & 0x0f) | ((p.qh[qho + l] & 3) << 4)) as i32 - 32;
+                    let q2 = ((p.ql[qlo + l + 32] & 0x0f) | (((p.qh[qho + l] >> 2) & 3) << 4))
+                        as i32
+                        - 32;
+                    let q3 = ((p.ql[qlo + l] >> 4) | (((p.qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 =
+                        ((p.ql[qlo + l + 32] >> 4) | (((p.qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
+                    let b0 = base + n * 128;
+                    out[b0 + l] = p.sc[sco + is] * q1 as f32;
+                    out[b0 + l + 32] = p.sc[sco + is + 2] * q2 as f32;
+                    out[b0 + l + 64] = p.sc[sco + is + 4] * q3 as f32;
+                    out[b0 + l + 96] = p.sc[sco + is + 6] * q4 as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,41 +326,4 @@ mod tests {
             assert!(rel < 2e-3, "got {got}, want {want}, relative {rel:.6}");
         }
     }
-}
-
-/// Every value of a packed matrix, in row major order.
-///
-/// The batched integer kernel only understands four bit and eight bit blocks, and `ffn_down` is six
-/// bit, so it is expanded once at load: one matrix per layer, run per token it cost a quarter of the
-/// pass, run in the tile it costs a fifteenth.
-pub fn to_f32(p: &PackedQ6K) -> Vec<f32> {
-    let bpr = p.cols / QK_K;
-    let mut out = vec![0f32; p.rows * p.cols];
-    for r in 0..p.rows {
-        for b in 0..bpr {
-            let lb = (r * bpr + b) * 128;
-            let hb = (r * bpr + b) * 64;
-            let sb = (r * bpr + b) * 16;
-            let base = r * p.cols + b * QK_K;
-            for n in 0..2 {
-                let (qlo, qho, sco) = (lb + n * 64, hb + n * 32, sb + n * 8);
-                for l in 0..32usize {
-                    let is = l / 16;
-                    let q1 = ((p.ql[qlo + l] & 0x0f) | ((p.qh[qho + l] & 3) << 4)) as i32 - 32;
-                    let q2 = ((p.ql[qlo + l + 32] & 0x0f) | (((p.qh[qho + l] >> 2) & 3) << 4))
-                        as i32
-                        - 32;
-                    let q3 = ((p.ql[qlo + l] >> 4) | (((p.qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
-                    let q4 =
-                        ((p.ql[qlo + l + 32] >> 4) | (((p.qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
-                    let b0 = base + n * 128;
-                    out[b0 + l] = p.sc[sco + is] * q1 as f32;
-                    out[b0 + l + 32] = p.sc[sco + is + 2] * q2 as f32;
-                    out[b0 + l + 64] = p.sc[sco + is + 4] * q3 as f32;
-                    out[b0 + l + 96] = p.sc[sco + is + 6] * q4 as f32;
-                }
-            }
-        }
-    }
-    out
 }

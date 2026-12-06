@@ -338,8 +338,8 @@ mod tests {
                 b[2] = 0x00;
                 b[3] = 0x0c;
             }
-            for i in 4..size {
-                b[i] = (rnd() % 256) as u8;
+            for slot in b.iter_mut().skip(4) {
+                *slot = (rnd() % 256) as u8;
             }
             let y = dequant_by_name(kind, &b).expect(kind);
             assert_eq!(y.len(), values, "{kind} length");

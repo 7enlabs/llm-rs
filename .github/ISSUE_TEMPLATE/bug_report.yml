@@ -1,0 +1,39 @@
+name: Bug
+description: Something measured or observed is wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Numbers beat adjectives. A report with the command, the model, and the output is
+        actionable; one with "it is slow" is not.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command you ran, the model file, and the output, pasted as text.
+      placeholder: |
+        $ ./target/release/llm-gen models/Qwen3-0.6B-Q4_K_M.gguf "hello" 8
+        ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and why
+  - type: input
+    id: version
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse --short HEAD`
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: CPU model, core count, and the flags that matter (`grep -m1 flags /proc/cpuinfo`)
+  - type: checkboxes
+    id: gate
+    attributes:
+      label: Before filing
+      options:
+        - label: I ran `scripts/check.sh` and it passes, or I pasted what it says

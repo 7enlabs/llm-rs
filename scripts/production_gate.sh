@@ -32,6 +32,7 @@ fail() { printf 'FAIL  %-46s %s\n' "$1" "$2"; fails=$((fails + 1)); }
 [ -x "$gen" ] || { echo "build first: cargo build --release --bin llm-gen" >&2; exit 2; }
 
 median() {
+  # shellcheck disable=SC2317 # reachable, shellcheck only sees the function body
   python3 -c '
 import statistics, sys
 v = sorted(float(x) for x in sys.argv[1:])
@@ -139,13 +140,24 @@ done
 
 # T3: kernel streaming bandwidth, measured on a matrix of a few hundred MB, not through cache
 if [ -x "$stream" ]; then
-  out=$("$stream" "$model" 1024 3 2>/dev/null)
+  t3err=$(mktemp)
+  out=$("$stream" "$model" 1024 3 2>"$t3err")
+  t3rc=$?
   q6=$(printf '%s\n' "$out" | grep -oE 'v2 +[0-9.]+ GB/s' | grep -oE '[0-9.]+' | sort -rn | head -1)
   # Q4_K: report both kernels, because the default is v2 and the old v1 is still one
   # env flag away. Both numbers count real traffic, so both are comparable with the
   # ceiling.
   q4=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v2 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
   q4v1=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v1 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
+  # No numbers at all is not a bandwidth of zero, it is the wrong model or a broken probe. The
+  # first attempt at this gate ran on an Q8_0 file and printed three `n/a GB/s  (target 26)`
+  # failures that named neither the model nor the reason. Quote the probe instead.
+  if [ -z "$q6$q4$q4v1" ]; then
+    why=$(head -1 "$t3err")
+    fail "T3 stream bandwidth" "no numbers from q4kstream (rc=$t3rc): ${why:-it printed nothing} - this gate needs a Q4_K model, got $model"
+    rm -f "$t3err"
+  else
+  rm -f "$t3err"
   # The threshold is a share of the ceiling measured moments ago, not a number from another
   # day: 60% of the machine's own single-thread stream rate. A fixed 26 GB/s failed on a slow
   # neighbour an hour after passing on the same binary.
@@ -168,6 +180,7 @@ if [ -x "$stream" ]; then
       fail "T3 stream bandwidth, $name" "${val:-n/a} GB/s (target $t3_target)"
     fi
   done
+  fi
 else
   fail "T3 stream bandwidth" "no q4kstream binary"
 fi
@@ -193,6 +206,10 @@ for _ in 1 2 3 4 5; do
 done
 if [ -n "$t4s" ]; then
   ms=$(python3 -c "print(f'{float('$t4s')*1000:.0f}')")
+  # The number that started spec 012: llama.cpp prefills the same shape in 162 ms on its own box.
+  # Printed every run so a reader sees the distance without opening a note, and never gated,
+  # because it was measured on different hardware against a different model file.
+  note "T4 against llama.cpp" "$ms ms ($(python3 -c "print(f'{float('$ms')/162:.2f}')")x of the 162 ms reference, not gating)"
 
   # T4 is a latency, and latency on a shared box tracks the box. What the prompt pass actually
   # earns is reuse: eight tokens share one pass, so it sustains several times the ceiling a
@@ -225,28 +242,41 @@ else
 fi
 
 # T7 second clause: how far the quantised path is from an f32 output matrix.
-# The spec used to claim a relative logit error of 5e-3 without ever measuring it. It is
-# measured now, and reported as a number rather than a bar, because the bar was invented.
+# The spec used to claim a relative logit error of 5e-3 without ever measuring it. The first attempt
+# here generated 24 tokens in each mode and compared row by row, which compares different contexts as
+# soon as the two runs pick a different token: it read top-1 14/24 and told us nothing about quantisation.
+# One token per prompt, eight prompts, pins both runs to the same context.
 lg=$(mktemp -d)
-prompt7="The capital of Vietnam is"
-LLM_RS_THREADS=4 LLM_RS_DUMP_LOGITS="$lg/q6.bin" "$gen" "$model" "$prompt7" 24 0 >/dev/null 2>&1
-LLM_RS_THREADS=4 LLM_RS_EMBD_KIND=f32 LLM_RS_DUMP_LOGITS="$lg/f32.bin" "$gen" "$model" "$prompt7" 24 0 >/dev/null 2>&1
-if [ -s "$lg/q6.bin" ] && [ -s "$lg/f32.bin" ]; then
-  q7=$(python3 - "$lg/q6.bin" "$lg/f32.bin" <<'EOF'
-import array, math, sys
-a=array.array("f"); a.frombytes(open(sys.argv[1],"rb").read())
-b=array.array("f"); b.frombytes(open(sys.argv[2],"rb").read())
-n=len(a)//151936
-agree=0; rel=[]
-for i in range(n):
-    x=a[i*151936:(i+1)*151936]; y=b[i*151936:(i+1)*151936]
-    if max(range(151936), key=lambda j: x[j])==max(range(151936), key=lambda j: y[j]): agree+=1
-    rel.append(math.sqrt(sum((p-q)**2 for p,q in zip(x,y))/sum(q*q for q in y)))
-rel.sort()
-print(f"top-1 {agree}/{n}, relative logit error median {rel[n//2]:.2e}")
+t7=$(python3 - "$gen" "$model" "$lg" <<'EOF'
+import array, math, statistics, subprocess, sys, os
+gen, model, d = sys.argv[1:4]
+prompts = ["The capital of Vietnam is", "Once upon a time there was", "def add(a, b):",
+           "1 2 3 4 5 6 7", "Translate: hello world =", "The largest planet is",
+           "Q: what is 2+2? A:", "Bai tho ve que huong:"]
+rows = []
+for i, p in enumerate(prompts):
+    q, f = os.path.join(d, f"q{i}.bin"), os.path.join(d, f"f{i}.bin")
+    base = dict(os.environ, LLM_RS_THREADS="4")
+    subprocess.run([gen, model, p, "1", "0"], env=dict(base, LLM_RS_DUMP_LOGITS=q), capture_output=True)
+    subprocess.run([gen, model, p, "1", "0"],
+                   env=dict(base, LLM_RS_EMBD_KIND="f32", LLM_RS_DUMP_LOGITS=f), capture_output=True)
+    a = array.array("f"); a.frombytes(open(q, "rb").read())
+    b = array.array("f"); b.frombytes(open(f, "rb").read())
+    x, y = a[:151936], b[:151936]
+    agree = max(range(151936), key=lambda j: x[j]) == max(range(151936), key=lambda j: y[j])
+    rel = math.sqrt(sum((u - v) ** 2 for u, v in zip(x, y)) / sum(v * v for v in y))
+    rows.append((agree, rel))
+agree = sum(1 for ok, _ in rows if ok)
+med = statistics.median([r for _, r in rows])
+print(f"top-1 {agree}/{len(rows)}, relative logit error median {med:.2e}")
+sys.exit(0 if agree == len(rows) and med < 3e-2 else 1)
 EOF
 )
-  note "T7 logits against an f32 output matrix" "$q7"
+t7rc=$?
+if [ "$t7rc" -eq 0 ]; then
+  pass "T7 logits against an f32 output matrix" "$t7"
+else
+  fail "T7 logits against an f32 output matrix" "$t7 (bar: every prompt agrees, median under 3e-2)"
 fi
 rm -rf "$lg"
 

@@ -177,3 +177,16 @@ a kernel no run reaches is what spec 006 already deleted once.
 
 Status of the item: four experiments, four negatives, each with a number. The prompt pass stays at
 302 tok/s on this box, and the honest place for the next hour is not another kernel width.
+
+## Amendment, 2026-12-05: the tile buys unpack amortisation, not bandwidth
+
+Spec 006 now carries the measurement, so it is stated once there and only its consequence here.
+DRAM traffic over a prompt is flat in tokens (411,8 MB at 10 tokens, 551,2 MB at 54), while prefill
+time grows with tokens. The prompt pass on this box is therefore instruction bound, and the 3,3x gap
+to llama.cpp is instructions per weight, not bytes per second.
+
+The acceptance number below stays as written (260 ms at 129 tokens, four threads, parity and decode
+gates green), but the reason to build the tile changes: one unpack, one scale load, and one weight
+read serving many activations, so the per weight instruction count falls. A candidate that only
+reduces bytes moved, without reducing instructions per weight, does not address the measured
+bottleneck and should be rejected at review rather than built.
