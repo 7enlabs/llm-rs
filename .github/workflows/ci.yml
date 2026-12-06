@@ -10,6 +10,9 @@ on:
 
 jobs:
   check:
+    # The job is the Linux one: x86_64 tests, then the same tests for aarch64 under qemu. It used
+    # to show up as just "check" next to "macos" and "windows", which read as if Linux were missing.
+    name: linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
