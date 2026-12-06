@@ -357,3 +357,11 @@ Prefill median over twelve alternating runs each, 576 tokens, four threads: **1.
 So the default is 256 now, and the new binary run without the variable gives 1.59-1.74 s on the 576 token prompt against 1.99 for the old default, with the same 48 tokens generated as at 32.
 
 This also explains the factor of seven in the previous update without a kernel bug: `gemm_real` reaches 1184 GFLOP/s on one 1 MB matrix that stays in L3 across its three reps, while the pass streams 390 MB per chunk, cold. At 32 activations per weight byte the pass is streaming-limited, and the honest lever is fewer, bigger passes rather than a faster tile. The `LLM_RS_I8=1` path stays out of the default for the same reason: int8 doubles the bytes on the wire, and at 32 activations those bytes are what the pass is waiting on.
+
+## Update 2026-12-06: where the 1.7 s goes now, and why more threads do not help
+
+576 tokens, chunk 256, three runs: prefill 1689, 1709, 1775 ms. Of that `mm_batch` 1262-1291, `serial` 346-403, `other` 81, `blocked` 258-290, `attention` 211-266, `norm+quant` 35, `silu` 36, `rope` 41, `kvstore` 14. Worker time 910 ms per thread, q4k inside it 632 at the counter's 12.9 GB/s.
+
+Thread scaling on the same prompt, two runs each: 1 thread 5.24 s, 2 threads 2.05 s, 3 threads 1.71 s, 4 threads 1.70 s. One to two is 2.6x, three to four is 1.03x. The box reports four logical cores and behaves like two physical ones, so the pool has no headroom left and `blocked` is already 15% of the pass. Adding threads is a dead end here; that is a property of this VM, not of the code.
+
+The pass is at 686 GFLOP / 1.70 s = 404 GFLOP/s, 202 per physical core, against the 1184 GFLOP/s one matrix reaches hot. The specific suspicion is that with a 256 token chunk the four-row dispatch runs 64 times per matrix and unpacks the same 4-bit weights each time. Switching representation to test that does not work: at chunk 256 the `LLM_RS_I8=1` path still measures 3.05, 3.95, 2.67 s against 1.67, 1.88, 1.73, so packed int8 weights are slower here even with the chunk that suits them, and its kernel has its own problem. The unpack cost therefore needs a counter of its own inside the q4k batched kernel rather than an A/B of representations.
