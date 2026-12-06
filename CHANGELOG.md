@@ -6,6 +6,20 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Gemma 2
+- `gemma2` files load and answer: four RMS normalisations per layer (one after attention, one after
+  the feed forward, each on that block's output before the residual), the embedding scaled by the
+  square root of the hidden size, GeGLU in the FFN, `cap * tanh(x / cap)` on the attention scores
+  (50) and on the final logits (30), and a 4096 position sliding window on the even layers.
+- The tokenizer learned `tokenizer.ggml.add_space_prefix`: Gemma sets it false, so `The` is id 651
+  and `▁The` is 714, two different tokens. Reading it wrong turned the first token of every prompt
+  into 714 where llama.cpp has 651; the ids now match exactly (`2 651 6037 576 6081 603`).
+- Verified against llama.cpp on a 2B `gemma2` Q4_K_M: ids identical, top logits
+  `476 26.54 | 2247 26.02 | 3836 25.99` against `476 26.45 | 3836 26.08 | 2247 26.00` (top-1 same,
+  the next two swap by 0.08, gap on top-1 0.35%). Text: `The capital of France is` ->
+  `a city of contrasts. It is a city of history, culture, fashion, and modernity` at 23-33 tok/s
+  on four cores.
+
 ### Q5_K, vectorised
 - The Q5_K row path sums in integers, 32 values at a time: `sum(q * a)` and `sum(a)` per group,
   then `d * s` and `dmin * m` applied once per group. Same expression as the scalar path, with the
