@@ -1,0 +1,8 @@
+[package]
+name = "llm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal CPU inference primitives: GGUF reader, quantized dequant, int8 GEMV."
+
+[dependencies]

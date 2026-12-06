@@ -1,0 +1,100 @@
+name: bench-platform
+
+# Manual only: it downloads a 400 MB model and runs 10 prefill passes, which is fine on a person's
+# click and wasteful on every push.
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    name: prefill on ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64 linux
+          - os: ubuntu-24.04-arm
+            label: aarch64 linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: cargo build --release --locked --bin llm-prefill --bin llm-gen --bin llm-serve
+      # The kernels under the numbers have per-target versions, and the only machine that can say
+      # whether the arm one agrees with the scalar loop is an arm machine. This is that machine.
+      - name: the library's own tests
+        run: cargo test --release --locked --lib
+      - name: what this machine is
+        run: |
+          uname -m
+          (lscpu | grep -E '^Model name|^CPU\(s\)|^Flags' | cut -c1-160) || true
+          ./target/release/llm-prefill --version 2>/dev/null || true
+      - name: model
+        run: curl -sSL --retry 3 -o /tmp/m.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf" && ls -l /tmp/m.gguf
+      - name: prompt
+        run: python3 -c "print('the quick brown fox jumps over the lazy dog ' * 40)" > /tmp/p.txt
+      # Two runs, because one number cannot separate the two things being compared: one worker on
+      # each platform isolates the kernel and the CPU, three workers shows what threading adds.
+      - name: prefill, one worker
+        run: LLM_RS_THREADS=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
+      - name: prefill, three workers
+        run: LLM_RS_THREADS=3 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
+      # Prefill is one axis; serving is another. A token generated reads every weight once, so
+      # decode bytes per second says whether the machine is reading weights as fast as it can, and
+      # that is the number to compare across platforms, not the tok/s alone.
+      - name: decode, one worker
+        run: LLM_RS_THREADS=1 ./target/release/llm-gen /tmp/m.gguf "The quick brown fox jumps over the lazy dog" 64
+      - name: decode, three workers
+        run: LLM_RS_THREADS=3 ./target/release/llm-gen /tmp/m.gguf "The quick brown fox jumps over the lazy dog" 64
+      # The endpoint is only real if something other than curl inside the test can talk to it.
+      # This starts the server the way a caller would, waits for /health, posts a completion and
+      # checks a wrong route is refused, so a broken router fails the bench instead of shipping.
+      - name: the endpoint answers
+        run: |
+          set -euo pipefail
+          LLM_RS_PORT=18088 ./target/release/llm-serve /tmp/m.gguf &
+          for _ in $(seq 1 90); do
+            if curl -fsS -m 2 http://127.0.0.1:18088/health > /tmp/health.json 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat /tmp/health.json; echo
+          curl -fsS -m 300 -X POST http://127.0.0.1:18088/v1/completions \
+            -H 'content-type: application/json' \
+            -d '{"prompt":"The quick brown fox jumps over the lazy dog","max_tokens":16,"temperature":0.0}' \
+            | tee /tmp/comp.json; echo
+          curl -sS -o /dev/null -w 'unknown route -> %{http_code}\n' http://127.0.0.1:18088/nope
+          kill %1 || true
+      # Decode reaches 17.7 GB/s on arm doing the same unpack per byte that prefill does at 4.6, so
+      # the gap is not the nibbles, it is which dot the prefill path uses. This runs the integer
+      # prefill next to the float one, same machine, same pass count, so the pair is comparable.
+      - name: prefill with the integer path, one worker
+        run: |
+          set +e
+          out=$(LLM_RS_THREADS=1 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12 2>&1)
+          rc=$?
+          echo "$out"
+          # On a target without the integer prefill this refuses by design. Printing the refusal is
+          # the measurement; failing the job would hide the numbers that come after it.
+          [ $rc -eq 0 ] || echo "integer prefill unavailable on this runner (rc=$rc): that is the finding"
+      - name: prefill with the integer path, three workers
+        run: |
+          set +e
+          out=$(LLM_RS_THREADS=3 LLM_RS_I8=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 12 2>&1)
+          rc=$?
+          echo "$out"
+          # On a target without the integer prefill this refuses by design. Printing the refusal is
+          # the measurement; failing the job would hide the numbers that come after it.
+          [ $rc -eq 0 ] || echo "integer prefill unavailable on this runner (rc=$rc): that is the finding"
+      # Before calling prefill compute bound, split the compute. The phase report says how much of
+      # a pass is the weight matmuls and how much is attention over the tokens already seen; only
+      # the first of those is the nibble path.
+      - name: where the prompt pass spends its time
+        run: LLM_RS_THREADS=3 LLM_RS_PHASE=1 ./target/release/llm-prefill /tmp/m.gguf /tmp/p.txt 3
+      - name: the level this build reports
+        run: cargo run -q --release --example level

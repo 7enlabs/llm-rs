@@ -1,0 +1,13 @@
+[package]
+name = "llm-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GEMV benchmark against a real GGUF tensor."
+
+[dependencies]
+llm-core = { path = "../llm-core" }
+
+[[bin]]
+name = "llm-bench"
+path = "src/main.rs"

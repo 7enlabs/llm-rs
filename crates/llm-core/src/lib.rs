@@ -1,0 +1,34 @@
+//! Minimal CPU inference primitives.
+//!
+//! Deliberate scope: no dependencies, no allocator in the hot path, and every
+//! kernel has a scalar reference used by tests.
+//!
+//! Layers:
+//! - [`gguf`]: read GGUF headers, metadata and tensor bytes (range reads allowed)
+//! - [`dequant`]: Q4_0, Q8_0, Q4_K, Q6_K dequantization, ported from ggml
+//! - [`quant`]: f32 to int8 activation quantization, one scale per 32 values
+//! - [`gemv`]: int8 matrix-vector product, AVX2 with a scalar fallback
+
+pub mod config;
+pub mod dequant;
+pub mod formats;
+#[cfg(target_arch = "x86_64")]
+pub mod gemm_i8;
+pub mod gemv;
+pub mod gguf;
+pub mod model;
+pub mod packed;
+pub mod packed4;
+pub mod pool;
+pub mod q4k;
+pub mod q4k_v2;
+pub mod q5k;
+pub mod q6k;
+pub mod q6k_v2;
+pub mod quality;
+pub mod quant;
+pub mod stage;
+pub mod state;
+pub mod tokenizer;
+
+pub use gguf::Gguf;

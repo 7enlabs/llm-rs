@@ -1,0 +1,96 @@
+name: release
+# Tagged builds: linux (x86 64, arm64), macOS (arm64, x86 64), windows (x86 64).
+#
+# Five artifacts over three operating systems. aarch64 linux joined on 2026-12-03, the day
+# `cargo check --target aarch64-unknown-linux-gnu --all-targets` reached zero errors, with the CI
+# job that keeps it there in the same commit. macOS joined the same day, after the account was
+# given runner access; `ci.yml` carries a macOS test job so a missing runner fails on a push
+# rather than on a tag.
+# Every `${{ }}` below is a value from this file's own matrix, never from an event payload, and
+# every shell use of the tag name is quoted. Nothing here takes untrusted input.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          # macOS joined once the account had runner access, and the label matters: the versioned
+          # ones fail instantly here (`macos-14` never reached a step, `macos-13` sat queued for
+          # fifteen minutes with no runner), while `macos-latest` runs. Both apple targets use that
+          # label; the arm64 SDK builds the x86_64 slice too.
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: cross linker for aarch64 linux
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin llm-gen --bin kinds
+
+      - name: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="llm-rs-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "$stage"
+          ext=""
+          case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
+          cp "target/${{ matrix.target }}/release/llm-gen$ext" "$stage/"
+          cp "target/${{ matrix.target }}/release/kinds$ext" "$stage/"
+          cp README.md "$stage/" 2>/dev/null || true
+          # MIT carries an attribution requirement; shipping a binary archive without the licence
+          # text is a defect in the artefact, not a documentation nicety.
+          cp LICENSE "$stage/"
+          cp CHANGELOG.md "$stage/" 2>/dev/null || true
+          cp specs/004-production-engine/review-2026-12-03.md "$stage/ENGINE-NOTES.md" 2>/dev/null || true
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "$stage.zip" "$stage" >/dev/null
+            echo "asset=$stage.zip" >> "$GITHUB_ENV"
+          else
+            tar czf "$stage.tar.gz" "$stage"
+            echo "asset=$stage.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - name: attach to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "x86_64 builds: linux, macOS, windows. These need a CPU with AVX2, which every x86_64 machine from the last decade has. aarch64 is not built yet: the tree does not compile for it."
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber

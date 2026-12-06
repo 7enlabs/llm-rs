@@ -1,0 +1,3446 @@
+//! Qwen3-style decoder: embeddings, per-layer attention with GQA, SwiGLU FFN,
+//! and a tied output projection.
+//!
+//! Every matmul goes through the packed int8 GEMV, so a decode step reads model
+//! weights once and nothing else. Activations are quantized per 32 values, the
+//! same shape as the assembly engine this crate is modelled on.
+
+use std::collections::HashMap;
+use std::io;
+
+use crate::gguf::{Gguf, Value};
+use crate::packed::{gemv_fast, pack_q8_0, PackedQ8};
+use crate::pool::Pool;
+use crate::q4k::{gemv_q4k, pack_q4_k, PackedQ4K};
+use crate::q4k_v2::PackedQ4KV2;
+use crate::q6k::{gemv_q6k, pack_q6_k, PackedQ6K};
+use crate::q6k_v2::PackedQ6KV2;
+use crate::quant::{quantize, ActQ8};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub n_layer: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub n_embd: usize,
+    pub n_ffn: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub vocab: usize,
+    pub ctx: usize,
+}
+
+/// Weight matrix in one of the two quantized layouts this crate implements.
+#[derive(Debug)]
+pub enum Mat {
+    Q8(PackedQ8),
+    /// Q8_0 with four rows interleaved, see [`crate::packed4`].
+    Q8x4(crate::packed4::PackedQ8x4),
+    Q4K(PackedQ4K),
+    Q4KV2(PackedQ4KV2),
+    Q6KV2(PackedQ6KV2),
+    Q6K(PackedQ6K),
+    /// Q5_K blocks, 174 bytes per 256 values, see [`crate::q5k`].
+    Q5K(crate::q5k::PackedQ5K),
+    /// Plain f32 weights, used for F16 tensors and small matrices.
+    F32 {
+        data: Vec<f32>,
+        rows: usize,
+        cols: usize,
+    },
+    /// Any other block type: kept as raw bytes and dequantized per row.
+    /// Correct for every type ggml defines, just slower than a native kernel.
+    Raw {
+        raw: Vec<u8>,
+        kind: String,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+}
+
+impl Mat {
+    /// Bytes the kernel actually reads for one pass over this matrix.
+    pub fn read_bytes(&self) -> usize {
+        match self {
+            Mat::Q4KV2(p) => {
+                p.qs.len() + p.sc.len() * 2 + p.mn.len() + (p.d.len() + p.dmin.len()) * 4
+            }
+            Mat::Q6KV2(p) => p.ql.len() + p.qh.len() + p.si.len() + p.d.len() * 4,
+            Mat::Q8(p) => p.q.len() + p.scales.len() * 4,
+            Mat::Q8x4(p) => p.q.len() + p.scales.len() * 4,
+            Mat::Q4K(p) => p.qs.len() + (p.sc.len() + p.mn.len()) * 4,
+            Mat::Q6K(p) => p.ql.len() + p.qh.len() + p.sc.len() * 4,
+            Mat::Q5K(p) => p.bytes(),
+            Mat::F32 { data, .. } => data.len() * 4,
+            Mat::Raw { raw, .. } => raw.len(),
+        }
+    }
+}
+
+/// Coarse phase timers, off unless `LLM_RS_PHASE` is set. They exist because the
+/// microbenchmarks kept disagreeing with the model: a kernel can be 30 percent
+/// faster on a warm tensor and change nothing here, so the model itself has to say
+/// where its time goes.
+pub mod phase {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static MATMUL: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN: AtomicU64 = AtomicU64::new(0);
+    pub static NORM_QUANT: AtomicU64 = AtomicU64::new(0);
+    pub static Q4: AtomicU64 = AtomicU64::new(0);
+    pub static Q6: AtomicU64 = AtomicU64::new(0);
+    /// The single 151936 x 1024 matrix that produces logits: 127 MB of every token.
+    pub static LOGITS: AtomicU64 = AtomicU64::new(0);
+    /// Bytes of weights read, so throughput per token is measured, not assumed.
+    pub static BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Time and bytes per matrix size bucket: small (<1.5k rows), medium (<4k), large.
+    pub static SMALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static SMALL_B: AtomicU64 = AtomicU64::new(0);
+    pub static MED_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MED_B: AtomicU64 = AtomicU64::new(0);
+    pub static LARGE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LARGE_B: AtomicU64 = AtomicU64::new(0);
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static OTH: AtomicU64 = AtomicU64::new(0);
+    /// The whole prefill call, and the part of it that went through `mm_batch`. The difference is
+    /// the answer to "where does the rest go": everything else in a prefill pass.
+    pub static PREFILL: AtomicU64 = AtomicU64::new(0);
+    pub static BATCH: AtomicU64 = AtomicU64::new(0);
+    /// Time the caller spent blocked on the workers. `prefill` minus this is caller work.
+    pub static WAIT: AtomicU64 = AtomicU64::new(0);
+    pub static PRE_ATTN: AtomicU64 = AtomicU64::new(0);
+    /// The four buckets that the "outside the kernels" remainder was hiding in.
+    pub static ROPE: AtomicU64 = AtomicU64::new(0);
+    pub static SILU: AtomicU64 = AtomicU64::new(0);
+    pub static ATTVEC: AtomicU64 = AtomicU64::new(0);
+    /// The three suspects that `rest` was made of, named so the remainder can be read as `rest` again.
+    /// `kvstore` is the f16 write of one token's keys and values into the cache, `resid` is the two
+    /// residual adds of a layer, and `attnq` is quantising a finished attention vector for `wo`.
+    pub static KVSTORE: AtomicU64 = AtomicU64::new(0);
+    /// The per-head normalisation of q and k inside the prefill loop. `norm+quant` measured the
+    /// quantiser alone, so the norm of every head had no name and hid inside `rest`.
+    pub static NORMH: AtomicU64 = AtomicU64::new(0);
+    pub static RESID: AtomicU64 = AtomicU64::new(0);
+    pub static ATTNQ: AtomicU64 = AtomicU64::new(0);
+    /// Nanoseconds spent inside pool workers actually running kernels. `MATMUL` and `BATCH` both
+    /// measure the caller's dispatch, which is why 51 ms of an 83 ms prompt pass had no name: the
+    /// work was in the workers and no counter looked there.
+    pub static WORKER: AtomicU64 = AtomicU64::new(0);
+    /// How many workers the pool runs, so a summed worker time can be compared with wall clock.
+    pub static WORKERS: AtomicU64 = AtomicU64::new(1);
+    /// The same worker nanoseconds, split by weight format, so "the kernel is 52 ms" says which
+    /// kernel.
+    pub static WQ4: AtomicU64 = AtomicU64::new(0);
+    pub static WQ6: AtomicU64 = AtomicU64::new(0);
+    pub static WOTHER: AtomicU64 = AtomicU64::new(0);
+    /// Weight bytes actually read, per format, so the kernel counters can be read as GB/s instead
+    /// of milliseconds. Milliseconds alone cannot tell "this format is slower" from "this format has
+    /// more weights".
+    pub static OSINGLE: AtomicU64 = AtomicU64::new(0);
+    pub static OLEGACY: AtomicU64 = AtomicU64::new(0);
+    pub static WQ4_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static WQ6_BYTES: AtomicU64 = AtomicU64::new(0);
+    static ON: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    pub fn enabled() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            u64::MAX => {
+                let on = crate::config::get().phase as u64;
+                ON.store(on, Ordering::Relaxed);
+                on == 1
+            }
+            v => v == 1,
+        }
+    }
+
+    #[inline]
+    pub fn add(counter: &AtomicU64, nanos: u128) {
+        counter.fetch_add(nanos as u64, Ordering::Relaxed);
+    }
+
+    /// Zeroes every counter, so `dump` reports one pass instead of a running total.
+    pub fn reset() {
+        for c in [
+            &MATMUL,
+            &ATTN,
+            &NORM_QUANT,
+            &Q4,
+            &Q6,
+            &LOGITS,
+            &BYTES,
+            &SMALL_NS,
+            &SMALL_B,
+            &MED_NS,
+            &MED_B,
+            &LARGE_NS,
+            &LARGE_B,
+            &CALLS,
+            &OTH,
+            &PREFILL,
+            &BATCH,
+            &WAIT,
+            &PRE_ATTN,
+            &ROPE,
+            &NORMH,
+            &SILU,
+            &ATTVEC,
+            &KVSTORE,
+            &RESID,
+            &ATTNQ,
+            &WORKER,
+            &WQ4,
+            &WQ6,
+            &WOTHER,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        WAIT.swap(0, Ordering::Relaxed);
+    }
+
+    pub fn dump() -> String {
+        let m = MATMUL.load(Ordering::Relaxed) as f64 / 1e6;
+        let a = ATTN.load(Ordering::Relaxed) as f64 / 1e6;
+        let nh = NORMH.load(Ordering::Relaxed) as f64 / 1e6;
+        let n = NORM_QUANT.load(Ordering::Relaxed) as f64 / 1e6;
+        let q4 = Q4.load(Ordering::Relaxed) as f64 / 1e6;
+        let q6 = Q6.load(Ordering::Relaxed) as f64 / 1e6;
+        let oth = OTH.load(Ordering::Relaxed) as f64 / 1e6;
+        let lg = LOGITS.load(Ordering::Relaxed) as f64 / 1e6;
+        let total = m + a + n;
+        let pf = PREFILL.load(Ordering::Relaxed) as f64 / 1e6;
+        let bt = BATCH.load(Ordering::Relaxed) as f64 / 1e6;
+        let pa = PRE_ATTN.load(Ordering::Relaxed) as f64 / 1e6;
+        let bytes = BYTES.load(Ordering::Relaxed) as f64 / 1e6;
+        let calls = CALLS.load(Ordering::Relaxed);
+        let rp = ROPE.load(Ordering::Relaxed) as f64 / 1e6;
+        let sl = SILU.load(Ordering::Relaxed) as f64 / 1e6;
+        let av = ATTVEC.load(Ordering::Relaxed) as f64 / 1e6;
+        let kv = KVSTORE.load(Ordering::Relaxed) as f64 / 1e6;
+        let rs = RESID.load(Ordering::Relaxed) as f64 / 1e6;
+        let aq = ATTNQ.load(Ordering::Relaxed) as f64 / 1e6;
+        let workers = WORKERS.load(Ordering::Relaxed).max(1) as f64;
+        let wk = WORKER.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let wq4 = WQ4.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let wq6 = WQ6.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let wother = WOTHER.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let osingle = OSINGLE.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let olegacy = OLEGACY.load(Ordering::Relaxed) as f64 / 1e6 / workers;
+        let q4b = WQ4_BYTES.load(Ordering::Relaxed) as f64;
+        let q6b = WQ6_BYTES.load(Ordering::Relaxed) as f64;
+        let q4gbs = if wk > 0.0 {
+            q4b / (WQ4.load(Ordering::Relaxed) as f64).max(1.0)
+        } else {
+            0.0
+        };
+        let q6gbs = if wk > 0.0 {
+            q6b / (WQ6.load(Ordering::Relaxed) as f64).max(1.0)
+        } else {
+            0.0
+        };
+        let rate = |ns: u64, b: u64| {
+            if ns == 0 {
+                0.0
+            } else {
+                b as f64 / ns as f64
+            }
+        };
+        let s = (
+            rate(
+                SMALL_NS.load(Ordering::Relaxed),
+                SMALL_B.load(Ordering::Relaxed),
+            ),
+            rate(
+                MED_NS.load(Ordering::Relaxed),
+                MED_B.load(Ordering::Relaxed),
+            ),
+            rate(
+                LARGE_NS.load(Ordering::Relaxed),
+                LARGE_B.load(Ordering::Relaxed),
+            ),
+        );
+        let bl = WAIT.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let cl = pf - bl;
+        // Everything the caller runs on its own thread once the weight jobs are away. The pool is
+        // idle for all of it, which is why this sum is the ceiling on what threads can buy.
+        let serial = a + rp + nh + sl + av + kv + rs + aq;
+        let other = pf - bt - serial;
+
+        format!(
+            "phases ms: matmul {m:.1} [q4k {q4:.1}, q6k {q6:.1}, other {oth:.1}] bytes {bytes:.0} MB logits {lg:.1} GB/s small {:.1} med {:.1} large {:.1} calls {calls} attention {a:.1} norm+quant {n:.1} accounted {total:.1} | prefill {pf:.1} of which mm_batch {bt:.1} prefill-attention {pa:.1} | rope {rp:.1} normh {nh:.1} silu {sl:.1} attnvec {av:.1} kvstore {kv:.1} resid {rs:.1} attnq {aq:.1} blocked {bl:.1} caller {cl:.1} worker/thread {wk:.1} [q4k {wq4:.1} ({q4gbs:.1} GB/s) q6k {wq6:.1} ({q6gbs:.1} GB/s) other {wother:.1} = single {osingle:.1} + legacy {olegacy:.1}] serial {serial:.1} other {other:.1}",
+            s.0,
+            s.1,
+            s.2,
+        )
+    }
+}
+
+impl Mat {
+    /// The variant name, for the messages that explain why a matrix took a fallback.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Mat::Q8(_) => "Q8",
+            Mat::Q8x4(_) => "Q8x4",
+            Mat::Q4K(_) => "Q4K",
+            Mat::Q4KV2(_) => "Q4KV2",
+            Mat::Q6KV2(_) => "Q6KV2",
+            Mat::Q6K(_) => "Q6K",
+            Mat::Q5K(_) => "Q5K",
+            Mat::F32 { .. } => "F32",
+            Mat::Raw { .. } => "Raw",
+        }
+    }
+
+    /// The whole matrix as f32, for the paths that want to requantise it themselves.
+    pub fn to_f32(&self) -> Option<Vec<f32>> {
+        match self {
+            Mat::Q6K(p) => Some(crate::q6k::to_f32(p)),
+            Mat::Q6KV2(p) => Some(crate::q6k_v2::to_f32(p)),
+            Mat::F32 { data, .. } => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            Mat::Q8(p) => p.rows,
+            Mat::Q8x4(p) => p.rows,
+            Mat::Q4K(p) => p.rows,
+            Mat::Q4KV2(p) => p.rows,
+            Mat::Q6KV2(p) => p.rows,
+            Mat::Q6K(p) => p.rows,
+            Mat::Q5K(p) => p.rows,
+            Mat::F32 { rows, .. } => *rows,
+            Mat::Raw { rows, .. } => *rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Mat::Q8(p) => p.cols,
+            Mat::Q8x4(p) => p.cols,
+            Mat::Q4K(p) => p.cols,
+            Mat::Q4KV2(p) => p.cols,
+            Mat::Q6KV2(p) => p.cols,
+            Mat::Q6K(p) => p.cols,
+            Mat::Q5K(p) => p.cols,
+            Mat::F32 { cols, .. } => *cols,
+            Mat::Raw { cols, .. } => *cols,
+        }
+    }
+
+    pub fn gemv(&self, act: &ActQ8) -> Vec<f32> {
+        match self {
+            Mat::Q8(p) => gemv_fast(p, act),
+            Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
+            Mat::Q4K(p) => gemv_q4k(p, act),
+            Mat::Q4KV2(p) => crate::q4k_v2::gemv(p, act.wide()),
+            Mat::Q6KV2(p) => crate::q6k_v2::gemv(p, act.wide()),
+            Mat::Q6K(p) => gemv_q6k(p, act),
+            Mat::Q5K(p) => crate::q5k::gemv(p, act.wide()),
+            Mat::F32 { data, rows, cols } => {
+                let x = crate::quant::dequantize(act);
+                let mut out = vec![0f32; *rows];
+                for r in 0..*rows {
+                    let w = &data[r * cols..(r + 1) * cols];
+                    let mut s = 0f32;
+                    for i in 0..*cols {
+                        s += w[i] * x[i];
+                    }
+                    out[r] = s;
+                }
+                out
+            }
+            Mat::Raw {
+                raw,
+                kind,
+                rows,
+                cols,
+                row_bytes,
+            } => {
+                let x = crate::quant::dequantize(act);
+                let mut out = vec![0f32; *rows];
+                for r in 0..*rows {
+                    let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                    let w = crate::formats::dequant_by_name(kind, bytes)
+                        .unwrap_or_else(|| vec![0f32; *cols]);
+                    let mut s = 0f32;
+                    for i in 0..*cols {
+                        s += w[i] * x[i];
+                    }
+                    out[r] = s;
+                }
+                out
+            }
+        }
+    }
+
+    /// Dequantize a single row to f32. Only the embedding table needs this.
+    pub fn row(&self, r: usize) -> Vec<f32> {
+        match self {
+            Mat::Q5K(p) => {
+                let bpr = p.cols / 256;
+                let mut out = Vec::with_capacity(p.cols);
+                for b in 0..bpr {
+                    out.extend_from_slice(&crate::q5k::dequantise_block(p.block(r, b)));
+                }
+                out
+            }
+            Mat::Q8x4(p) => crate::packed4::row_x4(p, r),
+            Mat::Q8(p) => {
+                let blocks = p.cols / 32;
+                (0..p.cols)
+                    .map(|i| p.q[r * p.cols + i] as f32 * p.scales[r * blocks + i / 32])
+                    .collect()
+            }
+            Mat::Q6KV2(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let bi = r * bpr + b;
+                    let ql = &p.ql[bi * 128..bi * 128 + 128];
+                    let qh = &p.qh[bi * 64..bi * 64 + 64];
+                    for n in 0..2usize {
+                        let (qlo, qho, sco) = (n * 64, n * 32, n * 8);
+                        for l in 0..32usize {
+                            let is = l / 16;
+                            let q1 = ((ql[qlo + l] & 0x0f) | ((qh[qho + l] & 3) << 4)) as i32 - 32;
+                            let q2 = ((ql[qlo + l + 32] & 0x0f) | (((qh[qho + l] >> 2) & 3) << 4))
+                                as i32
+                                - 32;
+                            let q3 =
+                                ((ql[qlo + l] >> 4) | (((qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                            let q4 = ((ql[qlo + l + 32] >> 4) | (((qh[qho + l] >> 6) & 3) << 4))
+                                as i32
+                                - 32;
+                            let b0 = b * 256 + n * 128 + l;
+                            out[b0] = p.d[bi] * p.si[bi * 16 + sco + is] as f32 * q1 as f32;
+                            out[b0 + 32] =
+                                p.d[bi] * p.si[bi * 16 + sco + is + 2] as f32 * q2 as f32;
+                            out[b0 + 64] =
+                                p.d[bi] * p.si[bi * 16 + sco + is + 4] as f32 * q3 as f32;
+                            out[b0 + 96] =
+                                p.d[bi] * p.si[bi * 16 + sco + is + 6] as f32 * q4 as f32;
+                        }
+                    }
+                }
+                out
+            }
+            Mat::Q4KV2(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let bi = r * bpr + b;
+                    for c in 0..4 {
+                        for i in 0..32 {
+                            let byte = p.qs[bi * 128 + c * 32 + i];
+                            out[b * 256 + c * 64 + i] =
+                                p.d[bi] * p.sc[bi * 8 + c * 2] as f32 * (byte & 0x0f) as f32
+                                    - p.dmin[bi] * p.mn[bi * 8 + c * 2] as f32;
+                            out[b * 256 + c * 64 + 32 + i] =
+                                p.d[bi] * p.sc[bi * 8 + c * 2 + 1] as f32 * (byte >> 4) as f32
+                                    - p.dmin[bi] * p.mn[bi * 8 + c * 2 + 1] as f32;
+                        }
+                    }
+                }
+                out
+            }
+            Mat::Q4K(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let qbase = (r * bpr + b) * 128;
+                    let sbase = (r * bpr + b) * 8;
+                    for c in 0..4 {
+                        for i in 0..32 {
+                            let byte = p.qs[qbase + c * 32 + i];
+                            out[b * 256 + c * 64 + i] =
+                                p.sc[sbase + c * 2] * (byte & 0x0f) as f32 - p.mn[sbase + c * 2];
+                            out[b * 256 + c * 64 + 32 + i] = p.sc[sbase + c * 2 + 1]
+                                * (byte >> 4) as f32
+                                - p.mn[sbase + c * 2 + 1];
+                        }
+                    }
+                }
+                out
+            }
+            Mat::Q6K(p) => {
+                let bpr = p.cols / 256;
+                let mut out = vec![0f32; p.cols];
+                for b in 0..bpr {
+                    let lbase = (r * bpr + b) * 128;
+                    let hbase = (r * bpr + b) * 64;
+                    let sbase = (r * bpr + b) * 16;
+                    for chunk in 0..2 {
+                        let ql = &p.ql[lbase + chunk * 64..lbase + chunk * 64 + 64];
+                        let qh = &p.qh[hbase + chunk * 32..hbase + chunk * 32 + 32];
+                        let sc = &p.sc[sbase + chunk * 8..sbase + chunk * 8 + 8];
+                        for j in 0..32 {
+                            let lo_a = ql[j];
+                            let lo_b = ql[j + 32];
+                            let hb = qh[j];
+                            let base = b * 256 + chunk * 128;
+                            for (slot, raw) in [
+                                (0usize, (lo_a & 0x0f) | ((hb & 3) << 4)),
+                                (32, (lo_b & 0x0f) | (((hb >> 2) & 3) << 4)),
+                                (64, (lo_a >> 4) | (((hb >> 4) & 3) << 4)),
+                                (96, (lo_b >> 4) | (((hb >> 6) & 3) << 4)),
+                            ] {
+                                let q = raw as i32 - 32;
+                                out[base + slot + j] = sc[slot / 16 + j / 16] * q as f32;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            Mat::F32 { data, cols, .. } => data[r * cols..(r + 1) * cols].to_vec(),
+            Mat::Raw {
+                raw,
+                kind,
+                cols,
+                row_bytes,
+                ..
+            } => {
+                let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                let mut v = crate::formats::dequant_by_name(kind, bytes)
+                    .unwrap_or_else(|| vec![0f32; *cols]);
+                v.truncate(*cols);
+                v
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Layer {
+    pub attn_norm: Vec<f32>,
+    pub wq: Mat,
+    pub q_norm: Vec<f32>,
+    pub wk: Mat,
+    pub k_norm: Vec<f32>,
+    pub wv: Mat,
+    pub wo: Mat,
+    pub ffn_norm: Vec<f32>,
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
+}
+
+/// One worker's share of the per-token block: its rows of q, k and v, its slots in the key and
+/// value caches, and the index of its first token in the pass.
+type TokenChunk<'a> = (
+    &'a mut [f32],
+    &'a mut [f32],
+    &'a mut [f32],
+    &'a mut [u16],
+    &'a mut [u16],
+    usize,
+);
+
+pub struct Model {
+    pub cfg: Config,
+    pub tok_embd: Mat,
+    pub layers: Vec<Layer>,
+    pub out_norm: Vec<f32>,
+}
+
+#[inline]
+pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mut sum = 0f32;
+    for v in x {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    x.iter().zip(w).map(|(a, b)| a * scale * b).collect()
+}
+
+/// Dot product of two f32 slices, vectorised. Attention spends most of its time here:
+/// 16 heads times positions times 128 values, in scalar loops.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot_avx2(a, b) };
+        }
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(x, y, acc);
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(acc);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    let mut sum = _mm_cvtss_f32(q);
+    while i < n {
+        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
+
+/// `out += w * src`, vectorised; the second half of the attention inner loop.
+#[inline]
+/// f32 to f16 and back, in software so the crate keeps zero dependencies. Used for the KV
+/// cache: one token reads about 44 MB of KV at 192 positions, twice the cost of storing it
+/// in half the bytes, and f16 is the normal precision for a cache like this.
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let man = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let man = man | 0x0080_0000;
+        let shift = 14 - exp;
+        let mut half = (man >> shift) as u16;
+        if (man >> (shift - 1)) & 1 == 1 {
+            half += 1;
+        }
+        return sign | half;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    let mut half = ((exp as u32) << 10) as u16 | (man >> 13) as u16;
+    if man & 0x1000 != 0 {
+        half += 1;
+    }
+    sign | half
+}
+
+#[inline]
+fn f16_to_f32_scalar(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            // subnormal: scale up by 2^14 and re-read
+            let mut e = -1i32;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            let e = (e + 15 + 127) as u32;
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// One token's attention over the cache rows written up to `pos`, for every head.
+///
+/// Kept a free function so the caller can run a chunk's tokens on several threads: with the chunk
+/// already in the cache, a token reads only rows at or before its own position.
+#[allow(clippy::too_many_arguments)]
+fn attn_one(
+    n_head: usize,
+    group: usize,
+    hd: usize,
+    inv: f32,
+    ctx: usize,
+    kv_dim: usize,
+    li: usize,
+    pos: usize,
+    kcache: &[u16],
+    vcache: &[u16],
+    q: &[f32],
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    for hh in 0..n_head {
+        let kvh = hh / group;
+        let qh = &q[hh * hd..(hh + 1) * hd];
+        let layer_base = li * ctx * kv_dim + kvh * hd;
+        let mut t = 0;
+        while t + 8 <= pos + 1 {
+            let s = dot8_f16(qh, &kcache[layer_base..], kv_dim, t, hd);
+            scores[t..t + 8].copy_from_slice(&s);
+            t += 8;
+        }
+        while t <= pos {
+            let kb = layer_base + t * kv_dim;
+            scores[t] = dot_f16(qh, &kcache[kb..kb + hd]);
+            t += 1;
+        }
+        for v in scores[..pos + 1].iter_mut() {
+            *v *= inv;
+        }
+        softmax_inplace(&mut scores[..pos + 1]);
+        let out = &mut out[hh * hd..(hh + 1) * hd];
+        let mut t = 0;
+        while t + 8 <= pos + 1 {
+            let mut w = [0f32; 8];
+            for (k, wt) in w.iter_mut().enumerate() {
+                *wt = scores[t + k];
+            }
+            axpy8_f16(out, w, &vcache[layer_base..], kv_dim, t, hd);
+            t += 8;
+        }
+        while t <= pos {
+            let vb = layer_base + t * kv_dim;
+            axpy_f16(out, scores[t], &vcache[vb..vb + hd]);
+            t += 1;
+        }
+    }
+}
+
+/// Store f32 values as f16.
+///
+/// Eight per instruction with F16C. The hardware rounds to nearest even; the scalar fallback below
+/// rounds ties away from zero, so the two differ by one ulp on an exact tie and nowhere else,
+/// which is about one value in eight thousand.
+pub fn store_f16(dst: &mut [u16], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+        unsafe { store_f16_avx2(dst, src) };
+        return;
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = f32_to_f16(*s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn store_f16_avx2(dst: &mut [u16], src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(src.as_ptr().add(i));
+        let h = _mm256_cvtps_ph::<0>(v);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, h);
+        i += 8;
+    }
+    while i < n {
+        dst[i] = f32_to_f16(src[i]);
+        i += 1;
+    }
+}
+
+pub fn dot_f16(a: &[f32], b: &[u16]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot_f16_avx2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            return unsafe { dot_f16_neon(a, b) };
+        }
+    }
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x * f16_to_f32_scalar(*y))
+        .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f16_avx2(a: &[f32], b: &[u16]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().add(i) as *const __m128i));
+        acc = _mm256_fmadd_ps(x, y, acc);
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(acc);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let q = _mm_add_ps(lo, hi);
+    let q = _mm_hadd_ps(q, q);
+    let q = _mm_hadd_ps(q, q);
+    let mut s = _mm_cvtss_f32(q);
+    while i < n {
+        s += *a.get_unchecked(i) * f16_to_f32_scalar(*b.get_unchecked(i));
+        i += 1;
+    }
+    s
+}
+
+/// One query against one cached row: the tail of the score loop, and the whole decode path.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn dot_f16_neon(a: &[f32], b: &[u16]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 4 <= n {
+        let x = vld1q_f32(a.as_ptr().add(i));
+        let y = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(b.as_ptr().add(i))));
+        acc = vfmaq_f32(acc, x, y);
+        i += 4;
+    }
+    let mut s = vaddvq_f32(acc);
+    while i < n {
+        s += *a.get_unchecked(i) * f16_to_f32_scalar(*b.get_unchecked(i));
+        i += 1;
+    }
+    s
+}
+
+pub fn axpy_f16(out: &mut [f32], w: f32, src: &[u16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { axpy_f16_avx2(out, w, src) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            unsafe { axpy_f16_neon(out, w, src) };
+            return;
+        }
+    }
+    for (o, s) in out.iter_mut().zip(src) {
+        *o += w * f16_to_f32_scalar(*s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f16_avx2(out: &mut [f32], w: f32, src: &[u16]) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(src.len());
+    let wv = _mm256_set1_ps(w);
+    let mut i = 0;
+    while i + 8 <= n {
+        let o = _mm256_loadu_ps(out.as_ptr().add(i));
+        let s = _mm256_cvtph_ps(_mm_loadu_si128(src.as_ptr().add(i) as *const __m128i));
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_fmadd_ps(wv, s, o));
+        i += 8;
+    }
+    while i < n {
+        *out.get_unchecked_mut(i) += w * f16_to_f32_scalar(*src.get_unchecked(i));
+        i += 1;
+    }
+}
+
+/// Four heads worth of dot products at once: `q` stays in registers while four positions
+/// stream past, so each position costs a load of its own K vector instead of reloading the
+/// query. Returns the four scores.
+#[inline]
+pub fn dot8_f16(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+        {
+            return unsafe { dot8_f16_avx512(q, k, stride, base, n) };
+        }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot8_f16_avx2(q, k, stride, base, n) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // fp16 doubles the lanes the conversion costs, and every phone-class core since 8.2 has
+        // it. Where it is missing the scalar loop below runs, unchanged.
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            return unsafe { dot8_f16_neon(q, k, stride, base, n) };
+        }
+    }
+    dot8_f16_scalar(q, k, stride, base, n)
+}
+
+/// The reference the vector kernels are checked against.
+fn dot8_f16_scalar(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    let mut out = [0f32; 8];
+    for (i, o) in out.iter_mut().enumerate() {
+        let start = (base + i) * stride;
+        *o = q
+            .iter()
+            .take(n)
+            .zip(&k[start..start + n])
+            .map(|(a, b)| a * f16_to_f32_scalar(*b))
+            .sum();
+    }
+    out
+}
+
+/// Eight positions' scores in one pass, four floats at a time. `q` stays in one register while the
+/// eight K rows stream past; the f16 conversion is what the fp16 extension is for, so without it
+/// the caller gets the scalar path rather than a half-vectorised one.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn dot8_f16_neon(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    use std::arch::aarch64::*;
+    let mut acc = [vdupq_n_f32(0.0); 8];
+    let mut i = 0;
+    while i + 4 <= n {
+        let qv = vld1q_f32(q.as_ptr().add(i));
+        for (lane, a) in acc.iter_mut().enumerate() {
+            let src = k.as_ptr().add((base + lane) * stride + i) as *const u16;
+            let kv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src)));
+            *a = vfmaq_f32(*a, qv, kv);
+        }
+        i += 4;
+    }
+    let mut out = [0f32; 8];
+    for (lane, o) in out.iter_mut().enumerate() {
+        let mut v = vaddvq_f32(acc[lane]);
+        let mut j = i;
+        while j < n {
+            v += *q.get_unchecked(j)
+                * f16_to_f32_scalar(*k.get_unchecked((base + lane) * stride + j));
+            j += 1;
+        }
+        *o = v;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot8_f16_avx2(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); 8];
+    let mut i = 0;
+    while i + 8 <= n {
+        let qv = _mm256_loadu_ps(q.as_ptr().add(i));
+        for (lane, a) in acc.iter_mut().enumerate() {
+            let src = k.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm256_cvtph_ps(_mm_loadu_si128(src as *const __m128i));
+            *a = _mm256_fmadd_ps(qv, kv, *a);
+        }
+        i += 8;
+    }
+    let mut out = [0f32; 8];
+    for lane in 0..8 {
+        let lo = _mm256_castps256_ps128(acc[lane]);
+        let hi = _mm256_extractf128_ps(acc[lane], 1);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        let mut v = _mm_cvtss_f32(s);
+        let mut j = i;
+        while j < n {
+            v += *q.get_unchecked(j)
+                * f16_to_f32_scalar(*k.get_unchecked((base + lane) * stride + j));
+            j += 1;
+        }
+        out[lane] = v;
+    }
+    out
+}
+
+/// Four weighted adds at once, keeping the accumulator vector in registers across positions.
+#[inline]
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn axpy_f16_neon(out: &mut [f32], w: f32, src: &[u16]) {
+    use std::arch::aarch64::*;
+    let n = out.len().min(src.len());
+    let wv = vdupq_n_f32(w);
+    let mut i = 0;
+    while i + 4 <= n {
+        let s = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src.as_ptr().add(i))));
+        let o = vld1q_f32(out.as_ptr().add(i));
+        vst1q_f32(out.as_mut_ptr().add(i), vfmaq_f32(o, wv, s));
+        i += 4;
+    }
+    while i < n {
+        *out.get_unchecked_mut(i) += w * f16_to_f32_scalar(*src.get_unchecked(i));
+        i += 1;
+    }
+}
+
+pub fn axpy8_f16(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+        {
+            unsafe { axpy8_f16_avx512(out, w, v, stride, base, n) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            unsafe { axpy8_f16_avx2(out, w, v, stride, base, n) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            unsafe { axpy8_f16_neon(out, w, v, stride, base, n) };
+            return;
+        }
+    }
+    axpy8_f16_scalar(out, w, v, stride, base, n)
+}
+
+/// The reference the eight-position value kernel is checked against. One accumulator lives in a
+/// register across the eight weights, so the output vector is loaded and stored once per four
+/// dimensions rather than eight times.
+fn axpy8_f16_scalar(out: &mut [f32], w: [f32; 8], v: &[u16], stride: usize, base: usize, n: usize) {
+    for (lane, wt) in w.iter().enumerate() {
+        let start = (base + lane) * stride;
+        for (o, s) in out.iter_mut().take(n).zip(&v[start..start + n]) {
+            *o += wt * f16_to_f32_scalar(*s);
+        }
+    }
+}
+
+/// Eight cached rows of values added into one output vector, four dimensions at a time. The
+/// attention tails use the single-position form, so both live here.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn axpy8_f16_neon(
+    out: &mut [f32],
+    w: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::aarch64::*;
+    let n = out.len().min(n);
+    let mut i = 0;
+    while i + 4 <= n {
+        let mut acc = vld1q_f32(out.as_ptr().add(i));
+        for (lane, wt) in w.iter().enumerate() {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src)));
+            acc = vfmaq_f32(acc, kv, vdupq_n_f32(*wt));
+        }
+        vst1q_f32(out.as_mut_ptr().add(i), acc);
+        i += 4;
+    }
+    while i < n {
+        let mut acc = *out.get_unchecked(i);
+        for (lane, wt) in w.iter().enumerate() {
+            acc += wt * f16_to_f32_scalar(*v.get_unchecked((base + lane) * stride + i));
+        }
+        *out.get_unchecked_mut(i) = acc;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy8_f16_avx2(
+    out: &mut [f32],
+    w: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut wv = [_mm256_setzero_ps(); 8];
+    for (lane, v) in wv.iter_mut().enumerate() {
+        *v = _mm256_set1_ps(w[lane]);
+    }
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut acc = _mm256_loadu_ps(out.as_ptr().add(i));
+        for (lane, w) in wv.iter().enumerate().take(8) {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm256_cvtph_ps(_mm_loadu_si128(src as *const __m128i));
+            acc = _mm256_fmadd_ps(*w, kv, acc);
+        }
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 8;
+    }
+    while i < n {
+        let mut acc = *out.get_unchecked(i);
+        for (lane, wt) in w.iter().enumerate() {
+            acc += wt * f16_to_f32_scalar(*v.get_unchecked((base + lane) * stride + i));
+        }
+        *out.get_unchecked_mut(i) = acc;
+        i += 1;
+    }
+}
+
+pub fn axpy_f32(out: &mut [f32], w: f32, src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy_avx2(out, w, src) };
+            return;
+        }
+    }
+    for (o, s) in out.iter_mut().zip(src) {
+        *o += w * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2(out: &mut [f32], w: f32, src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(src.len());
+    let wv = _mm256_set1_ps(w);
+    let mut i = 0;
+    while i + 8 <= n {
+        let o = _mm256_loadu_ps(out.as_ptr().add(i));
+        let s = _mm256_loadu_ps(src.as_ptr().add(i));
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_fmadd_ps(wv, s, o));
+        i += 8;
+    }
+    while i < n {
+        *out.get_unchecked_mut(i) += w * *src.get_unchecked(i);
+        i += 1;
+    }
+}
+
+/// Same as [`rmsnorm`] but writes into `out`, so the per token path can reuse one
+/// buffer instead of allocating per head per layer.
+/// Normalise a head in place: one pass to measure, one to scale, no buffer and no copy.
+///
+/// `rmsnorm_into` took a source and a destination, which forced every caller to own a scratch head
+/// and copy the result back. A head is 512 bytes; a prompt pass touches 44 of them per layer, and
+/// the copies showed up in the rope bucket at 10,3 ms of an 83,5 ms pass.
+pub fn rmsnorm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        unsafe { rmsnorm_in_place_avx512(x, w, eps) };
+        return;
+    }
+    let mut sum = 0f32;
+    for v in x.iter() {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    for (v, b) in x.iter_mut().zip(w) {
+        *v = *v * scale * b;
+    }
+}
+
+/// The same normalisation, sixteen values per instruction.
+///
+/// This runs 129.000 times per prefill, once per head per token per layer, over 128 values each,
+/// so the scale and multiply are worth widening even though the reduction is not.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn rmsnorm_in_place_avx512(x: &mut [f32], w: &[f32], eps: f32) {
+    use std::arch::x86_64::*;
+    let n = x.len().min(w.len());
+    // The sum stays sequential. Adding it in sixteen lanes changes the low bits, and on this model
+    // that was enough to flip one greedy answer in `llm-eval`; the scaling below is bit for bit the
+    // same expression as the scalar loop, so it can be widened for free.
+    let mut sum = 0f32;
+    for v in x.iter() {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    let s = _mm512_set1_ps(scale);
+    let mut i = 0;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(x.as_ptr().add(i));
+        let wv = _mm512_loadu_ps(w.as_ptr().add(i));
+        _mm512_storeu_ps(
+            x.as_mut_ptr().add(i),
+            _mm512_mul_ps(_mm512_mul_ps(v, s), wv),
+        );
+        i += 16;
+    }
+    while i < n {
+        x[i] = x[i] * scale * w[i];
+        i += 1;
+    }
+}
+
+pub fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let mut sum = 0f32;
+    for v in x {
+        sum += v * v;
+    }
+    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    for (o, (a, b)) in out.iter_mut().zip(x.iter().zip(w)) {
+        *o = a * scale * b;
+    }
+}
+
+#[inline]
+/// `silu(gate) * up` over the whole buffer, with an exponential written as instructions.
+///
+/// The gate half of the feed forward layer is 3072 wide over every token of every layer: 16,5
+/// million `exp` calls for a 192 token prompt, which is the single largest block of work outside
+/// the GEMM. `exp` is replaced by the usual reduction to `2^k * poly(r)`, sixteen values per
+/// instruction, accurate to a few parts in 1e8.
+pub fn silu_mul_in_place(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        unsafe { silu_mul_avx512(gate, up, out) };
+        return;
+    }
+    for ((o, g), u) in out.iter_mut().zip(gate.iter()).zip(up.iter()) {
+        *o = silu(*g) * *u;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn silu_mul_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = gate.len().min(up.len()).min(out.len());
+    let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+    // Split so the reduction keeps its bits: `k * ln2` alone loses them once k is large.
+    let ln2hi = _mm512_set1_ps(6.931_457_5e-1);
+    let ln2lo = _mm512_set1_ps(1.428_606_8e-6);
+    let one = _mm512_set1_ps(1.0);
+    let c2 = _mm512_set1_ps(0.5);
+    let c3 = _mm512_set1_ps(1.6666666e-1);
+    let c4 = _mm512_set1_ps(4.1666666e-2);
+    let c5 = _mm512_set1_ps(8.333_333e-3);
+    let lo = _mm512_set1_ps(-150.0);
+    let hi = _mm512_set1_ps(150.0);
+    let mut i = 0;
+    while i + 16 <= n {
+        let g = _mm512_loadu_ps(gate.as_ptr().add(i));
+        let u = _mm512_loadu_ps(up.as_ptr().add(i));
+        let t = _mm512_max_ps(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), g), hi), lo);
+        let k = _mm512_roundscale_ps::<0>(_mm512_mul_ps(t, log2e));
+        let r = _mm512_sub_ps(
+            _mm512_sub_ps(t, _mm512_mul_ps(k, ln2hi)),
+            _mm512_mul_ps(k, ln2lo),
+        );
+        let mut poly = _mm512_fmadd_ps(c5, r, c4);
+        poly = _mm512_fmadd_ps(poly, r, c3);
+        poly = _mm512_fmadd_ps(poly, r, c2);
+        poly = _mm512_fmadd_ps(poly, r, one);
+        poly = _mm512_fmadd_ps(poly, r, one);
+        let e = _mm512_scalef_ps(poly, k);
+        let s = _mm512_div_ps(one, _mm512_add_ps(one, e));
+        _mm512_storeu_ps(
+            out.as_mut_ptr().add(i),
+            _mm512_mul_ps(_mm512_mul_ps(g, s), u),
+        );
+        i += 16;
+    }
+    while i < n {
+        out[i] = silu(gate[i]) * up[i];
+        i += 1;
+    }
+}
+
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// NeoX style rotation over one head, applied in place.
+/// The rotation table for one position: one `sin`, one `cos` per pair.
+///
+/// `rope` recomputed `base.powf(2i/dim)` and `sin_cos` for every head of every layer of every
+/// token: 2,15 million `powf` calls for a 25 token prompt. The table depends only on the position,
+/// so it is built once and reused by all 24 heads, with the same arguments and therefore the same
+/// bits.
+pub fn rope_table(pos: usize, dim: usize, base: f32) -> Vec<(f32, f32)> {
+    let half = dim / 2;
+    (0..half)
+        .map(|i| ((pos as f32) / base.powf((2 * i) as f32 / dim as f32)).sin_cos())
+        .collect()
+}
+
+/// Rotate a head with a table from [`rope_table`].
+pub fn rope_with(v: &mut [f32], table: &[(f32, f32)]) {
+    let half = v.len() / 2;
+    for (i, (s, c)) in table.iter().enumerate().take(half) {
+        let a = v[i];
+        let b = v[i + half];
+        v[i] = a * c - b * s;
+        v[i + half] = a * s + b * c;
+    }
+}
+
+pub fn rope(v: &mut [f32], pos: usize, base: f32) {
+    let half = v.len() / 2;
+    for i in 0..half {
+        let theta = (pos as f32) / base.powf((2 * i) as f32 / v.len() as f32);
+        let (s, c) = theta.sin_cos();
+        let a = v[i];
+        let b = v[i + half];
+        v[i] = a * c - b * s;
+        v[i + half] = a * s + b * c;
+    }
+}
+
+fn softmax_inplace(s: &mut [f32]) {
+    let mut m = f32::NEG_INFINITY;
+    for v in s.iter() {
+        if *v > m {
+            m = *v;
+        }
+    }
+    let mut sum = 0f32;
+    for v in s.iter_mut() {
+        *v = (*v - m).exp();
+        sum += *v;
+    }
+    if sum > 0.0 {
+        for v in s.iter_mut() {
+            *v /= sum;
+        }
+    }
+}
+
+/// KV cache for all layers, f32, laid out layer-major.
+pub struct KvCache {
+    /// Half precision: a token reads the whole cache once per layer, and f16 is what every
+    /// other engine stores here.
+    pub k: Vec<u16>,
+    pub v: Vec<u16>,
+    pub len: usize,
+    pub ctx: usize,
+    pub kv_dim: usize,
+}
+
+impl KvCache {
+    pub fn new(layers: usize, ctx: usize, kv_dim: usize) -> KvCache {
+        KvCache {
+            k: vec![0u16; layers * ctx * kv_dim],
+            v: vec![0u16; layers * ctx * kv_dim],
+            len: 0,
+            ctx,
+            kv_dim,
+        }
+    }
+}
+
+/// One chunk's worth of state while it is in flight.
+///
+/// A chunk is processed as four stages per layer, each one a dispatch followed by the caller work
+/// that consumes it. Two of these, one stage apart, are what the pipeline alternates between.
+struct St {
+    n: usize,
+    base: usize,
+    x: Vec<Vec<f32>>,
+    scores: Vec<f32>,
+    acts: Vec<ActQ8>,
+    qs: Vec<Vec<f32>>,
+    ks: Vec<Vec<f32>>,
+    vs: Vec<Vec<f32>>,
+    attn: Vec<Vec<f32>>,
+    attn_acts: Vec<ActQ8>,
+    aos: Vec<Vec<f32>>,
+    acts2: Vec<ActQ8>,
+    gates: Vec<Vec<f32>>,
+    ups: Vec<Vec<f32>>,
+    mlp: Vec<ActQ8>,
+    downs: Vec<Vec<f32>>,
+}
+
+/// Everything the pipeline's caller side needs that is not per chunk.
+struct PCtx<'a> {
+    kv: &'a mut KvCache,
+    rope: &'a [Vec<(f32, f32)>],
+    start: usize,
+    hd: usize,
+    kv_dim: usize,
+    q_dim: usize,
+    group: usize,
+    inv: f32,
+}
+
+impl St {
+    fn new(x: Vec<Vec<f32>>, base: usize, ctx: usize) -> St {
+        St {
+            n: x.len(),
+            base,
+            x,
+            scores: vec![0f32; ctx],
+            acts: Vec::new(),
+            qs: Vec::new(),
+            ks: Vec::new(),
+            vs: Vec::new(),
+            attn: Vec::new(),
+            attn_acts: Vec::new(),
+            aos: Vec::new(),
+            acts2: Vec::new(),
+            gates: Vec::new(),
+            ups: Vec::new(),
+            mlp: Vec::new(),
+            downs: Vec::new(),
+        }
+    }
+}
+
+impl Model {
+    pub fn load(path: &str, force_raw: bool) -> io::Result<Model> {
+        let g = Gguf::open(path)?;
+        let get_u = |k: &str| -> io::Result<u64> {
+            match g.kv.get(k) {
+                Some(Value::U(v)) => Ok(*v),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing {k}"),
+                )),
+            }
+        };
+        let arch = match g.kv.get("general.architecture") {
+            Some(Value::Str(s)) => s.clone(),
+            _ => "qwen3".to_string(),
+        };
+        let p = |s: &str| format!("{arch}.{s}");
+        let eps = match g.kv.get(&p("attention.layer_norm_rms_epsilon")) {
+            Some(Value::F(f)) => *f as f32,
+            _ => 1e-6,
+        };
+        let rope_base = match g.kv.get(&p("rope.freq_base")) {
+            Some(Value::F(f)) => *f as f32,
+            _ => 10_000.0,
+        };
+        let cfg = Config {
+            n_layer: get_u(&p("block_count"))? as usize,
+            n_head: get_u(&p("attention.head_count"))? as usize,
+            n_head_kv: get_u(&p("attention.head_count_kv"))? as usize,
+            head_dim: get_u(&p("attention.key_length"))? as usize,
+            n_embd: get_u(&p("embedding_length"))? as usize,
+            n_ffn: get_u(&p("feed_forward_length"))? as usize,
+            eps,
+            rope_base,
+            vocab: g
+                .tensor("token_embd.weight")
+                .map(|t| t.rows() as usize)
+                .unwrap_or(0),
+            ctx: get_u(&p("context_length")).unwrap_or(4096) as usize,
+        };
+
+        let mut mats: HashMap<String, Mat> = HashMap::new();
+        let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
+        // `force_raw` is passed in, not read here: a process wide flag read at load
+        // time pins the path for every later caller in the same process, which makes
+        // the two paths untestable in one test binary.
+        for t in &g.tensors {
+            let rows = t.rows() as usize;
+            let cols = t.cols() as usize;
+            let is_matrix = t.dims.len() >= 2;
+            match t.kind {
+                "F32" if !is_matrix => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let mut v = Vec::with_capacity(raw.len() / 4);
+                    for c in raw.as_chunks::<4>().0 {
+                        v.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                    f32s.insert(t.name.clone(), v);
+                }
+                "F32" | "F16" => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let v = crate::formats::dequant_by_name(t.kind, &raw).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "bad float tensor")
+                    })?;
+                    mats.insert(
+                        t.name.clone(),
+                        Mat::F32 {
+                            data: v,
+                            rows,
+                            cols,
+                        },
+                    );
+                }
+                "Q8_0" if !force_raw => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let m = if crate::config::get().repack && rows.is_multiple_of(4) && rows >= 8 {
+                        Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols))
+                    } else {
+                        Mat::Q8(pack_q8_0(&raw, rows, cols))
+                    };
+                    mats.insert(t.name.clone(), m);
+                }
+                "Q4_K" if !force_raw => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let m = if crate::config::get().q4k_v2 {
+                        Mat::Q4KV2(crate::q4k_v2::pack(&raw, rows, cols))
+                    } else {
+                        Mat::Q4K(pack_q4_k(&raw, rows, cols))
+                    };
+                    mats.insert(t.name.clone(), m);
+                }
+                "Q6_K" if !force_raw => {
+                    // The output matrix is the single biggest tensor and a third of the bytes
+                    // one token reads. `LLM_RS_EMBD_KIND=f32` dequantises it so the quantised
+                    // path has a reference to be measured against, instead of the agreement
+                    // being claimed in the spec and never checked.
+                    let is_embd = t.name == "token_embd.weight";
+                    if is_embd && crate::config::get().embd_q4 {
+                        // The output matrix is 182 MB of the 418 MB a token reads. At four bits
+                        // it is 126 MB, which is thirteen percent of every token.
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let f = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::Q4KV2(crate::q4k_v2::pack_f32(&f, rows, cols)),
+                        );
+                        continue;
+                    }
+                    if is_embd && crate::config::get().embd_f32 {
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let data = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(t.name.clone(), Mat::F32 { data, rows, cols });
+                        continue;
+                    }
+                    // Stream the tensor: `token_embd` alone is 127 MB and holding the raw
+                    // copy next to the packed one is what pushed peak memory over the line.
+                    let to_four = match crate::config::get().q6_to_q4 {
+                        Some("all") => true,
+                        Some("v") => t.name.contains("attn_v"),
+                        Some("down") => t.name.contains("ffn_down"),
+                        _ => false,
+                    };
+                    if crate::config::get().down_q5 && t.name.contains("ffn_down") {
+                        // Five bits for `ffn_down`: four bits here breaks three answers and moves
+                        // logits by 17,8, six bits costs 11,4 ms per thread. This is the middle
+                        // point, and it runs through the reference row path until a kernel exists.
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let f = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::Q5K(crate::q5k::pack_f32(&f, rows, cols)),
+                        );
+                        continue;
+                    }
+                    if to_four {
+                        // Six bits to four: the same tensor, a third fewer bytes, and the harness
+                        // says whether the answers survive. Not applied to `token_embd`, which has
+                        // its own switches and is measured on its own.
+                        let raw = g.read_tensor(path, &t.name)?;
+                        let f = crate::dequant::dequant_q6_k(&raw);
+                        mats.insert(
+                            t.name.clone(),
+                            Mat::Q4KV2(crate::q4k_v2::pack_f32(&f, rows, cols)),
+                        );
+                        continue;
+                    }
+                    let m = if crate::config::get().q6k_v2 {
+                        let mut r = g.tensor_reader(path, &t.name)?;
+                        Mat::Q6KV2(crate::q6k_v2::pack_stream(&mut r, rows, cols)?)
+                    } else {
+                        let raw = g.read_tensor(path, &t.name)?;
+                        Mat::Q6K(pack_q6_k(&raw, rows, cols))
+                    };
+                    mats.insert(t.name.clone(), m);
+                }
+                other => {
+                    let bs = match crate::formats::block_size(other) {
+                        Some(b) => b,
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("tensor {} has unsupported type {other}", t.name),
+                            ))
+                        }
+                    };
+                    let bv = crate::formats::block_values(other);
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let row_bytes = (cols / bv) * bs;
+                    mats.insert(
+                        t.name.clone(),
+                        Mat::Raw {
+                            raw,
+                            kind: other.to_string(),
+                            rows,
+                            cols,
+                            row_bytes,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut take_mat = |n: &str| -> io::Result<Mat> {
+            mats.remove(n)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
+        };
+        let mut take_f32 = |n: &str| -> io::Result<Vec<f32>> {
+            f32s.remove(n)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {n}")))
+        };
+
+        let tok_embd = take_mat("token_embd.weight")?;
+        let out_norm = take_f32("output_norm.weight")?;
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let b = |s: &str| format!("blk.{i}.{s}");
+            layers.push(Layer {
+                attn_norm: take_f32(&b("attn_norm.weight"))?,
+                wq: take_mat(&b("attn_q.weight"))?,
+                q_norm: take_f32(&b("attn_q_norm.weight"))?,
+                wk: take_mat(&b("attn_k.weight"))?,
+                k_norm: take_f32(&b("attn_k_norm.weight"))?,
+                wv: take_mat(&b("attn_v.weight"))?,
+                wo: take_mat(&b("attn_output.weight"))?,
+                ffn_norm: take_f32(&b("ffn_norm.weight"))?,
+                gate: take_mat(&b("ffn_gate.weight"))?,
+                up: take_mat(&b("ffn_up.weight"))?,
+                down: take_mat(&b("ffn_down.weight"))?,
+            });
+        }
+
+        Ok(Model {
+            cfg,
+            tok_embd,
+            layers,
+            out_norm,
+        })
+    }
+
+    /// One decode step: returns logits for the next token.
+    pub fn forward(&self, token: u32, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+        self.forward_pooled(token, pos, kv, None)
+    }
+
+    /// Same step, splitting every matmul across the pool when one is given.
+    pub fn forward_pooled(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+
+        #[inline]
+        fn mm(m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
+            let timed = phase::enabled();
+            let t0 = std::time::Instant::now();
+            let out = match pool {
+                Some(p) => p.gemv_mat(m, act),
+                None => m.gemv(act),
+            };
+            if timed {
+                let ns = t0.elapsed().as_nanos();
+                phase::add(&phase::MATMUL, ns);
+                let bytes = m.read_bytes();
+                phase::BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                phase::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let rows = m.rows();
+                if rows < 1500 {
+                    phase::add(&phase::SMALL_NS, ns);
+                    phase::SMALL_B.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                } else if rows < 4000 {
+                    phase::add(&phase::MED_NS, ns);
+                    phase::MED_B.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    phase::add(&phase::LARGE_NS, ns);
+                    phase::LARGE_B.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                match m {
+                    Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
+                    Mat::Q6K(_) | Mat::Q6KV2(_) => phase::add(&phase::Q6, ns),
+                    _ => phase::add(&phase::OTH, ns),
+                }
+            }
+            out
+        }
+        let mut x = self.tok_embd.row(token as usize);
+        // Reused across heads and layers: the per token path should not allocate.
+        let mut head_buf = vec![0f32; c.head_dim];
+        let mut attn = vec![0f32; q_dim];
+        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let h = rmsnorm(&x, &layer.attn_norm, c.eps);
+            let ha = quantize(&h);
+
+            // One round trip for the three projections that share `ha`.
+            let (mut q, mut k, v) = match pool {
+                Some(p) => {
+                    let g0 = std::time::Instant::now();
+                    let mut outs = p.gemv_group(&[&layer.wq, &layer.wk, &layer.wv], &ha);
+                    if phase::enabled() {
+                        let ns = g0.elapsed().as_nanos();
+                        phase::add(&phase::MATMUL, ns);
+                        phase::add(&phase::Q4, ns);
+                    }
+                    let v = outs.pop().unwrap();
+                    let k = outs.pop().unwrap();
+                    let q = outs.pop().unwrap();
+                    (q, k, v)
+                }
+                None => (
+                    mm(&layer.wq, &ha, pool),
+                    mm(&layer.wk, &ha, pool),
+                    mm(&layer.wv, &ha, pool),
+                ),
+            };
+
+            let attn_t0 = std::time::Instant::now();
+            for hh in 0..c.n_head {
+                let s = hh * c.head_dim;
+                let head = &mut q[s..s + c.head_dim];
+                rmsnorm_into(head, &layer.q_norm, c.eps, &mut head_buf);
+                head.copy_from_slice(&head_buf);
+                rope(head, pos, c.rope_base);
+            }
+            for hh in 0..c.n_head_kv {
+                let s = hh * c.head_dim;
+                let head = &mut k[s..s + c.head_dim];
+                rmsnorm_into(head, &layer.k_norm, c.eps, &mut head_buf);
+                head.copy_from_slice(&head_buf);
+                rope(head, pos, c.rope_base);
+            }
+
+            // append to cache
+            let base = li * kv.ctx * kv_dim + pos * kv_dim;
+            store_f16(&mut kv.k[base..base + kv_dim], &k);
+            store_f16(&mut kv.v[base..base + kv_dim], &v);
+            if li + 1 == self.layers.len() {
+                kv.len = pos + 1;
+            }
+
+            let group = c.n_head / c.n_head_kv;
+            attn.iter_mut().for_each(|v| *v = 0.0);
+            if scores.len() < pos + 1 {
+                scores.resize(pos + 1, 0.0);
+            }
+            for hh in 0..c.n_head {
+                let kvh = hh / group;
+                let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
+                let inv = 1.0 / (c.head_dim as f32).sqrt();
+                let hd = c.head_dim;
+                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                // Four positions at a time: the query stays in registers for the dots and the
+                // output vector stays in registers across the weighted adds.
+                let mut t = 0;
+                while t + 8 <= pos + 1 {
+                    let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
+                    scores[t..t + 8].copy_from_slice(&s);
+                    t += 8;
+                }
+                while t <= pos {
+                    let kb = layer_base + t * kv_dim;
+                    scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
+                    t += 1;
+                }
+                for v in scores[..pos + 1].iter_mut() {
+                    *v *= inv;
+                }
+                softmax_inplace(&mut scores[..pos + 1]);
+                let out = &mut attn[hh * hd..(hh + 1) * hd];
+                let mut t = 0;
+                while t + 8 <= pos + 1 {
+                    let mut w = [0f32; 8];
+                    for (k, wt) in w.iter_mut().enumerate() {
+                        *wt = scores[t + k];
+                    }
+                    axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                    t += 8;
+                }
+                while t <= pos {
+                    let vb = layer_base + t * kv_dim;
+                    axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
+                    t += 1;
+                }
+            }
+
+            if phase::enabled() {
+                phase::add(&phase::ATTN, attn_t0.elapsed().as_nanos());
+            }
+
+            let ao = mm(&layer.wo, &quantize(&attn), pool);
+            for i in 0..c.n_embd {
+                x[i] += ao[i];
+            }
+
+            let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
+            let ha2 = quantize(&h2);
+            let (gate, up) = match pool {
+                Some(p) => {
+                    let g1 = std::time::Instant::now();
+                    let mut outs = p.gemv_group(&[&layer.gate, &layer.up], &ha2);
+                    if phase::enabled() {
+                        let ns = g1.elapsed().as_nanos();
+                        phase::add(&phase::MATMUL, ns);
+                        phase::add(&phase::Q4, ns);
+                    }
+                    let up = outs.pop().unwrap();
+                    (outs.pop().unwrap(), up)
+                }
+                None => (mm(&layer.gate, &ha2, pool), mm(&layer.up, &ha2, pool)),
+            };
+            let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+            let down = mm(&layer.down, &quantize(&act), pool);
+            for i in 0..c.n_embd {
+                x[i] += down[i];
+            }
+        }
+
+        let xf = rmsnorm(&x, &self.out_norm, c.eps);
+        let last = quantize(&xf);
+        // Diagnostic: the logits matrix runs 37% below its standalone rate inside the model.
+        // Running it twice separates "the kernel is slow here" from "the first pass pays for
+        // something" (page faults, TLB, a cold output buffer).
+        let twice = {
+            static TWICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TWICE.get_or_init(|| crate::config::get().logits_twice)
+        };
+        if twice {
+            let t0 = std::time::Instant::now();
+            let first = mm(&self.tok_embd, &last, pool);
+            let first_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let t1 = std::time::Instant::now();
+            let second = mm(&self.tok_embd, &last, pool);
+            let second_ms = t1.elapsed().as_secs_f64() * 1e3;
+            if phase::enabled() {
+                eprintln!("logits pass 1 {first_ms:.2} ms, pass 2 {second_ms:.2} ms");
+            }
+            std::hint::black_box(&first);
+            second
+        } else {
+            mm(&self.tok_embd, &last, pool)
+        }
+    }
+
+    /// One matmul with the phase accounting forward_pooled does, callable from any method.
+    #[inline]
+    fn mm1(&self, m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
+        let timed = phase::enabled();
+        let t0 = std::time::Instant::now();
+        // One row through the pool costs a dispatch and a barrier per matrix, about 258 of them per
+        // token, and measured 2,6x slower than the caller reading the row itself (spec 010). The
+        // switch stays for the work that might make the pool worth it, not as a default.
+        let out = match pool {
+            Some(p) if crate::config::get().pool_batch1 => p.gemv_mat(m, act),
+            _ => m.gemv(act),
+        };
+        if timed {
+            let ns = t0.elapsed().as_nanos();
+            phase::add(&phase::MATMUL, ns);
+            phase::BYTES.fetch_add(m.read_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+            phase::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match m {
+                Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
+                Mat::Q6K(_) | Mat::Q6KV2(_) => phase::add(&phase::Q6, ns),
+                _ => phase::add(&phase::OTH, ns),
+            }
+        }
+        out
+    }
+
+    /// One weight pass for a group of tokens when the pool can do it, otherwise one per token.
+    /// The values are identical: the batched kernel keeps a separate accumulator per
+    /// activation and the same accumulation order.
+    fn mm_batch(&self, m: &Mat, acts: &[ActQ8], pool: Option<&Pool>) -> Vec<Vec<f32>> {
+        let t0 = std::time::Instant::now();
+        let r = self.mm_batch_inner(m, acts, pool);
+        if phase::enabled() {
+            phase::add(&phase::BATCH, t0.elapsed().as_nanos());
+        }
+        r
+    }
+
+    /// Several matrices that share the same activations: requantize the chunk once and reuse it.
+    ///
+    /// The attention block asks wq, wk and wv for the same [n, dim] activations, and the ffn block
+    /// asks gate and up for the same ones again. Requantizing per matrix meant the same widening
+    /// was done three times per block, 64 times per layer. The widening does not depend on the
+    /// matrix, so it is hoisted here and each matrix walks the same widened chunk.
+    fn mm_batch_shared(
+        &self,
+        mats: &[&Mat],
+        acts: &[ActQ8],
+        pool: Option<&Pool>,
+    ) -> Vec<Vec<Vec<f32>>> {
+        let wide: Vec<crate::q4k_v2::ActQ8K> = acts.iter().map(crate::q4k_v2::requantize).collect();
+        mats.iter()
+            .map(|m| self.mm_batch_from_wide(m, acts, &wide, pool))
+            .collect()
+    }
+
+    fn mm_batch_from_wide(
+        &self,
+        m: &Mat,
+        acts: &[ActQ8],
+        wide: &[crate::q4k_v2::ActQ8K],
+        pool: Option<&Pool>,
+    ) -> Vec<Vec<f32>> {
+        let n = acts.len();
+        let mut out = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let end = (i + 4).min(n);
+            let mut done = false;
+            if end - i >= 2 {
+                if let Some(p) = pool {
+                    // This is where the two biggest matmuls of a layer are dispatched: q, k and v
+                    // together, and gate with up. They were the last unnamed wait in the pass, and
+                    // they were sitting in `rest` because only `mm_batch` had a timer.
+                    let t0 = phase::enabled().then(std::time::Instant::now);
+                    let got = p.gemm_batch(m, &wide[i..end]);
+                    if let Some(t) = t0 {
+                        phase::add(&phase::BATCH, t.elapsed().as_nanos());
+                    }
+                    if let Some(v) = got {
+                        out.extend(v);
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                for a in &acts[i..end] {
+                    out.push(self.mm1(m, a, pool));
+                }
+            }
+            i = end;
+        }
+        out
+    }
+
+    fn mm_batch_inner(&self, m: &Mat, acts: &[ActQ8], pool: Option<&Pool>) -> Vec<Vec<f32>> {
+        let mut out = Vec::with_capacity(acts.len());
+        let mut i = 0;
+        while i < acts.len() {
+            let end = (i + 4).min(acts.len());
+            let group = &acts[i..end];
+            let mut done = false;
+            if group.len() >= 2 {
+                if let Some(p) = pool {
+                    let wides: Vec<crate::q4k_v2::ActQ8K> =
+                        group.iter().map(crate::q4k_v2::requantize).collect();
+                    if let Some(v) = p.gemm_batch(m, &wides) {
+                        out.extend(v);
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                for a in group {
+                    out.push(self.mm1(m, a, pool));
+                }
+            }
+            i = end;
+        }
+        out
+    }
+
+    /// Process a prompt in chunks, one weight matrix at a time across the whole chunk.
+    ///
+    /// The arithmetic per token is unchanged, so the logits are identical to calling
+    /// `forward_pooled` once per token. What changes is the order: every token of the chunk
+    /// uses a matrix before the next matrix is touched.
+    ///
+    /// This used to claim a chunk of eight reads the model once instead of eight times, and that
+    /// prefill therefore costs 418 MB per token. Counting DRAM fills falsified it on 2026-12-05:
+    /// a 54 token prompt moved 551,2 MB in total against a 397 MB model, and cutting the prompt to
+    /// ten tokens still moved 411,8 MB. The weights already stream about once per prompt, so the
+    /// chunk buys unpack amortisation at best, not traffic. Do not justify this loop with bytes.
+    /// Whether a prompt of `need` tokens, starting at `used` in the cache, fits.
+    ///
+    /// The prompt is the one input that comes from outside the engine, and an over-long one used
+    /// to write past a filled buffer and kill the process with an index panic. A caller can act
+    /// on a message; it cannot act on a panic.
+    pub fn check_prompt_fits(need: usize, used: usize, ctx: usize) -> Result<(), String> {
+        if need == 0 {
+            return Err("prompt is empty: there is nothing to prefill".to_string());
+        }
+        if used + need > ctx {
+            return Err(format!(
+                "prompt needs {} tokens and the context holds {ctx}, of which {used} are used",
+                used + need
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn prefill(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        batch: usize,
+    ) -> Result<Vec<f32>, String> {
+        let t_all = std::time::Instant::now();
+        let done = self.prefill_inner(tokens, kv, pool, batch);
+        if phase::enabled() {
+            phase::add(&phase::PREFILL, t_all.elapsed().as_nanos());
+            phase::add(&phase::WAIT, crate::pool::take_wait_nanos() as u128);
+        }
+        done
+    }
+
+    /// Push one matmul over `acts` into `group`, four activations at a time, without waiting.
+    fn pipe_begin(&self, pool: &Pool, group: u8, m: &Mat, acts: &[ActQ8]) {
+        let wide: Vec<crate::q4k_v2::ActQ8K> = acts.iter().map(crate::q4k_v2::requantize).collect();
+        for sub in wide.chunks(4) {
+            // A mat the pool cannot batch would silently shorten the row list and misalign every
+            // stage after it, so the pipeline only runs where this holds.
+            assert!(
+                pool.gemm_batch_begin(group, m, sub),
+                "the pipeline assumes every matmul can be batched"
+            );
+        }
+    }
+
+    /// The matmul side of one stage: everything that can be handed to the workers without waiting.
+    fn pipe_dispatch(&self, st: &mut St, s: usize, pool: &Pool, group: u8) {
+        let li = s / 4;
+        let k = s % 4;
+        let layer = &self.layers[li];
+        let eps = self.cfg.eps;
+        match k {
+            0 => {
+                st.acts =
+                    st.x.iter()
+                        .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, eps)))
+                        .collect();
+                self.pipe_begin(pool, group, &layer.wq, &st.acts);
+                self.pipe_begin(pool, group, &layer.wk, &st.acts);
+                self.pipe_begin(pool, group, &layer.wv, &st.acts);
+            }
+            1 => self.pipe_begin(pool, group, &layer.wo, &st.attn_acts),
+            2 => {
+                st.acts2 =
+                    st.x.iter()
+                        .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, eps)))
+                        .collect();
+                self.pipe_begin(pool, group, &layer.gate, &st.acts2);
+                self.pipe_begin(pool, group, &layer.up, &st.acts2);
+            }
+            _ => self.pipe_begin(pool, group, &layer.down, &st.mlp),
+        }
+    }
+
+    /// The caller side of one stage: wait for its group, then do the work only the caller can do.
+    fn pipe_finish(&self, st: &mut St, s: usize, pool: &Pool, group: u8, pc: &mut PCtx) {
+        let li = s / 4;
+        let k = s % 4;
+        let layer = &self.layers[li];
+        let c = &self.cfg;
+        let out = pool.gemm_batch_end(group);
+        match k {
+            0 => {
+                let n = st.n;
+                let mut flat = out.into_iter();
+                st.qs = (0..n).filter_map(|_| flat.next()).collect();
+                st.ks = (0..n).filter_map(|_| flat.next()).collect();
+                st.vs = (0..n).filter_map(|_| flat.next()).collect();
+                st.attn = Vec::with_capacity(n);
+                for b in 0..n {
+                    let pos = st.base + b;
+                    let q = &mut st.qs[b];
+                    let kk = &mut st.ks[b];
+                    for hh in 0..c.n_head {
+                        let sl = hh * pc.hd..(hh + 1) * pc.hd;
+                        rmsnorm_in_place(&mut q[sl.clone()], &layer.q_norm, c.eps);
+                        rope_with(&mut q[sl], &pc.rope[pos - pc.start]);
+                    }
+                    for hh in 0..c.n_head_kv {
+                        let sl = hh * pc.hd..(hh + 1) * pc.hd;
+                        rmsnorm_in_place(&mut kk[sl.clone()], &layer.k_norm, c.eps);
+                        rope_with(&mut kk[sl], &pc.rope[pos - pc.start]);
+                    }
+                    let base = li * pc.kv.ctx * pc.kv_dim + pos * pc.kv_dim;
+                    store_f16(&mut pc.kv.k[base..base + pc.kv_dim], kk);
+                    store_f16(&mut pc.kv.v[base..base + pc.kv_dim], &st.vs[b]);
+                    if li + 1 == self.layers.len() {
+                        pc.kv.len = pos + 1;
+                    }
+                    let mut attn = vec![0f32; pc.q_dim];
+                    for hh in 0..c.n_head {
+                        let kvh = hh / pc.group;
+                        let qh = &q[hh * pc.hd..(hh + 1) * pc.hd];
+                        let layer_base = li * pc.kv.ctx * pc.kv_dim + kvh * pc.hd;
+                        let mut t = 0;
+                        while t + 8 <= pos + 1 {
+                            let sc = dot8_f16(qh, &pc.kv.k[layer_base..], pc.kv_dim, t, pc.hd);
+                            st.scores[t..t + 8].copy_from_slice(&sc);
+                            t += 8;
+                        }
+                        while t <= pos {
+                            let kb = layer_base + t * pc.kv_dim;
+                            st.scores[t] = dot_f16(qh, &pc.kv.k[kb..kb + pc.hd]);
+                            t += 1;
+                        }
+                        for v in st.scores[..pos + 1].iter_mut() {
+                            *v *= pc.inv;
+                        }
+                        softmax_inplace(&mut st.scores[..pos + 1]);
+                        let dst = &mut attn[hh * pc.hd..(hh + 1) * pc.hd];
+                        let mut t = 0;
+                        while t + 8 <= pos + 1 {
+                            let mut w = [0f32; 8];
+                            for (j, wt) in w.iter_mut().enumerate() {
+                                *wt = st.scores[t + j];
+                            }
+                            axpy8_f16(dst, w, &pc.kv.v[layer_base..], pc.kv_dim, t, pc.hd);
+                            t += 8;
+                        }
+                        while t <= pos {
+                            let vb = layer_base + t * pc.kv_dim;
+                            axpy_f16(dst, st.scores[t], &pc.kv.v[vb..vb + pc.hd]);
+                            t += 1;
+                        }
+                    }
+                    st.attn.push(attn);
+                }
+                st.attn_acts = st.attn.iter().map(|a| quantize(a)).collect();
+            }
+            1 => {
+                st.aos = out.into_iter().collect();
+                for b in 0..st.n {
+                    for i in 0..c.n_embd {
+                        st.x[b][i] += st.aos[b][i];
+                    }
+                }
+            }
+            2 => {
+                let n = st.n;
+                let mut flat = out.into_iter();
+                st.gates = (0..n).filter_map(|_| flat.next()).collect();
+                st.ups = (0..n).filter_map(|_| flat.next()).collect();
+                let mut buf = vec![0f32; st.gates[0].len()];
+                st.mlp = Vec::with_capacity(n);
+                for b in 0..n {
+                    silu_mul_in_place(&st.gates[b], &st.ups[b], &mut buf);
+                    st.mlp.push(quantize(&buf));
+                }
+            }
+            _ => {
+                st.downs = out.into_iter().collect();
+                for b in 0..st.n {
+                    for i in 0..c.n_embd {
+                        st.x[b][i] += st.downs[b][i];
+                    }
+                }
+            }
+        }
+    }
+
+    /// The prompt pass with two chunks in flight.
+    ///
+    /// Chunk A runs one stage ahead of chunk B, so while the workers compute B's matmuls the caller is
+    /// doing A's attention. The ordering is what makes it safe: A finishes stage `s` before B finishes
+    /// `s`, and B's attention at a layer only reads KV positions at or before its own, all of which A
+    /// has already written.
+    fn prefill_piped(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: &Pool,
+        batch: usize,
+    ) -> Result<Vec<f32>, String> {
+        Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        let start = kv.len;
+        let stages = self.layers.len() * 4;
+        let batch = (batch.max(4)) & !3;
+        let rope: Vec<Vec<(f32, f32)>> = (0..tokens.len())
+            .map(|i| rope_table(start + i, hd, c.rope_base))
+            .collect();
+        let mut pc = PCtx {
+            kv,
+            rope: &rope,
+            start,
+            hd,
+            kv_dim: c.n_head_kv * hd,
+            q_dim: c.n_head * hd,
+            group: c.n_head / c.n_head_kv,
+            inv: 1.0 / (hd as f32).sqrt(),
+        };
+        let emb = |from: usize, n: usize| -> Vec<Vec<f32>> {
+            tokens[from..from + n]
+                .iter()
+                .map(|t| self.tok_embd.row(*t as usize))
+                .collect()
+        };
+        let mut cursor = 0;
+        let mut logits: Vec<f32> = Vec::new();
+        while cursor < tokens.len() {
+            let n1 = batch.min(tokens.len() - cursor);
+            let mut a = St::new(emb(cursor, n1), start + cursor, pc.kv.ctx);
+            let n2 = batch.min(tokens.len() - cursor - n1);
+            pool.set_group(0);
+            self.pipe_dispatch(&mut a, 0, pool, 0);
+            if n2 >= 4 {
+                let mut b = St::new(emb(cursor + n1, n2), start + cursor + n1, pc.kv.ctx);
+                for s in 0..stages - 1 {
+                    self.pipe_dispatch(&mut b, s, pool, 1);
+                    self.pipe_finish(&mut a, s, pool, 0, &mut pc);
+                    self.pipe_dispatch(&mut a, s + 1, pool, 0);
+                    self.pipe_finish(&mut b, s, pool, 1, &mut pc);
+                }
+                self.pipe_finish(&mut a, stages - 1, pool, 0, &mut pc);
+                self.pipe_dispatch(&mut b, stages - 1, pool, 1);
+                self.pipe_finish(&mut b, stages - 1, pool, 1, &mut pc);
+                if cursor + n1 + n2 == tokens.len() {
+                    let xf = rmsnorm(&b.x[b.n - 1], &self.out_norm, c.eps);
+                    logits = self.mm1(&self.tok_embd, &quantize(&xf), Some(pool));
+                }
+                cursor += n1 + n2;
+            } else {
+                for s in 1..stages {
+                    self.pipe_finish(&mut a, s - 1, pool, 0, &mut pc);
+                    self.pipe_dispatch(&mut a, s, pool, 0);
+                }
+                self.pipe_finish(&mut a, stages - 1, pool, 0, &mut pc);
+                if cursor + n1 == tokens.len() {
+                    let xf = rmsnorm(&a.x[a.n - 1], &self.out_norm, c.eps);
+                    logits = self.mm1(&self.tok_embd, &quantize(&xf), Some(pool));
+                }
+                cursor += n1;
+            }
+        }
+        pool.set_group(0);
+        Ok(logits)
+    }
+
+    fn prefill_inner(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        batch: usize,
+    ) -> Result<Vec<f32>, String> {
+        Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
+        if crate::config::get().pipe {
+            if let Some(p) = pool {
+                let unit = (batch.max(4)) & !3;
+                if tokens.len().is_multiple_of(unit) {
+                    return self.prefill_piped(tokens, kv, p, batch);
+                }
+            }
+        }
+        let c = &self.cfg;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let group = c.n_head / c.n_head_kv;
+        let hd = c.head_dim;
+        let inv = 1.0 / (hd as f32).sqrt();
+        let start = kv.len;
+        let batch = batch.max(1);
+        // One stage pool per prefill, not one per attention call: see `stage`.
+        let stage_threads = crate::config::get()
+            .attn_pool
+            .unwrap_or_else(|| pool.map(|p| p.size()).unwrap_or(0));
+        let stage = crate::stage::StagePool::new(stage_threads);
+        // One table per position, shared by every head of every layer.
+        let rope_tables: Vec<Vec<(f32, f32)>> = (0..tokens.len())
+            .map(|i| rope_table(start + i, hd, c.rope_base))
+            .collect();
+        let mut logits: Vec<f32> = Vec::new();
+        let mut cursor = 0;
+
+        while cursor < tokens.len() {
+            let n = batch.min(tokens.len() - cursor);
+            let chunk = &tokens[cursor..cursor + n];
+            let mut x: Vec<Vec<f32>> = chunk
+                .iter()
+                .map(|t| self.tok_embd.row(*t as usize))
+                .collect();
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                // The half of the prompt pass that is not a kernel: rmsnorm, quantize and the
+                // allocation of the result. Measured separately so "outside the kernels" is a
+                // number with a name, not a remainder.
+                let t_nq = std::time::Instant::now();
+                let acts: Vec<ActQ8> = x
+                    .iter()
+                    .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
+                    .collect();
+                phase::add(&phase::NORM_QUANT, t_nq.elapsed().as_nanos());
+                let mut shared = self
+                    .mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, pool)
+                    .into_iter();
+                let mut qs = shared.next().unwrap_or_default();
+                let mut ks = shared.next().unwrap_or_default();
+                let vs = shared.next().unwrap_or_default();
+
+                let t_av = phase::enabled().then(std::time::Instant::now);
+                let mut attns = vec![vec![0f32; q_dim]; n];
+                if let Some(t) = t_av {
+                    phase::add(&phase::ATTVEC, t.elapsed().as_nanos());
+                }
+                // First walk the chunk one token at a time: the per head norms, rope and the
+                // cache write are the only parts that depend on the token's place in the chunk.
+                for b in 0..n {
+                    let pos = start + cursor + b;
+                    let q = &mut qs[b];
+                    let k = &mut ks[b];
+                    for hh in 0..c.n_head {
+                        let s = hh * hd;
+                        let head = &mut q[s..s + hd];
+                        let t_rp = phase::enabled().then(std::time::Instant::now);
+                        rmsnorm_in_place(head, &layer.q_norm, c.eps);
+                        rope_with(head, &rope_tables[cursor + b]);
+                        if let Some(t) = t_rp {
+                            phase::add(&phase::ROPE, t.elapsed().as_nanos());
+                        }
+                    }
+                    for hh in 0..c.n_head_kv {
+                        let s = hh * hd;
+                        let head = &mut k[s..s + hd];
+                        let t_rp = phase::enabled().then(std::time::Instant::now);
+                        rmsnorm_in_place(head, &layer.k_norm, c.eps);
+                        rope_with(head, &rope_tables[cursor + b]);
+                        if let Some(t) = t_rp {
+                            phase::add(&phase::ROPE, t.elapsed().as_nanos());
+                        }
+                    }
+                    let t_kv = phase::enabled().then(std::time::Instant::now);
+                    let base = li * kv.ctx * kv_dim + pos * kv_dim;
+                    store_f16(&mut kv.k[base..base + kv_dim], k);
+                    store_f16(&mut kv.v[base..base + kv_dim], &vs[b]);
+                    if let Some(t) = t_kv {
+                        phase::add(&phase::KVSTORE, t.elapsed().as_nanos());
+                    }
+                    if li + 1 == self.layers.len() {
+                        kv.len = pos + 1;
+                    }
+                }
+                // Once every row of the chunk is in the cache, a token's attention only reads
+                // rows at or before its own position, so the order no longer matters. This goes
+                // through the stage pool: a spawn per stage was measured and loses, a wake wins,
+                // 49 ms to 33 ms of attention and 20 ms off the pass (spec 012).
+                let t_attn = phase::enabled().then(std::time::Instant::now);
+                let kc: &[u16] = &kv.k;
+                let vc: &[u16] = &kv.v;
+                let ctx = kv.ctx;
+                if stage.workers() > 0 && n > 1 {
+                    let outs = crate::stage::SharedMut::new(&mut attns);
+                    let qs_ref = &qs;
+                    stage.run(n, &move |b| {
+                        let mut scores = vec![0f32; ctx];
+                        let out = unsafe { &mut *outs.slot(b) };
+                        attn_one(
+                            c.n_head,
+                            group,
+                            hd,
+                            inv,
+                            ctx,
+                            kv_dim,
+                            li,
+                            start + cursor + b,
+                            kc,
+                            vc,
+                            &qs_ref[b],
+                            &mut scores,
+                            out,
+                        );
+                    });
+                } else {
+                    let mut scores = vec![0f32; ctx];
+                    for (b, out) in attns.iter_mut().enumerate() {
+                        attn_one(
+                            c.n_head,
+                            group,
+                            hd,
+                            inv,
+                            ctx,
+                            kv_dim,
+                            li,
+                            start + cursor + b,
+                            kc,
+                            vc,
+                            &qs[b],
+                            &mut scores,
+                            out,
+                        );
+                    }
+                }
+                if let Some(tt) = t_attn {
+                    phase::add(&phase::ATTN, tt.elapsed().as_nanos());
+                }
+
+                let t_aq = phase::enabled().then(std::time::Instant::now);
+                let attn_acts: Vec<ActQ8> = attns.iter().map(|a| quantize(a)).collect();
+                if let Some(t) = t_aq {
+                    phase::add(&phase::ATTNQ, t.elapsed().as_nanos());
+                }
+                let aos = self.mm_batch(&layer.wo, &attn_acts, pool);
+                let t_rs = phase::enabled().then(std::time::Instant::now);
+                for b in 0..n {
+                    for i in 0..c.n_embd {
+                        x[b][i] += aos[b][i];
+                    }
+                }
+                if let Some(t) = t_rs {
+                    phase::add(&phase::RESID, t.elapsed().as_nanos());
+                }
+
+                let t_nq2 = std::time::Instant::now();
+                let acts2: Vec<ActQ8> = x
+                    .iter()
+                    .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
+                    .collect();
+                phase::add(&phase::NORM_QUANT, t_nq2.elapsed().as_nanos());
+                let mut shared2 = self
+                    .mm_batch_shared(&[&layer.gate, &layer.up], &acts2, pool)
+                    .into_iter();
+                let gates = shared2.next().unwrap_or_default();
+                let ups = shared2.next().unwrap_or_default();
+                let t_sl = phase::enabled().then(std::time::Instant::now);
+                let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
+                let mut act_buf = vec![0f32; gates[0].len()];
+                for b in 0..n {
+                    silu_mul_in_place(&gates[b], &ups[b], &mut act_buf);
+                    mlp_acts.push(quantize(&act_buf));
+                }
+                if let Some(t) = t_sl {
+                    phase::add(&phase::SILU, t.elapsed().as_nanos());
+                }
+                let downs = self.mm_batch(&layer.down, &mlp_acts, pool);
+                let t_rs2 = phase::enabled().then(std::time::Instant::now);
+                for b in 0..n {
+                    for i in 0..c.n_embd {
+                        x[b][i] += downs[b][i];
+                    }
+                }
+                if let Some(t) = t_rs2 {
+                    phase::add(&phase::RESID, t.elapsed().as_nanos());
+                }
+            }
+
+            if cursor + n == tokens.len() {
+                let xf = rmsnorm(&x[n - 1], &self.out_norm, c.eps);
+                logits = self.mm1(&self.tok_embd, &quantize(&xf), pool);
+            }
+            cursor += n;
+        }
+        Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The eight-lane attention dot is the hottest thing in a prompt pass, so it has a vector
+    /// kernel per target. Each one has to answer exactly what the scalar loop answers, or the
+    /// speed shows up as a different model.
+    /// A tiny deterministic source, so the two kernels see the same numbers without a crate.
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / 16_777_216.0 - 0.5
+    }
+
+    /// The value half of attention: eight cached rows folded into one output. Lengths include one
+    /// that is not a multiple of four, so the scalar tail after the loop is covered too.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_axpy8_matches_the_scalar_loop() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        let (stride, base) = (40usize, 2usize);
+        let mut seed = 0x2468_ace0u32;
+        let v: Vec<u16> = (0..stride * 10)
+            .map(|i| super::f32_to_f16((i as f32 * 0.031).cos()))
+            .collect();
+        for n in [1usize, 3, 4, 7, 16, 37] {
+            let w: [f32; 8] = std::array::from_fn(|_| lcg(&mut seed));
+            let mut want: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let mut got = want.clone();
+            super::axpy8_f16_scalar(&mut want, w, &v, stride, base, n);
+            unsafe { super::axpy8_f16_neon(&mut got, w, &v, stride, base, n) };
+            for i in 0..n {
+                assert!(
+                    (want[i] - got[i]).abs() < 1e-4,
+                    "n={n} i={i}: scalar {} neon {}",
+                    want[i],
+                    got[i]
+                );
+            }
+        }
+    }
+
+    /// The single-position pair, which is the tail of the score loop and the whole decode path.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_dot_and_axpy_match_the_scalar_loop() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        let mut seed = 0x1357_9bdfu32;
+        for n in [1usize, 3, 4, 7, 16, 37] {
+            let a: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let b: Vec<u16> = (0..n)
+                .map(|i| super::f32_to_f16((i as f32 * 0.017).sin()))
+                .collect();
+            let want: f32 = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| x * super::f16_to_f32_scalar(*y))
+                .sum();
+            let got = unsafe { super::dot_f16_neon(&a, &b) };
+            assert!((want - got).abs() < 1e-4, "n={n}: scalar {want} neon {got}");
+
+            let mut wo: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let mut wg = wo.clone();
+            for (o, s) in wo.iter_mut().zip(&b) {
+                *o += 0.25 * super::f16_to_f32_scalar(*s);
+            }
+            unsafe { super::axpy_f16_neon(&mut wg, 0.25, &b) };
+            for i in 0..n {
+                assert!(
+                    (wo[i] - wg[i]).abs() < 1e-4,
+                    "n={n} i={i}: scalar {} neon {}",
+                    wo[i],
+                    wg[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_dot8_matches_the_scalar_loop() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        let stride = 40;
+        let base = 2;
+        let mut seed = 0x1234_5678u32;
+        for n in [1usize, 3, 4, 7, 16, 37] {
+            let q: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / 16_777_216.0 - 0.5
+                })
+                .collect();
+            let k: Vec<u16> = (0..stride * 10)
+                .map(|i| super::f32_to_f16((i as f32 * 0.017).sin()))
+                .collect();
+            let want = super::dot8_f16_scalar(&q, &k, stride, base, n);
+            let got = unsafe { super::dot8_f16_neon(&q, &k, stride, base, n) };
+            for lane in 0..8 {
+                assert!(
+                    (want[lane] - got[lane]).abs() < 1e-4,
+                    "n={n} lane={lane}: scalar {} neon {}",
+                    want[lane],
+                    got[lane]
+                );
+            }
+        }
+    }
+
+    use super::*;
+
+    #[test]
+    fn a_prompt_that_does_not_fit_is_refused_not_panicked() {
+        // The engine used to write past the end of the score buffer here: a 1200 word prompt
+        // was an index panic at 4096 in a 4096 entry buffer.
+        assert!(Model::check_prompt_fits(0, 0, 4096).is_err(), "empty");
+        assert!(Model::check_prompt_fits(4097, 0, 4096).is_err(), "too long");
+        assert!(
+            Model::check_prompt_fits(100, 4000, 4096).is_err(),
+            "no room left"
+        );
+        assert!(
+            Model::check_prompt_fits(96, 4000, 4096).is_ok(),
+            "fits exactly"
+        );
+        assert!(Model::check_prompt_fits(1, 0, 4096).is_ok(), "one token");
+    }
+
+    #[test]
+    fn rmsnorm_scales_to_unit_rms() {
+        let x = vec![3f32, 4.0, 0.0, 0.0];
+        let w = vec![1f32; 4];
+        let y = rmsnorm(&x, &w, 0.0);
+        let rms = (y.iter().map(|v| v * v).sum::<f32>() / 4.0).sqrt();
+        assert!((rms - 1.0).abs() < 1e-5, "rms = {rms}");
+    }
+
+    #[test]
+    fn rope_preserves_norm() {
+        let mut v = vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let before: f32 = v.iter().map(|a| a * a).sum();
+        rope(&mut v, 3, 1e6);
+        let after: f32 = v.iter().map(|a| a * a).sum();
+        assert!((before - after).abs() < 1e-3, "{before} vs {after}");
+    }
+
+    #[test]
+    fn softmax_sums_to_one() {
+        let mut s = vec![1f32, 2.0, 3.0];
+        softmax_inplace(&mut s);
+        let sum: f32 = s.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn store_f16_agrees_with_the_scalar_conversion_up_to_one_ulp() {
+        let src: Vec<f32> = (0..5003)
+            .map(|i| ((i as f32) - 2500.0) / 97.0 * (1.0 + (i % 7) as f32 * 0.25))
+            .collect();
+        let mut got = vec![0u16; src.len()];
+        store_f16(&mut got, &src);
+        let mut exact = 0;
+        for (i, x) in src.iter().enumerate() {
+            let want = f32_to_f16(*x);
+            let diff = got[i].abs_diff(want);
+            assert!(diff <= 1, "i{i}: {want:#06x} vs {:#06x}", got[i]);
+            assert_eq!(got[i] & 0x8000, want & 0x8000, "sign at {i}");
+            if diff == 0 {
+                exact += 1;
+            }
+        }
+        // Rounding only differs on ties, which are rare but not absent in this range.
+        assert!(
+            exact > src.len() * 999 / 1000,
+            "exact {exact}/{}",
+            src.len()
+        );
+    }
+
+    #[test]
+    fn silu_mul_agrees_with_the_scalar_formula() {
+        let gate: Vec<f32> = (0..1027).map(|i| (i as f32 - 500.0) / 37.0).collect();
+        let up: Vec<f32> = (0..1027).map(|i| ((i % 19) as f32 - 9.0) / 4.0).collect();
+        let mut out = vec![0f32; gate.len()];
+        silu_mul_in_place(&gate, &up, &mut out);
+        for i in 0..gate.len() {
+            let want = silu(gate[i]) * up[i];
+            let tol = 1e-5 * up[i].abs().max(1.0);
+            assert!((out[i] - want).abs() < tol, "i{i}: {want} vs {}", out[i]);
+        }
+    }
+
+    #[test]
+    fn rmsnorm_matches_the_scalar_definition() {
+        for n in [128usize, 1024, 7] {
+            let x0: Vec<f32> = (0..n).map(|i| (i as f32 - 3.0) / 11.0).collect();
+            let w: Vec<f32> = (0..n).map(|i| 0.5 + (i % 5) as f32 / 4.0).collect();
+            let eps = 1e-6;
+            let mut got = x0.clone();
+            rmsnorm_in_place(&mut got, &w, eps);
+            let sum: f32 = x0.iter().map(|v| v * v).sum();
+            let scale = 1.0 / (sum / n as f32 + eps).sqrt();
+            for i in 0..n {
+                let want = x0[i] * scale * w[i];
+                assert!(
+                    (got[i] - want).abs() < 1e-6 * want.abs().max(1.0),
+                    "n{n} i{i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn silu_matches_formula() {
+        assert!((silu(0.0) - 0.0).abs() < 1e-6);
+        assert!((silu(1.0) - 0.7310586).abs() < 1e-4);
+    }
+}
+
+/// Microseconds the last integer prefill spent quantising activations and in attention.
+pub static SPLIT_US: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+thread_local! {
+    /// Nanoseconds inside the batched GEMM calls of the current thread, for the prefill breakdown.
+    pub static GEMM_NS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
+
+/// Every matrix of the model unpacked for the batched integer kernel.
+///
+/// `None` means the matrix is not Q4_K, and those keep the old per token path. Building this costs one
+/// pass over the weights and four times their size in memory.
+#[cfg(target_arch = "x86_64")]
+pub struct I8Layer {
+    pub wq: Option<crate::gemm_i8::Repacked>,
+    pub wk: Option<crate::gemm_i8::Repacked>,
+    pub wv: Option<crate::gemm_i8::Repacked>,
+    pub wo: Option<crate::gemm_i8::Repacked>,
+    pub gate: Option<crate::gemm_i8::Repacked>,
+    pub up: Option<crate::gemm_i8::Repacked>,
+    pub down: Option<crate::gemm_i8::Repacked>,
+}
+
+/// On a target without the integer kernel the struct still exists, so the callers keep one shape,
+/// but it holds nothing and no pass can claim to use it.
+#[cfg(not(target_arch = "x86_64"))]
+pub struct I8Layer {}
+
+pub struct I8Weights {
+    pub layers: Vec<I8Layer>,
+    pub bytes: usize,
+    /// How many matrices the integer kernel could not take, and so ran the old per token path.
+    pub fell_back: usize,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl I8Weights {
+    pub fn build(_m: &Model) -> Self {
+        Self {
+            layers: Vec::new(),
+            bytes: 0,
+            fell_back: 0,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl I8Weights {
+    pub fn build(m: &Model) -> Self {
+        fn one(mat: &Mat) -> Option<crate::gemm_i8::Repacked> {
+            match mat {
+                Mat::Q4KV2(p) => Some(crate::gemm_i8::Repacked::new(p)),
+                // Six bit matrices are expanded once here rather than run per token at every pass.
+                other => {
+                    let f = other.to_f32().map(|w| {
+                        crate::gemm_i8::Repacked::from_f32(&w, other.rows(), other.cols())
+                    });
+                    if f.is_none() {
+                        eprintln!(
+                            "int8: no expansion for {} ({}x{})",
+                            other.kind_name(),
+                            other.rows(),
+                            other.cols()
+                        );
+                    }
+                    f
+                }
+            }
+        }
+        let mut bytes = 0;
+        let mut fell_back = 0;
+        let layers: Vec<I8Layer> = m
+            .layers
+            .iter()
+            .map(|l| {
+                let row = I8Layer {
+                    wq: one(&l.wq),
+                    wk: one(&l.wk),
+                    wv: one(&l.wv),
+                    wo: one(&l.wo),
+                    gate: one(&l.gate),
+                    up: one(&l.up),
+                    down: one(&l.down),
+                };
+                for r in [
+                    &row.wq, &row.wk, &row.wv, &row.wo, &row.gate, &row.up, &row.down,
+                ]
+                .into_iter()
+                {
+                    match r {
+                        Some(rep) => bytes += rep.bytes(),
+                        None => fell_back += 1,
+                    }
+                }
+                row
+            })
+            .collect();
+        Self {
+            layers,
+            bytes,
+            fell_back,
+        }
+    }
+}
+
+impl Model {
+    /// Whole prompt through one layer at a time, every matrix as a single batched integer GEMM.
+    ///
+    /// The old pass reads a weight row once per four tokens and hands the work to the pool in chunks;
+    /// this reads it once per prompt and splits the output rows across threads instead. Attention and
+    /// the norms stay on the caller, in the same order as before, so the only arithmetic that changes
+    /// is the summation order inside a matmul.
+    ///
+    /// Every buffer here is flat and reused across layers. Anything allocated per token per matrix
+    /// costs more than the arithmetic: a first version of this allocated a vector per token per
+    /// matmul and ran at a third of the kernel speed for that reason alone.
+    #[cfg(target_arch = "x86_64")]
+    pub fn prefill_i8(
+        &self,
+        i8: &I8Weights,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        let t_pass = std::time::Instant::now();
+        let c = &self.cfg;
+        let n = tokens.len();
+        if n == 0 {
+            return Err("empty prompt".into());
+        }
+        let start = kv.len;
+        if start + n > kv.ctx {
+            return Err(format!(
+                "prompt of {n} does not fit: {} used of {}",
+                start, kv.ctx
+            ));
+        }
+        let pad = n.div_ceil(8) * 8;
+        let embd = c.n_embd;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let group = c.n_head / c.n_head_kv;
+        let inv = 1.0 / (c.head_dim as f32).sqrt();
+
+        // Activation buffers, quantised in place for the padded token count.
+        let mut acts: Vec<ActQ8> = vec![ActQ8::default(); pad];
+        let mut wide: Vec<crate::q4k_v2::ActQ8K> = Vec::with_capacity(pad);
+        let mut scratch = Vec::new();
+
+        // The per-32 form is only read by a matrix the tile cannot take, so it is only built when
+        // this model actually has one.
+        let need_act8 = i8.fell_back > 0;
+        let quant_all = |xs: &[f32],
+                         rows: usize,
+                         act: &mut Vec<ActQ8>,
+                         wide: &mut Vec<crate::q4k_v2::ActQ8K>| {
+            wide.clear();
+            (0..pad).for_each(|b| {
+                let lo = b.min(n - 1) * rows;
+                let a = &xs[lo..lo + rows];
+                wide.push(crate::q4k_v2::quantize_k(a));
+                if need_act8 {
+                    act[b] = quantize(a);
+                }
+            });
+        };
+
+        let mut x = vec![0f32; n * embd];
+        for (b, t) in tokens.iter().enumerate() {
+            let row = self.tok_embd.row(*t as usize);
+            x[b * embd..b * embd + embd].copy_from_slice(&row);
+        }
+
+        let mut h = vec![0f32; n * embd];
+        let mut q = Vec::new();
+        let mut k = Vec::new();
+        let mut v = Vec::new();
+        let mut attn = vec![0f32; n * q_dim];
+        let (mut t_quant, mut t_attn) = (0f64, 0f64);
+        // The integer path is the one being tuned, so its epilogue gets clocks too: the residual
+        // adds, the gated activation, and the quantise of the finished attention vector.
+        let (mut t_res, mut t_silu, mut t_attnq) = (0f64, 0f64, 0f64);
+        // The rotation depends only on the position, so the table is built once per prompt
+        // instead of a `powf` and a `sin_cos` per pair per head per layer: 5,2 million of them.
+        let rope_tables: Vec<Vec<(f32, f32)>> = (0..n)
+            .map(|i| rope_table(start + i, c.head_dim, c.rope_base))
+            .collect();
+        let mut gate = Vec::new();
+        let mut up = Vec::new();
+        for (li, layer) in self.layers.iter().enumerate() {
+            let w = &i8.layers[li];
+
+            h.copy_from_slice(&x[..n * embd]);
+            for b in 0..n {
+                rmsnorm_in_place(&mut h[b * embd..b * embd + embd], &layer.attn_norm, c.eps);
+            }
+            let tq = std::time::Instant::now();
+            quant_all(&h, embd, &mut acts, &mut wide);
+            t_quant += tq.elapsed().as_secs_f64();
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+
+            let run_into = |m: &Mat,
+                            rep: Option<&crate::gemm_i8::Repacked>,
+                            views: &[crate::q4k_v2::ActView],
+                            act: &[ActQ8],
+                            out: &mut Vec<f32>| {
+                let rows = m.rows();
+                // No `clear` and no zero fill: every row of the buffer is written below, so the
+                // memset was 300 MB of work per pass that nobody read.
+                if out.len() != pad * rows {
+                    out.resize(pad * rows, 0.0);
+                }
+                let t0 = std::time::Instant::now();
+                match rep {
+                    Some(r) => unsafe {
+                        crate::gemm_i8::matmul_threaded(r, views, out, r.rows, threads)
+                    },
+                    None => {
+                        // A matrix the integer kernel cannot take still has to keep up, so the token
+                        // rows are split the same way the tile splits output rows. One matrix per
+                        // layer falls back here, and doing it serially swallowed the whole win.
+                        let base = out.as_mut_ptr() as usize;
+                        let slice = pad.div_ceil(threads.max(1));
+                        std::thread::scope(|sc| {
+                            for w in 0..threads.max(1) {
+                                let lo = w * slice;
+                                if lo >= pad {
+                                    break;
+                                }
+                                let hi = (lo + slice).min(pad);
+                                sc.spawn(move || {
+                                    for (off, a) in act[lo..hi].iter().enumerate() {
+                                        let b = lo + off;
+                                        let row = m.gemv(a);
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                row.as_ptr(),
+                                                (base as *mut f32).add(b * rows),
+                                                rows,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+                GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
+                if phase::enabled() {
+                    phase::add(&phase::MATMUL, t0.elapsed().as_nanos());
+                }
+            };
+            // The matrices that share one set of activations share one set of workers too: q, k and
+            // v arrive together, and so do the gate and up halves of the feed forward.
+            let run_many =
+                |items: &mut [(&Mat, Option<&crate::gemm_i8::Repacked>, &mut Vec<f32>)],
+                 views: &[crate::q4k_v2::ActView],
+                 acts: &[ActQ8]| {
+                    let mut done = false;
+                    if threads > 1 && items.iter().all(|(_, rep, _)| rep.is_some()) {
+                        for (m, _, out) in items.iter_mut() {
+                            let rows = m.rows();
+                            if out.len() != pad * rows {
+                                out.resize(pad * rows, 0.0);
+                            }
+                        }
+                        let band: Vec<(&crate::gemm_i8::Repacked, *mut f32, usize)> = items
+                            .iter()
+                            .map(|(m, rep, out)| {
+                                let rep = rep.expect("a layer listed for the batch was repacked");
+                                (rep, out.as_ptr() as *mut f32, m.rows())
+                            })
+                            .collect();
+                        let t0 = std::time::Instant::now();
+                        unsafe {
+                            crate::gemm_i8::matmul_many_threaded(&band, views, threads);
+                        }
+                        GEMM_NS.with(|cc| cc.set(cc.get() + t0.elapsed().as_nanos()));
+                        if phase::enabled() {
+                            phase::add(&phase::MATMUL, t0.elapsed().as_nanos());
+                        }
+                        done = true;
+                    }
+                    if !done {
+                        for (m, rep, out) in items.iter_mut() {
+                            run_into(m, *rep, views, acts, out);
+                        }
+                    }
+                };
+            run_many(
+                &mut [
+                    (&layer.wq, w.wq.as_ref(), &mut q),
+                    (&layer.wk, w.wk.as_ref(), &mut k),
+                    (&layer.wv, w.wv.as_ref(), &mut v),
+                ],
+                &views,
+                &acts,
+            );
+
+            // Head norms, rotation and the cache write, token by token. Split the same way the
+            // attention block below is split: a token writes only its own rows of q, k, v and its
+            // own slot in the cache, so no two workers touch the same byte and no lock is needed.
+            // This was the largest serial block in the pass, 60 ms of 267 on three workers, and it
+            // did not get smaller when workers were added.
+            let qr = layer.wq.rows();
+            let kr = layer.wk.rows();
+            let kvbase = li * kv.ctx * kv_dim;
+            let per_tok = n.div_ceil(threads.max(1));
+            // Every slice below is cut from n, never from the length of another slice, so a padded
+            // buffer cannot shift an offset and a short last chunk cannot index past the rope table.
+            let mut jobs: Vec<TokenChunk<'_>> = Vec::new();
+            {
+                let mut qrest: &mut [f32] = &mut q;
+                let mut krest: &mut [f32] = &mut k;
+                let mut vrest: &mut [f32] = &mut v;
+                let first = kvbase + start * kv_dim;
+                let mut kcache: &mut [u16] = &mut kv.k[first..];
+                let mut vcache: &mut [u16] = &mut kv.v[first..];
+                let mut lo = 0usize;
+                while lo < n {
+                    let cnt = per_tok.min(n - lo);
+                    let (qj, qtail) = qrest.split_at_mut(cnt * qr);
+                    qrest = qtail;
+                    let (kj, ktail) = krest.split_at_mut(cnt * kr);
+                    krest = ktail;
+                    let (vj, vtail) = vrest.split_at_mut(cnt * kr);
+                    vrest = vtail;
+                    let (kkj, ktail) = kcache.split_at_mut(cnt * kv_dim);
+                    kcache = ktail;
+                    let (vvj, vtail) = vcache.split_at_mut(cnt * kv_dim);
+                    vcache = vtail;
+                    jobs.push((qj, kj, vj, kkj, vvj, lo));
+                    lo += cnt;
+                }
+            }
+            let tables = &rope_tables;
+            std::thread::scope(|sc| {
+                for (qj, kj, vj, kcache, vcache, lo) in jobs {
+                    sc.spawn(move || {
+                        let ph = phase::enabled();
+                        let (mut tn, mut tk) = (0u128, 0u128);
+                        let cnt = qj.len() / qr;
+                        for b in 0..cnt {
+                            let tok = lo + b;
+                            // One pass per head, norm then rotation, as before: splitting them
+                            // reloads the same q and k rows twice and cost 6 to 12 percent.
+                            let t0 = if ph {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            for hh in 0..c.n_head {
+                                let sl = b * qr + hh * c.head_dim;
+                                let qh = &mut qj[sl..sl + c.head_dim];
+                                rmsnorm_in_place(qh, &layer.q_norm, c.eps);
+                                rope_with(qh, &tables[tok]);
+                            }
+                            for hh in 0..c.n_head_kv {
+                                let sl = b * kr + hh * c.head_dim;
+                                let kh = &mut kj[sl..sl + c.head_dim];
+                                rmsnorm_in_place(kh, &layer.k_norm, c.eps);
+                                rope_with(kh, &tables[tok]);
+                            }
+                            let t2 = if ph {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            let base = b * kv_dim;
+                            store_f16(
+                                &mut kcache[base..base + kv_dim],
+                                &kj[b * kr..b * kr + kv_dim],
+                            );
+                            store_f16(
+                                &mut vcache[base..base + kv_dim],
+                                &vj[b * kr..b * kr + kv_dim],
+                            );
+                            if let (Some(t0), Some(t2)) = (t0, t2) {
+                                tn += (t2 - t0).as_nanos();
+                                tk += (std::time::Instant::now() - t2).as_nanos();
+                            }
+                        }
+                        if ph {
+                            // fused norm + rotation of q and k
+                            phase::add(&phase::NORMH, tn);
+                            phase::add(&phase::KVSTORE, tk);
+                        }
+                    });
+                }
+            });
+
+            // The head sums accumulate into the buffer, so it starts from zero for every layer.
+            attn.fill(0f32);
+            let ta = std::time::Instant::now();
+            // The token range is split across threads: a token only reads cache positions up to its
+            // own, which are all written by now, so the ranges never touch a value being written and
+            // the whole block needs no unsafe and no shared scratch.
+            let kref: &[u16] = &kv.k;
+            let vref: &[u16] = &kv.v;
+            let qref: &[f32] = &q;
+            let ctx = kv.ctx;
+            let per = n.div_ceil(threads.max(1));
+            let hd = c.head_dim;
+            let n_head = c.n_head;
+            let layer_base0 = li * ctx * kv_dim;
+            std::thread::scope(|sc| {
+                for (wi, chunk) in attn.chunks_mut(per * q_dim).enumerate() {
+                    let lo = wi * per;
+                    sc.spawn(move || {
+                        let mut sbuf0 = vec![0f32; ctx];
+                        let mut sbuf1 = vec![0f32; ctx];
+                        let mut done = 0usize;
+                        let mut rest = chunk;
+                        while rest.len() >= 2 * q_dim {
+                            let b0 = lo + done;
+                            let pos0 = start + b0;
+                            let pos1 = pos0 + 1;
+                            let (pair, tail) = rest.split_at_mut(2 * q_dim);
+                            let (o0, o1) = pair.split_at_mut(q_dim);
+                            for hh in 0..n_head {
+                                let kvh = hh / group;
+                                let base = layer_base0 + kvh * hd;
+                                let at = b0 * qr + hh * hd;
+                                let q0 = &qref[at..at + hd];
+                                let q1 = &qref[at + qr..at + qr + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos0 + 1 {
+                                    let (s0, s1) =
+                                        unsafe { dot8x2_f16(q0, q1, &kref[base..], kv_dim, t, hd) };
+                                    sbuf0[t..t + 8].copy_from_slice(&s0);
+                                    sbuf1[t..t + 8].copy_from_slice(&s1);
+                                    t += 8;
+                                }
+                                while t <= pos0 {
+                                    let kb = base + t * kv_dim;
+                                    sbuf0[t] = dot_f16(q0, &kref[kb..kb + hd]);
+                                    sbuf1[t] = dot_f16(q1, &kref[kb..kb + hd]);
+                                    t += 1;
+                                }
+                                let kb = base + pos1 * kv_dim;
+                                sbuf1[pos1] = dot_f16(q1, &kref[kb..kb + hd]);
+                                for sv in sbuf0[..pos0 + 1].iter_mut() {
+                                    *sv *= inv;
+                                }
+                                for sv in sbuf1[..pos1 + 1].iter_mut() {
+                                    *sv *= inv;
+                                }
+                                softmax_inplace(&mut sbuf0[..pos0 + 1]);
+                                softmax_inplace(&mut sbuf1[..pos1 + 1]);
+                                let dst0 = &mut o0[hh * hd..hh * hd + hd];
+                                let dst1 = &mut o1[hh * hd..hh * hd + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos0 + 1 {
+                                    let mut w0 = [0f32; 8];
+                                    let mut w1 = [0f32; 8];
+                                    w0.copy_from_slice(&sbuf0[t..t + 8]);
+                                    w1.copy_from_slice(&sbuf1[t..t + 8]);
+                                    unsafe {
+                                        axpy8x2_f16(
+                                            dst0,
+                                            w0,
+                                            dst1,
+                                            w1,
+                                            &vref[base..],
+                                            kv_dim,
+                                            t,
+                                            hd,
+                                        )
+                                    };
+                                    t += 8;
+                                }
+                                while t <= pos0 {
+                                    let vb = base + t * kv_dim;
+                                    axpy_f16(dst0, sbuf0[t], &vref[vb..vb + hd]);
+                                    axpy_f16(dst1, sbuf1[t], &vref[vb..vb + hd]);
+                                    t += 1;
+                                }
+                                let vb = base + pos1 * kv_dim;
+                                axpy_f16(dst1, sbuf1[pos1], &vref[vb..vb + hd]);
+                            }
+                            done += 2;
+                            rest = tail;
+                        }
+                        if rest.len() >= q_dim {
+                            let b0 = lo + done;
+                            let pos0 = start + b0;
+                            let o0 = &mut rest[..q_dim];
+                            for hh in 0..n_head {
+                                let kvh = hh / group;
+                                let base = layer_base0 + kvh * hd;
+                                let at = b0 * qr + hh * hd;
+                                let q0 = &qref[at..at + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos0 + 1 {
+                                    let s8 = dot8_f16(q0, &kref[base..], kv_dim, t, hd);
+                                    sbuf0[t..t + 8].copy_from_slice(&s8);
+                                    t += 8;
+                                }
+                                while t <= pos0 {
+                                    let kb = base + t * kv_dim;
+                                    sbuf0[t] = dot_f16(q0, &kref[kb..kb + hd]);
+                                    t += 1;
+                                }
+                                for sv in sbuf0[..pos0 + 1].iter_mut() {
+                                    *sv *= inv;
+                                }
+                                softmax_inplace(&mut sbuf0[..pos0 + 1]);
+                                let dst0 = &mut o0[hh * hd..hh * hd + hd];
+                                let mut t = 0;
+                                while t + 8 <= pos0 + 1 {
+                                    let mut wv = [0f32; 8];
+                                    wv.copy_from_slice(&sbuf0[t..t + 8]);
+                                    axpy8_f16(dst0, wv, &vref[base..], kv_dim, t, hd);
+                                    t += 8;
+                                }
+                                while t <= pos0 {
+                                    let vb = base + t * kv_dim;
+                                    axpy_f16(dst0, sbuf0[t], &vref[vb..vb + hd]);
+                                    t += 1;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            t_attn += ta.elapsed().as_secs_f64();
+            let tq = std::time::Instant::now();
+            quant_all(&attn, q_dim, &mut acts, &mut wide);
+            t_quant += tq.elapsed().as_secs_f64();
+            t_attnq += tq.elapsed().as_secs_f64();
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+            run_into(&layer.wo, w.wo.as_ref(), &views, &acts, &mut scratch);
+            let tr = std::time::Instant::now();
+            for b in 0..n {
+                for i in 0..embd {
+                    x[b * embd + i] += scratch[b * embd + i];
+                }
+            }
+            t_res += tr.elapsed().as_secs_f64();
+
+            h.copy_from_slice(&x[..n * embd]);
+            for b in 0..n {
+                rmsnorm_in_place(&mut h[b * embd..b * embd + embd], &layer.ffn_norm, c.eps);
+            }
+            quant_all(&h, embd, &mut acts, &mut wide);
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+            run_many(
+                &mut [
+                    (&layer.gate, w.gate.as_ref(), &mut gate),
+                    (&layer.up, w.up.as_ref(), &mut up),
+                ],
+                &views,
+                &acts,
+            );
+            let hidden = layer.gate.rows();
+            if scratch.len() != n * hidden {
+                scratch.resize(n * hidden, 0.0);
+            }
+            let ts = std::time::Instant::now();
+            silu_mul_in_place(
+                &gate[..n * hidden],
+                &up[..n * hidden],
+                &mut scratch[..n * hidden],
+            );
+            t_silu += ts.elapsed().as_secs_f64();
+            quant_all(&scratch, hidden, &mut acts, &mut wide);
+            let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
+            run_into(&layer.down, w.down.as_ref(), &views, &acts, &mut gate);
+            let tr = std::time::Instant::now();
+            for b in 0..n {
+                for i in 0..embd {
+                    x[b * embd + i] += gate[b * embd + i];
+                }
+            }
+            t_res += tr.elapsed().as_secs_f64();
+        }
+        kv.len = start + n;
+
+        let xf = rmsnorm(&x[(n - 1) * embd..n * embd], &self.out_norm, c.eps);
+        SPLIT_US[0].store((t_quant * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        SPLIT_US[1].store((t_attn * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        if phase::enabled() {
+            // The integer path has no per-call counters of its own: without these three the phase
+            // report describes the float path and says nothing about the one being optimised.
+            phase::add(&phase::NORM_QUANT, (t_quant * 1e9) as u128);
+            phase::add(&phase::ATTN, (t_attn * 1e9) as u128);
+            phase::add(&phase::RESID, (t_res * 1e9) as u128);
+            phase::add(&phase::SILU, (t_silu * 1e9) as u128);
+            phase::add(&phase::ATTNQ, (t_attnq * 1e9) as u128);
+            phase::add(
+                &phase::PREFILL,
+                (std::time::Instant::now() - t_pass).as_nanos(),
+            );
+        }
+        let last = quantize(&xf);
+        Ok(self.tok_embd.gemv(&last))
+    }
+    /// The integer prefill needs AVX-512, which this target does not have. Say so once, plainly,
+    /// instead of returning numbers from a kernel that was never compiled.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn prefill_i8(
+        &self,
+        _i8: &I8Weights,
+        _tokens: &[u32],
+        _kv: &mut KvCache,
+        _threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        Err("int8 prefill needs AVX-512; unset LLM_RS_I8 and the float path runs instead".into())
+    }
+}
+
+/// Two tokens' scores against the same eight cache rows.
+///
+/// The cache row is the thing being fetched, so sharing it between two queries halves the loads the
+/// attention pass makes. Sixteen values per instruction, eight rows per call, the same shape as
+/// [`dot8_f16_avx512`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn dot8x2_f16(
+    q0: &[f32],
+    q1: &[f32],
+    k: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) -> ([f32; 8], [f32; 8]) {
+    use std::arch::x86_64::*;
+    let mut a0 = [_mm512_setzero_ps(); 8];
+    let mut a1 = [_mm512_setzero_ps(); 8];
+    let mut i = 0;
+    while i + 16 <= n {
+        let v0 = _mm512_loadu_ps(q0.as_ptr().add(i));
+        let v1 = _mm512_loadu_ps(q1.as_ptr().add(i));
+        for lane in 0..8 {
+            let src = k.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            a0[lane] = _mm512_fmadd_ps(v0, kv, a0[lane]);
+            a1[lane] = _mm512_fmadd_ps(v1, kv, a1[lane]);
+        }
+        i += 16;
+    }
+    let (mut o0, mut o1) = ([0f32; 8], [0f32; 8]);
+    for lane in 0..8 {
+        o0[lane] = _mm512_reduce_add_ps(a0[lane]);
+        o1[lane] = _mm512_reduce_add_ps(a1[lane]);
+    }
+    while i < n {
+        for lane in 0..8 {
+            let src = (base + lane) * stride + i;
+            let kv = f16_to_f32_scalar(k[src]);
+            o0[lane] += q0[i] * kv;
+            o1[lane] += q1[i] * kv;
+        }
+        i += 1;
+    }
+    (o0, o1)
+}
+
+/// The weighted sum for two tokens against the same eight cache rows.
+///
+/// Eight arguments on purpose: the body is the register layout, and bundling them into a struct
+/// would move the same values through memory once per call.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn axpy8x2_f16(
+    out0: &mut [f32],
+    w0: [f32; 8],
+    out1: &mut [f32],
+    w1: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut s0 = [_mm512_setzero_ps(); 8];
+    let mut s1 = [_mm512_setzero_ps(); 8];
+    for lane in 0..8 {
+        s0[lane] = _mm512_set1_ps(w0[lane]);
+        s1[lane] = _mm512_set1_ps(w1[lane]);
+    }
+    let mut i = 0;
+    while i + 16 <= n {
+        let mut acc0 = _mm512_loadu_ps(out0.as_ptr().add(i));
+        let mut acc1 = _mm512_loadu_ps(out1.as_ptr().add(i));
+        for lane in 0..8 {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            acc0 = _mm512_fmadd_ps(s0[lane], kv, acc0);
+            acc1 = _mm512_fmadd_ps(s1[lane], kv, acc1);
+        }
+        _mm512_storeu_ps(out0.as_mut_ptr().add(i), acc0);
+        _mm512_storeu_ps(out1.as_mut_ptr().add(i), acc1);
+        i += 16;
+    }
+    while i < n {
+        for lane in 0..8 {
+            let kv = f16_to_f32_scalar(v[(base + lane) * stride + i]);
+            out0[i] += w0[lane] * kv;
+            out1[i] += w1[lane] * kv;
+        }
+        i += 1;
+    }
+}
+
+/// Eight scores, sixteen values per instruction.
+///
+/// The AVX2 version converts eight halves per load; this one converts sixteen and holds eight full
+/// width accumulators, which halves the instruction count per value. With 128 wide heads the inner
+/// loop is eight iterations instead of sixteen.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn dot8_f16_avx512(q: &[f32], k: &[u16], stride: usize, base: usize, n: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm512_setzero_ps(); 8];
+    let mut i = 0;
+    while i + 16 <= n {
+        let qv = _mm512_loadu_ps(q.as_ptr().add(i));
+        for (lane, a) in acc.iter_mut().enumerate() {
+            let src = k.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            *a = _mm512_fmadd_ps(qv, kv, *a);
+        }
+        i += 16;
+    }
+    let mut out = [0f32; 8];
+    for (lane, a) in acc.iter().enumerate() {
+        out[lane] = _mm512_reduce_add_ps(*a);
+    }
+    while i < n {
+        for (lane, o) in out.iter_mut().enumerate() {
+            let src = (base + lane) * stride + i;
+            *o += q[i] * f16_to_f32_scalar(k[src]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The same widening for the weighted sum over the cache.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn axpy8_f16_avx512(
+    out: &mut [f32],
+    w: [f32; 8],
+    v: &[u16],
+    stride: usize,
+    base: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut wv = [_mm512_setzero_ps(); 8];
+    for (lane, x) in wv.iter_mut().enumerate() {
+        *x = _mm512_set1_ps(w[lane]);
+    }
+    let mut i = 0;
+    while i + 16 <= n {
+        let mut acc = _mm512_loadu_ps(out.as_ptr().add(i));
+        for (lane, wt) in wv.iter().enumerate() {
+            let src = v.as_ptr().add((base + lane) * stride + i);
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(src as *const __m256i));
+            acc = _mm512_fmadd_ps(*wt, kv, acc);
+        }
+        _mm512_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 16;
+    }
+    while i < n {
+        for (lane, wt) in w.iter().enumerate() {
+            out[i] += wt * f16_to_f32_scalar(v[(base + lane) * stride + i]);
+        }
+        i += 1;
+    }
+}
