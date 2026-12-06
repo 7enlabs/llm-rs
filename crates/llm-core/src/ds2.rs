@@ -400,16 +400,25 @@ impl Ds2 {
             }
         };
         let (freq_scale, ext, attn_scale, corr) = rope_params(c);
+        // The two multipliers llama.cpp folds into the score scale: the one the kernel applies to
+        // cos and sin, and the one that comes from the log multiplier.
+        let factor = 1.0 / freq_scale;
+        let kernel = if c.yarn.is_some() {
+            0.1 * factor.ln() + 1.0
+        } else {
+            1.0
+        };
+        let logmul = if c.yarn.is_some() {
+            0.1 * (yarn_log_mul(c) * 10.0) * factor.ln() + 1.0
+        } else {
+            1.0
+        };
         let kq = {
             // The converter writes `yarn_log_multiplier` ten times smaller than the value the
             // reference uses, and llama.cpp divides by 0.1 when it loads the key. Multiplying by
             // 0.1 here as well made the term a hundred times too small: the attention came out
             // cooler and every logit sat about seven points below the reference.
-            let mscale = if c.yarn.is_some() {
-                attn_scale * (1.0 + yarn_log_mul(c) * freq_scale.ln().abs())
-            } else {
-                1.0
-            };
+            let mscale = attn_scale * kernel * logmul;
             mscale * mscale / (c.key_len as f32).sqrt()
         };
 
