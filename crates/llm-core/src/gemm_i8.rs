@@ -322,9 +322,6 @@ mod tests {
         (p, acts)
     }
 
-    /// The tile must agree with the four wide kernel on the same quantised inputs. Not bit for bit,
-    /// because the scale lands once per 32 values here and once per 256 there.
-    #[test]
     /// A matrix expanded from plain values has to reproduce the dot product it was made from,
     /// otherwise the only thing the tile bought is speed.
     #[test]
@@ -366,6 +363,9 @@ mod tests {
         }
     }
 
+    /// The tile must agree with the four wide kernel on the same quantised inputs. Not bit for bit,
+    /// because the scale lands once per 32 values here and once per 256 there.
+    #[test]
     fn tile_matches_four_wide() {
         if !(std::is_x86_feature_detected!("avx512vnni")
             && std::is_x86_feature_detected!("avx512bw")

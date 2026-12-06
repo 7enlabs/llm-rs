@@ -16,6 +16,7 @@ use llm_core::Gguf;
 mod usage;
 
 /// Eight rows by eight columns: eight accumulators, one weight vector, one broadcast per row.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn gemm(a: &[f32], rows: usize, cols: usize, n: usize, wt: &[f32], c: &mut [f32]) {
     use std::arch::x86_64::*;
@@ -54,6 +55,17 @@ unsafe fn gemm(a: &[f32], rows: usize, cols: usize, n: usize, wt: &[f32], c: &mu
 }
 
 fn main() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        println!("x86_64 only");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    run();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run() {
     if usage::asked() {
         usage::print(
             "gemm_ceiling",

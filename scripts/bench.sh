@@ -6,7 +6,7 @@
 # reference model now has one: below 15 tok/s on the 0.6B Q8_0 file is a failure, not
 # a result.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 model=${1:?usage: scripts/bench.sh <model.gguf> [tokens]}
 tokens=${2:-128}

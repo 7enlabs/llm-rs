@@ -10,13 +10,13 @@ This is a scaffold with measurements, not a production engine.
 
 | Item | Value |
 |---|---|
-| Tests | 30 passing (`cargo test`) |
+| Tests | 97 passing (`cargo test`), 94 of them in the library |
 | Dependencies | none |
-| Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed |
+| Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed; Q4_K v2 and Q6_K v2 row kernels |
 | Model | Qwen3 decoder: GQA, per-head QK norm, RoPE, SwiGLU, tied output |
 | Formats | every ggml block type: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
 | Tokenizer | byte level BPE from GGUF, round trip 5/5 on mixed English and Vietnamese |
-| Targets | x86-64 (AVX2), scalar fallback |
+| Targets | x86-64 (AVX2, AVX-512 VNNI for Q4_K), aarch64 (NEON dot, run in CI), scalar fallback |
 
 ## Layout
 
@@ -141,11 +141,64 @@ Q4_K_M is not faster than Q8_0 here even though it reads 38% fewer bytes: unpack
 nibbles and the extra per-sub-block min term costs more than the bandwidth saved at
 this size. On a model large enough to be bandwidth bound the order flips.
 
-Threads: `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
-VM it is slower, 25.7 down to 12.3 tok/s, because there are only two real cores and
-each matmul is small enough that channel round trips cost more than the split saves.
-The pool is kept for machines with real cores; it is off by default.
+Threads: the pool is on by default, one worker per logical core minus the calling thread
+(`workers_for`, spec 010); `LLM_RS_THREADS=0` forces single threaded and `LLM_RS_THREADS=N`
+asks for N. On a two core VM the split is slower than one thread, 25.7 down to 12.3 tok/s,
+because each matmul is small enough that channel round trips cost more than the split saves.
+On the four vCPU box the same file decodes at 80 tok/s with three workers.
 
+## DRAM traffic, counted
+
+Wall time cannot prove a claim about bytes moved from DRAM, and a logical counter
+in the kernel only proves what the code asked for. `scripts/dram_bytes.sh` reads
+the CPU's own counter instead (AMD Zen `ls_any_fills_from_sys.dram_io_all`, one
+64 byte line per fill, encoding resolved from the running kernel). When a machine
+cannot count DRAM it prints `DRAM_COUNTER=none` and exits 1, so a run that could
+not measure can never be quoted as if it had.
+
+Self check, 400 MB working set read three times (1200 MB requested):
+`DRAM_MB` lands near 700, not near zero and not near 1200, which is what partial
+cache reuse looks like.
+
+First real use, prefill of 54 tokens, Qwen3-0.6B Q4_K_M, five interleaved pairs of
+one-token and eight-token passes (medians, range in brackets):
+
+| Pass | DRAM | Prefill |
+|---|---:|---:|
+| 1 token | 445.2 MB (403.0 to 473.2) | 57.3 tok/s (42.3 to 69.2) |
+| 8 tokens | 483.5 MB (439.5 to 546.0) | 57.2 tok/s (37.0 to 74.3) |
+
+Grouping eight tokens per pass does not cut DRAM traffic here, it adds 8.6%, and
+prefill speed does not move outside the noise. The weights are small enough that
+most of what a pass needs is already in cache, so the bytes saved by not re-reading
+them are bytes the memory system was not charging for. Any future change that
+claims to save DRAM bytes gets measured this way before it is believed.
+
+## The box you measure on decides the answer
+
+On the shared agent box, with other tenants loading it, the same binary and model gave 1 thread
+53,4 / 51,4 / 46,0 tok/s and 4 threads 20,3 / 19,9 / 10,4 tok/s, with the calibration ceiling moving
+between 33,2 and 38,4 GB/s. That reading produced a conclusion, "more workers are slower", and the
+conclusion did not survive a quiet machine.
+
+Same binary, same model, on a dedicated 4 vCPU box, three runs a point, Qwen3-0.6B Q4_K_M:
+
+| Workers | Prefill | Decode |
+|---|---:|---:|
+| 1 | 120,5 tok/s | 48,2 tok/s |
+| 2 | 264,0 tok/s | 108,0 tok/s |
+| 3 | 271,0 tok/s | 108,0 tok/s |
+| 4 | 300,0 tok/s | 114,0 tok/s |
+
+Four workers are 2,3x the decode rate and 2,5x the prefill rate here. The earlier reversal was an
+artefact of a box other agents were using, not a property of the code, which is why the numbers above
+carry the machine they came from.
+
+Two rules follow. Benchmarks run on an idle box, and "idle" means sampling idle and steal from
+`/proc/stat`, never load average: one run started at load 0,59 and five seconds after it finished
+`/proc/stat` showed 96,9% idle with 0,0% steal while load average had climbed to 3,59, because load
+average is a decaying average of the gate's own runs. And until a run reports its spread, treat any
+difference under 15% between two builds as noise.
 
 ## Measured on the test PC
 
@@ -330,19 +383,22 @@ single thread table.
 
 ## Next steps, in order
 
-1. Persistent pool of 2 threads with a short spin then futex, so a call does
-   not create threads. Gate: parallel must beat single threaded, it currently
-   loses.
+1. Done, and it holds: the pool is persistent with a short spin then park, and parallel wins on prefill,
+   1172 ms on one worker against 578 on two and 398 on three for the same 126 token prompt.
 2. Q4_K int8 dot, so Q4_K_M models get the packed path instead of dequant.
    Gate: same GB/s as Q8_0 on the same tensor size.
-3. GEMM for prefill, tinyBLAS style block tiling. Gate: 512-token prompt at
-   least 1.5x faster than llama.cpp on this machine.
-4. End-to-end decode loop, so tok/s is measured rather than derived from GEMV.
+3. GEMM for prefill, in the shape llama.cpp actually uses: `ggml_gemm_q4_K_8x8_q8_K`, eight weight
+   rows by eight Q8_K activations over repacked 8-row blocks. Spec `012-prefill-gemm` holds the study,
+   the VNNI variant, and the queue fix that has to land with it. Gate: prefill ms and blocked time on
+   the same line as the multiple against 162 ms.
+4. AVX-512 VNNI for the decode dot, since the work box reports `avx512_vnni avx512_vbmi` and every
+   kernel here is AVX2. llama.cpp's VNNI Q4_K kernel is the reference implementation.
+5. End-to-end decode loop, so tok/s is measured rather than derived from GEMV.
    Gate: 0.6B Q8 at 45+ tok/s, about 27 GB/s, under the 40 GB/s ceiling.
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
 
 ## Quants, measured on the idle work box
 

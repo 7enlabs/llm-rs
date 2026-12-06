@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+#[cfg(target_arch = "x86_64")]
 use llm_core::gemm_i8::{matmul, Repacked};
 use llm_core::q4k_v2::{pack_f32, requantize, ActQ8K, ActView};
 use llm_core::quant::quantize;
@@ -20,6 +21,17 @@ unsafe impl Send for Shared<'_> {}
 unsafe impl Sync for Shared<'_> {}
 
 fn main() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        println!("x86_64 only");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    run();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run() {
     if usage::asked() {
         usage::print(
             "gemm_real",

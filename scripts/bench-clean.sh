@@ -4,7 +4,7 @@
 #
 # usage: bench-clean.sh [model] [threads] [tokens] [runs]
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 MODEL=${1:-/data/workspace/models/Qwen3-0.6B-Q8_0.gguf}
 THREADS=${2:-1}
 TOKENS=${3:-96}

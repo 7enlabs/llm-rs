@@ -107,7 +107,10 @@ pub(crate) unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) ->
     while i < n {
         let v = (*x.add(i) / scale).round().clamp(-127.0, 127.0) as i8;
         *q.add(i) = v;
-        sum = _mm256_add_epi32(sum, _mm256_set1_epi32(v as i32));
+        // One lane only. The block is 32 values, so a tail shorter than eight exists only in a
+        // partial block, and broadcasting there counted every tail value eight times: a
+        // five-value block summed to 3048 where 381 was right (measured).
+        sum = _mm256_add_epi32(sum, _mm256_setr_epi32(v as i32, 0, 0, 0, 0, 0, 0, 0));
         i += 1;
     }
     let lo = _mm256_castsi256_si128(sum);
@@ -223,5 +226,14 @@ mod tests {
         x[0] = -5.0;
         let a = quantize(&x);
         assert_eq!(a.q[0], -127);
+    }
+
+    // `sum` is what the Q4_K kernels subtract the min term with. A block shorter than 32 takes
+    // the scalar tail of the vector path, and each tail value has to land in one lane, not eight.
+    #[test]
+    fn a_partial_block_sums_each_value_once() {
+        let a = quantize(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let want: i32 = a.q.iter().map(|&v| v as i32).sum();
+        assert_eq!(a.sum[0], want, "sum {} vs values {}", a.sum[0], want);
     }
 }

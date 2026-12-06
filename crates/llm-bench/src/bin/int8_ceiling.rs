@@ -17,6 +17,7 @@ use std::time::Instant;
 mod usage;
 
 /// Eight rows, sixteen columns, inner loop unrolled by hand so the row checks leave the hot path.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 unsafe fn tile_8x16(
     a4: &[i32],
@@ -57,6 +58,17 @@ unsafe fn tile_8x16(
 }
 
 fn main() {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        println!("x86_64 only");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    run();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run() {
     if usage::asked() {
         usage::print(
             "int8_ceiling",

@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn a_saved_cache_restores_bit_for_bit() {
         let dir = Path::new("/tmp/lrs-state-roundtrip");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("s1.bin");
         let src = cache(2, 16, 4, 3);
         let tokens = vec![11u32, 22, 33];
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn a_session_for_another_shape_is_refused() {
         let dir = Path::new("/tmp/lrs-state-shape");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("s2.bin");
         save(&path, &[1u32], &cache(1, 8, 4, 1)).unwrap();
         let err = load(&path, 8, 8).err().expect("wider kv must be refused");
@@ -201,11 +201,10 @@ mod tests {
     #[test]
     fn saving_tokens_that_do_not_match_the_cache_is_refused() {
         let dir = Path::new("/tmp/lrs-state-mismatch");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("s3.bin");
         let err = save(&path, &[1u32, 2], &cache(1, 8, 4, 3))
-            .err()
-            .expect("two tokens against three positions");
+            .expect_err("two tokens against three positions");
         assert!(err.to_string().contains("positions"), "{err}");
         std::fs::remove_file(&path).ok();
     }
@@ -214,7 +213,7 @@ mod tests {
     #[test]
     fn the_file_holds_the_live_window_only() {
         let dir = Path::new("/tmp/lrs-state-trim");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("s4.bin");
         let small = save(&path, &[1u32, 2, 3], &cache(1, 4096, 8, 3)).unwrap();
         let bound = 8 + 6 * 4 + 3 * 4 + 2 * 3 * 8 * 2;

@@ -27,6 +27,12 @@ pub struct Config {
     pub q6k_v2: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
+    /// `LLM_RS_POOL_BATCH1=1`: let a one row matvec go through the worker pool.
+    ///
+    /// Off by default because it measured 2,6x slower than the caller doing the row itself: the pool
+    /// pays one dispatch and one barrier per weight matrix, and a token touches about 258 of them.
+    /// Kept as a switch so the spec 010 work has something to compare against.
+    pub pool_batch1: bool,
     /// `LLM_RS_PHASE`: collect the per-phase timings.
     pub phase: bool,
     /// `LLM_RS_PORT`: the port `llm-serve` listens on.
@@ -51,6 +57,9 @@ pub struct Config {
     pub dump_logits: Option<&'static str>,
     /// `LLM_RS_KINDS_VERBOSE`: per tensor detail in the kinds report.
     pub kinds_verbose: bool,
+    /// `LLM_RS_ATTN_POOL`: threads that share one chunk's attention. Unset means one per gemm
+    /// worker, zero means the caller runs it alone.
+    pub attn_pool: Option<usize>,
     /// `LLM_RS_PREFILL_BATCH`: tokens pushed through one weight pass, 1 disables it.
     pub prefill_batch: usize,
 }
@@ -85,6 +94,7 @@ fn read() -> Config {
             Some("all") | Some("1") => Some("all"),
             _ => None,
         },
+        pool_batch1: std::env::var("LLM_RS_POOL_BATCH1").ok().as_deref() == Some("1"),
         logits_twice: std::env::var("LLM_RS_LOGITS_TWICE").is_ok(),
         mem: std::env::var("LLM_RS_MEM").is_ok(),
         // Leaked once, at startup: Config is Copy and this is the only string it carries.
@@ -92,15 +102,20 @@ fn read() -> Config {
             .ok()
             .map(|s| &*Box::leak(s.into_boxed_str())),
         kinds_verbose: std::env::var("LLM_RS_KINDS_VERBOSE").is_ok(),
+        attn_pool: std::env::var("LLM_RS_ATTN_POOL")
+            .ok()
+            .and_then(|v| v.parse().ok()),
         prefill_batch: std::env::var("LLM_RS_PREFILL_BATCH")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v| *v > 0)
-            // Thirty-two, not eight: a prompt pass pays one round trip per chunk per layer, and
-            // `rest` in the phase report, which is that round trip, was a quarter of the wall clock.
-            // Measured on a 193 token prompt, six alternating runs each, medians 281,5 against 245,1
-            // tok/s. The buffers a chunk needs are 32 x 3072 f32, about 400 KB.
-            .unwrap_or(32),
+            // A prompt pass streams every weight once per chunk per layer, so a bigger chunk buys
+            // fewer passes at the cost of less overlap with the caller chain. Two hundred and
+            // fifty-six is where that curve flattens on this box: 576 tokens, twelve alternating
+            // runs each, medians 1.76 s against 1.99 s for 32, paired median -230 ms, 11 of 12
+            // faster. At 144 tokens the two are equal (0.41 s), at 1026 the medians of four are
+            // 3.44 against 3.91. The buffers a chunk needs are 256 x 3072 f32, about 3 MB.
+            .unwrap_or(256),
     }
 }
 

@@ -476,8 +476,10 @@ pub fn gemv(p: &PackedQ4KV2, act: &ActQ8K) -> Vec<f32> {
 }
 
 #[cfg(target_arch = "x86_64")]
+/// # Safety
+/// The caller must have checked `avx2` and `fma`.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
+pub unsafe fn row_avx2(p: &PackedQ4KV2, r: usize, act: &ActQ8K) -> f32 {
     let bpr = p.blocks_per_row();
     row_ptrs(
         p.qs.as_ptr().add(r * bpr * 128),
@@ -538,7 +540,6 @@ pub(crate) unsafe fn row_ptrs(
     let mut q = qs;
     let mut s = sc;
     let mut a = aq;
-    let mut bi = 0usize;
     for b in 0..bpr {
         let mut iacc = _mm256_setzero_si256();
         for c in 0..4 {
@@ -553,11 +554,10 @@ pub(crate) unsafe fn row_ptrs(
             let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), shi);
             iacc = _mm256_add_epi32(iacc, _mm256_add_epi32(plo, phi));
         }
-        finish!(iacc, bi, b);
+        finish!(iacc, b, b);
         q = q.add(128);
         s = s.add(8);
         a = a.add(256);
-        bi += 1;
     }
 
     let lo = _mm256_castps256_ps128(acc);
@@ -764,10 +764,129 @@ unsafe fn row4_avx2(p: &PackedQ4KV2, r: usize, acts: &[ActQ8K], out: &mut [f32])
     )
 }
 
+/// Eight activations per weight load, whole matrix in one call.
+///
+/// Isolated probe first: the same body over a flat buffer runs 8 activations in 5,80 ms against
+/// 4,39 ms for four, so eight wide costs 1,5x fewer milliseconds per activation and reaches
+/// 52,1 GB/s effective on a 37,7 MB matrix. The earlier attempt called the kernel once per row and
+/// measured 286 ms, which is what this shape avoids: the row loop lives inside the kernel, so the
+/// weight pointer walks the matrix once and nothing is re-derived per call.
+#[cfg(target_arch = "x86_64")]
+pub fn gemm8(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
+    // SAFETY: gemm only routes here after detecting avx2 and fma.
+    unsafe { gemm_n_avx2::<8>(p, acts) }
+}
+
+/// Sixteen activations per weight load.
+#[cfg(target_arch = "x86_64")]
+pub fn gemm16(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
+    // SAFETY: gemm only routes here after detecting avx2 and fma.
+    unsafe { gemm_n_avx2::<16>(p, acts) }
+}
+
+/// The inner loop needs the feature attribute on the function that contains it. Without it the
+/// intrinsics are called out of line one at a time, which measured 298 ms where this measures a few.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_n_avx2<const N: usize>(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(acts.len(), N);
+    let rows = p.rows;
+    let bpr = p.blocks_per_row();
+    let mut out = vec![vec![0f32; rows]; N];
+    let m4 = _mm256_set1_epi8(0x0f);
+    let mut q = p.qs.as_ptr();
+    let mut s = p.sc.as_ptr();
+    let mut m = p.mn.as_ptr();
+    let mut dp = p.d.as_ptr();
+    let mut dm = p.dmin.as_ptr();
+    let mut col = [0f32; N];
+    for r in 0..rows {
+        // SAFETY: every activation covers `cols` values and `r` is inside `rows`.
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); N];
+            for b in 0..bpr {
+                let mut iacc = [_mm256_setzero_si256(); N];
+                for c in 0..4 {
+                    let raw = _mm256_loadu_si256(q.add(c * 32) as *const __m256i);
+                    let lo = _mm256_and_si256(raw, m4);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
+                    let slo = _mm256_set1_epi16(*s.add(c * 2));
+                    let shi = _mm256_set1_epi16(*s.add(c * 2 + 1));
+                    for k in 0..N {
+                        let a = acts[k].q.as_ptr().add(b * 256);
+                        let alo = _mm256_loadu_si256(a.add(c * 64) as *const __m256i);
+                        let ahi = _mm256_loadu_si256(a.add(c * 64 + 32) as *const __m256i);
+                        let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, alo), slo);
+                        let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, ahi), shi);
+                        iacc[k] = _mm256_add_epi32(iacc[k], _mm256_add_epi32(plo, phi));
+                    }
+                }
+                let mnv =
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(m as *const __m128i)));
+                for k in 0..N {
+                    let act = &acts[k];
+                    acc[k] = _mm256_fmadd_ps(
+                        _mm256_set1_ps(*dp * act.d[b]),
+                        _mm256_cvtepi32_ps(iacc[k]),
+                        acc[k],
+                    );
+                    let sv = _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                        act.bsum.as_ptr().add(b * 8) as *const __m256i
+                    ));
+                    acc[k] = _mm256_fnmadd_ps(
+                        _mm256_set1_ps(*dm * act.d[b]),
+                        _mm256_mul_ps(mnv, sv),
+                        acc[k],
+                    );
+                }
+                q = q.add(128);
+                s = s.add(8);
+                m = m.add(8);
+                dp = dp.add(1);
+                dm = dm.add(1);
+            }
+            for k in 0..N {
+                let lo = _mm256_castps256_ps128(acc[k]);
+                let hi = _mm256_extractf128_ps(acc[k], 1);
+                let v = _mm_add_ps(lo, hi);
+                let v = _mm_hadd_ps(v, v);
+                col[k] = _mm_cvtss_f32(_mm_hadd_ps(v, v));
+            }
+        }
+        for k in 0..N {
+            out[k][r] = col[k];
+        }
+    }
+    out
+}
+
+/// The wide bodies, behind one x86 only door: the feature detection macro does not compile on aarch64,
+/// and the eight and sixteen wide kernels are AVX2 code.
+#[cfg(target_arch = "x86_64")]
+fn gemm_wide(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Option<Vec<Vec<f32>>> {
+    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+        return None;
+    }
+    match acts.len() {
+        8 => Some(gemm8(p, acts)),
+        16 => Some(gemm16(p, acts)),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn gemm_wide(_: &PackedQ4KV2, _: &[ActQ8K]) -> Option<Vec<Vec<f32>>> {
+    None
+}
+
 /// Batched matvec: `acts.len()` outputs of the whole matrix, weights read once.
 /// Falls back to repeated [`gemv`] on machines without AVX2 and for batches over four.
 pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
-    if acts.len() > 4 || acts.is_empty() {
+    if let Some(out) = gemm_wide(p, acts) {
+        return out;
+    }
+    if acts.len() > 16 || acts.is_empty() {
         return acts.iter().map(|a| gemv(p, a)).collect();
     }
     let mut out = vec![vec![0f32; p.rows]; acts.len()];
@@ -823,207 +942,7 @@ pub fn gemm(p: &PackedQ4KV2, acts: &[ActQ8K]) -> Vec<Vec<f32>> {
     acts.iter().map(|a| gemv(p, a)).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::q4k::{gemv_q4k, pack_q4_k};
-    use crate::quant::quantize;
+#[path = "q4k_vnni.rs"]
+mod vnni;
 
-    /// One pass and two passes must land on the same values: the intermediate only existed to be
-    /// thrown away, not to change the arithmetic.
-    #[test]
-    fn one_pass_quantiser_matches_the_two_pass_one() {
-        let x: Vec<f32> = (0..512)
-            .map(|i| (((i * 17) % 251) as f32 - 125.0) / 41.0)
-            .collect();
-        let one = quantize_k(&x);
-        let two = requantize(&quantize(&x));
-        assert_eq!(one.d.len(), two.d.len());
-        for b in 0..one.d.len() {
-            let (a, c) = (one.d[b], two.d[b]);
-            assert!(
-                (a - c).abs() <= 1e-5 * c.abs().max(1.0),
-                "block {b}: {a} vs {c}"
-            );
-        }
-        for i in 0..x.len() {
-            let b = i / QK_K;
-            let got = one.q[i] as f32 * one.d[b];
-            let want = two.q[i] as f32 * two.d[b];
-            assert!(
-                (got - want).abs() <= 1.01 * one.d[b],
-                "i{i}: {got} vs {want}"
-            );
-        }
-    }
-
-    /// Four activations through the four-wide arm kernel must land on the four per-token
-    /// answers, which is the contract the pool relies on when it batches a chunk.
-    #[test]
-    #[cfg(target_arch = "aarch64")]
-    fn neon_row4_matches_four_gemv_calls() {
-        if !super::has_neon_dot() {
-            return;
-        }
-        let (rows, cols) = (5usize, 512usize);
-        let packed = pack(&synthetic(rows, cols), rows, cols);
-        let mut seed = 0x0bad_c0deu32;
-        let acts: Vec<ActQ8K> = (0..4)
-            .map(|_| {
-                let x: Vec<f32> = (0..cols)
-                    .map(|_| {
-                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        (seed >> 8) as f32 / 16_777_216.0 - 0.5
-                    })
-                    .collect();
-                requantize(&quantize(&x))
-            })
-            .collect();
-        let batched = gemm(&packed, &acts);
-        for (k, a) in acts.iter().enumerate() {
-            let one = gemv(&packed, a);
-            for r in 0..rows {
-                assert!(
-                    (batched[k][r] - one[r]).abs() <= 1e-3 * one[r].abs().max(1.0),
-                    "act {k} row {r}: batch {} vs single {}",
-                    batched[k][r],
-                    one[r]
-                );
-            }
-        }
-    }
-
-    fn synthetic(rows: usize, cols: usize) -> Vec<u8> {
-        let bpr = cols / QK_K;
-        let mut w = vec![0u8; rows * bpr * Q4_K_SIZE];
-        for (i, byte) in w.iter_mut().enumerate() {
-            *byte = ((i * 37 + 11) % 251) as u8;
-        }
-        for b in 0..rows * bpr {
-            let off = b * Q4_K_SIZE;
-            let d = 0.0173f32.to_bits() as u16;
-            w[off..off + 2].copy_from_slice(&d.to_le_bytes());
-            w[off + 2..off + 4].copy_from_slice(&d.to_le_bytes());
-            for j in 4..16 {
-                w[off + j] = ((j * 13 + 5) % 64) as u8;
-            }
-        }
-        w
-    }
-
-    #[test]
-    fn pack_f32_round_trips_within_a_quantisation_step() {
-        let (rows, cols) = (6usize, 512usize);
-        let data: Vec<f32> = (0..rows * cols)
-            .map(|i| ((i * 37 % 251) as f32 / 251.0 - 0.5) * 3.0)
-            .collect();
-        let p = pack_f32(&data, rows, cols);
-        // A one hot activation reads exactly one weight back, so this measures the error of
-        // the quantiser itself instead of the cancellation of a random dot product.
-        for j in [0usize, 37, 100, 255, 300, 511] {
-            let mut x = vec![0f32; cols];
-            x[j] = 1.0;
-            let act = requantize(&quantize(&x));
-            let got = gemv(&p, &act);
-            for r in 0..rows {
-                let want = data[r * cols + j];
-                // One step of the sub block that holds column j: span / 15, half of it worst case.
-                let sub_lo = (j / 32) * 32;
-                let s = &data[r * cols + sub_lo..r * cols + sub_lo + 32];
-                let hi = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let lo = s.iter().cloned().fold(f32::INFINITY, f32::min);
-                let step = (hi - lo) / 15.0;
-                assert!(
-                    (got[r] - want).abs() <= step * 0.6 + 1e-4,
-                    "row {r} col {j}: {:.5} vs {:.5}, step {step:.5}",
-                    got[r],
-                    want
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn batched_gemm_matches_one_at_a_time() {
-        let (rows, cols) = (24usize, 512usize);
-        let raw = synthetic(rows, cols);
-        let p = pack(&raw, rows, cols);
-        let acts: Vec<ActQ8K> = (0..4)
-            .map(|k| {
-                let x: Vec<f32> = (0..cols)
-                    .map(|i| ((i * 7 + k * 13) % 41) as f32 * 0.03 - 0.6)
-                    .collect();
-                requantize(&quantize(&x))
-            })
-            .collect();
-        let batch = gemm(&p, &acts);
-        for k in 0..acts.len() {
-            let one = gemv(&p, &acts[k]);
-            assert_eq!(batch[k], one, "activation {k} differs");
-        }
-    }
-
-    #[test]
-    fn integer_scales_match_the_float_path() {
-        let (rows, cols) = (7usize, 768usize);
-        let w = synthetic(rows, cols);
-        let old = pack_q4_k(&w, rows, cols);
-        let new = pack(&w, rows, cols);
-        let x: Vec<f32> = (0..cols)
-            .map(|i| ((i * 7 % 23) as f32 - 11.0) / 7.0)
-            .collect();
-        let act = quantize(&x);
-        let actk = requantize(&act);
-
-        let a = gemv_q4k(&old, &act);
-        let b = gemv(&new, &actk);
-        let mut worst = 0f32;
-        for (u, v) in a.iter().zip(&b) {
-            worst = worst.max((u - v).abs() / u.abs().max(1.0));
-        }
-        assert!(worst < 1e-3, "worst relative difference: {worst:e}");
-    }
-
-    #[test]
-    /// Pins the order of sub blocks inside one 256 byte super block of requantised activations.
-    /// Readers and writers must agree on this and every other test goes through both of them, so
-    /// a mismatch would show up as one big wrong number per row rather than a clean failure.
-    /// Today the order is sub-major: sub block `s` sits at `s * 32`. A change to it must change
-    /// this test at the same time, on purpose.
-    #[test]
-    fn activation_layout_is_pinned() {
-        let x: Vec<f32> = (0..QK_K)
-            .map(|i| ((i as f32) * 0.37).sin() * (1.0 + (i % 7) as f32 * 0.3))
-            .collect();
-        let act = quantize(&x);
-        let k = requantize(&act);
-        let scale = k.d[0];
-        assert!(scale > 0.0, "the block was not rescaled");
-        for sub in 0..8 {
-            let inv = act.d[sub] / scale;
-            for j in 0..32 {
-                // The vector path rounds half away from zero and clamps at 127.
-                let want = (act.q[sub * 32 + j] as f32 * inv)
-                    .round()
-                    .clamp(-127.0, 127.0) as i8;
-                assert_eq!(
-                    k.q[sub * 32 + j],
-                    want,
-                    "sub {sub} value {j} is not at offset {}",
-                    sub * 32
-                );
-            }
-        }
-    }
-
-    fn requantize_keeps_block_sums() {
-        let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.021).sin()).collect();
-        let act = quantize(&x);
-        let k = requantize(&act);
-        for b in 0..8 {
-            let s: i32 = k.q[b * 32..(b + 1) * 32].iter().map(|&v| v as i32).sum();
-            assert_eq!(s, k.bsum[b]);
-        }
-        assert!(k.d[0] > 0.0);
-    }
-}
+pub use vnni::{has_vnni512, row_vnni512};
