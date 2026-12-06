@@ -17,6 +17,23 @@ use crate::q6k::{gemv_q6k, pack_q6_k, PackedQ6K};
 use crate::q6k_v2::PackedQ6KV2;
 use crate::quant::{quantize, ActQ8};
 
+/// llama.cpp's rope table (`llama_model_rope_type`): the Llama family rotates consecutive pairs
+/// `(2i, 2i + 1)`, the Qwen family rotates pairs offset by `n_rot / 2`. Mistral sits with Llama in
+/// that table, but no Mistral file has been measured against a reference here, so it is not in
+/// [`supported_arch`] and does not reach this choice.
+pub fn rope_is_interleaved(arch: &str) -> bool {
+    matches!(arch, "llama")
+}
+
+/// Architectures this engine has run against a reference implementation.
+///
+/// A file from any other architecture would be a guess at the rope layout and at which tensors are
+/// optional, and a wrong guess produces fluent text that is simply not the model. Refuse it by name
+/// instead; adding one entry is a one line change once it has been measured.
+pub fn supported_arch(arch: &str) -> bool {
+    matches!(arch, "qwen3" | "qwen2" | "llama")
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub n_layer: usize,
@@ -528,6 +545,11 @@ pub struct Layer {
     pub wk: Mat,
     pub k_norm: Option<Vec<f32>>,
     pub wv: Mat,
+    /// Qwen2 carries a bias on q, k and v; Llama has none. Added to the projection before the
+    /// head work, the same place the reference model adds it.
+    pub qbias: Option<Vec<f32>>,
+    pub kbias: Option<Vec<f32>>,
+    pub vbias: Option<Vec<f32>>,
     pub wo: Mat,
     pub ffn_norm: Vec<f32>,
     pub gate: Mat,
@@ -1294,6 +1316,35 @@ pub fn rope_table(pos: usize, dim: usize, base: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// Add a per output row bias to one row.
+fn add_bias(v: &mut [f32], b: &Option<Vec<f32>>) {
+    if let Some(b) = b {
+        for (v, x) in v.iter_mut().zip(b) {
+            *v += *x;
+        }
+    }
+}
+
+fn add_bias_rows(rows: &mut [Vec<f32>], b: &Option<Vec<f32>>) {
+    if let Some(b) = b {
+        for r in rows.iter_mut() {
+            for (v, x) in r.iter_mut().zip(b) {
+                *v += *x;
+            }
+        }
+    }
+}
+
+fn add_bias_flat(flat: &mut [f32], per_row: usize, b: &Option<Vec<f32>>) {
+    if let Some(b) = b {
+        for chunk in flat.chunks_mut(per_row) {
+            for (v, x) in chunk.iter_mut().zip(b) {
+                *v += *x;
+            }
+        }
+    }
+}
+
 /// Rotate a head with a table from [`rope_table`], half split layout.
 pub fn rope_with(v: &mut [f32], table: &[(f32, f32)]) {
     rope_with_style(v, table, false);
@@ -1474,7 +1525,29 @@ impl Model {
         };
         // A file with no `head_count_kv` is plain multi head attention, not a broken file.
         let n_head_kv = get_u(&p("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
-        let rope_interleaved = arch == "llama";
+        if !supported_arch(&arch) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "architecture {arch:?} is not supported: this engine has measured qwen3, \
+                     qwen2 and llama against llama.cpp, and guessing the rope layout for another \
+                     family would produce text that is not the model"
+                ),
+            ));
+        }
+        let rope_interleaved = rope_is_interleaved(&arch);
+        // The Q4_K path works in whole 256 value super blocks: `requantize` refuses anything else,
+        // and a model with, say, a hidden size of 896 (Qwen2.5-0.5B) used to reach that assert and
+        // abort mid generation. Say it at load, before a token is spent.
+        if !n_embd.is_multiple_of(256) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "hidden size {n_embd} is not a multiple of 256: this engine's Q4_K path works \
+                     in whole super blocks"
+                ),
+            ));
+        }
         let cfg = Config {
             n_layer: get_u(&p("block_count"))? as usize,
             n_head,
@@ -1651,12 +1724,35 @@ impl Model {
                 wk: take(&mut mats, &b("attn_k.weight"))?,
                 k_norm: f32s.remove(&b("attn_k_norm.weight")),
                 wv: take(&mut mats, &b("attn_v.weight"))?,
+                qbias: f32s.remove(&b("attn_q.bias")),
+                kbias: f32s.remove(&b("attn_k.bias")),
+                vbias: f32s.remove(&b("attn_v.bias")),
                 wo: take(&mut mats, &b("attn_output.weight"))?,
                 ffn_norm: take(&mut f32s, &b("ffn_norm.weight"))?,
                 gate: take(&mut mats, &b("ffn_gate.weight"))?,
                 up: take(&mut mats, &b("ffn_up.weight"))?,
                 down: take(&mut mats, &b("ffn_down.weight"))?,
             });
+        }
+
+        for (i, l) in layers.iter().enumerate() {
+            for (name, bias, rows) in [
+                ("attn_q.bias", &l.qbias, l.wq.rows()),
+                ("attn_k.bias", &l.kbias, l.wk.rows()),
+                ("attn_v.bias", &l.vbias, l.wv.rows()),
+            ] {
+                if let Some(bias) = bias {
+                    if bias.len() != rows {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "blk.{i}.{name} has {} values, the projection has {rows} rows",
+                                bias.len()
+                            ),
+                        ));
+                    }
+                }
+            }
         }
 
         Ok(Model {
@@ -1729,7 +1825,7 @@ impl Model {
             let ha = quantize(&h);
 
             // One round trip for the three projections that share `ha`.
-            let (mut q, mut k, v) = match pool {
+            let (mut q, mut k, mut v) = match pool {
                 Some(p) => {
                     let g0 = std::time::Instant::now();
                     let mut outs = p.gemv_group(&[&layer.wq, &layer.wk, &layer.wv], &ha);
@@ -1749,6 +1845,10 @@ impl Model {
                     mm(&layer.wv, &ha, pool),
                 ),
             };
+
+            add_bias(&mut q, &layer.qbias);
+            add_bias(&mut k, &layer.kbias);
+            add_bias(&mut v, &layer.vbias);
 
             let attn_t0 = std::time::Instant::now();
             for hh in 0..c.n_head {
@@ -2111,6 +2211,9 @@ impl Model {
                 st.qs = (0..n).filter_map(|_| flat.next()).collect();
                 st.ks = (0..n).filter_map(|_| flat.next()).collect();
                 st.vs = (0..n).filter_map(|_| flat.next()).collect();
+                add_bias_rows(&mut st.qs, &layer.qbias);
+                add_bias_rows(&mut st.ks, &layer.kbias);
+                add_bias_rows(&mut st.vs, &layer.vbias);
                 st.attn = Vec::with_capacity(n);
                 for b in 0..n {
                     let pos = st.base + b;
@@ -2345,7 +2448,10 @@ impl Model {
                     .into_iter();
                 let mut qs = shared.next().unwrap_or_default();
                 let mut ks = shared.next().unwrap_or_default();
-                let vs = shared.next().unwrap_or_default();
+                let mut vs = shared.next().unwrap_or_default();
+                add_bias_rows(&mut qs, &layer.qbias);
+                add_bias_rows(&mut ks, &layer.kbias);
+                add_bias_rows(&mut vs, &layer.vbias);
 
                 let t_av = phase::enabled().then(std::time::Instant::now);
                 let mut attns = vec![vec![0f32; q_dim]; n];
@@ -2675,6 +2781,38 @@ mod tests {
         for (a, b) in interleaved.iter().zip(&want) {
             assert!((a - b).abs() < 1e-6, "{a} vs {b}");
         }
+    }
+
+    /// Qwen2 puts a bias on q, k and v and Llama does not; llama.cpp's rope table splits the same
+    /// way, consecutive pairs for Llama and the Mistral family, offset pairs for the Qwen family.
+    /// Qwen2 puts a bias on q, k and v and Llama does not; llama.cpp's rope table splits the same
+    /// way, consecutive pairs for Llama and offset pairs for the Qwen family.
+    #[test]
+    fn the_rope_layout_and_the_supported_list_agree() {
+        assert!(rope_is_interleaved("llama"));
+        assert!(!rope_is_interleaved("qwen2"));
+        assert!(!rope_is_interleaved("qwen3"));
+
+        for arch in ["qwen3", "qwen2", "llama"] {
+            assert!(super::supported_arch(arch), "{arch}");
+        }
+        for arch in ["mistral", "gemma", "phi3", "deepseek2", ""] {
+            assert!(!super::supported_arch(arch), "{arch}");
+        }
+    }
+
+    #[test]
+    fn a_bias_is_added_to_every_row() {
+        let mut rows = vec![vec![1.0f32, 2.0], vec![3.0, 4.0]];
+        add_bias_rows(&mut rows, &Some(vec![0.5, -0.5]));
+        assert_eq!(rows, vec![vec![1.5f32, 1.5], vec![3.5, 3.5]]);
+        // Absent bias leaves the rows alone.
+        add_bias_rows(&mut rows, &None);
+        assert_eq!(rows, vec![vec![1.5f32, 1.5], vec![3.5, 3.5]]);
+
+        let mut flat = vec![1.0f32, 2.0, 3.0, 4.0];
+        add_bias_flat(&mut flat, 2, &Some(vec![10.0, 20.0]));
+        assert_eq!(flat, vec![11.0f32, 22.0, 13.0, 24.0]);
     }
 
     #[test]
@@ -3077,6 +3215,9 @@ impl Model {
             // did not get smaller when workers were added.
             let qr = layer.wq.rows();
             let kr = layer.wk.rows();
+            add_bias_flat(&mut q, qr, &layer.qbias);
+            add_bias_flat(&mut k, kr, &layer.kbias);
+            add_bias_flat(&mut v, kr, &layer.vbias);
             let kvbase = li * kv.ctx * kv_dim;
             let per_tok = n.div_ceil(threads.max(1));
             // Every slice below is cut from n, never from the length of another slice, so a padded
