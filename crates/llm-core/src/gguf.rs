@@ -15,6 +15,11 @@ pub const TYPES: [&str; 44] = [
     "TQ1_0", "TQ2_0", "bo", "bo", "bo", "MXFP4", "NVFP4", "Q1_0", "Q2_0", "F8_E4M3",
 ];
 
+/// Largest tensor rank ggml allows. The bound is here because `dims` below is allocated from a
+/// count the file supplies: a 37 byte file claiming 4294967295 dimensions asked for 34 GB and
+/// aborted the process instead of being refused (measured, SIGABRT).
+pub const GGML_MAX_DIMS: u32 = 4;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     U(u64),
@@ -37,6 +42,16 @@ pub struct TensorInfo {
 impl TensorInfo {
     pub fn n_elements(&self) -> u64 {
         self.dims.iter().product()
+    }
+
+    /// Element count, or `None` when the dimensions multiply past `u64`.
+    ///
+    /// A file is untrusted: two dims of 2^32 multiply to 2^64, which wraps to zero in release and
+    /// makes `read_tensor` allocate nothing while the model reads it as a full tensor.
+    pub fn checked_n_elements(&self) -> Option<u64> {
+        self.dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
     }
 
     /// Row length for a 2D tensor (innermost dimension).
@@ -179,6 +194,14 @@ impl Gguf {
         for _ in 0..n_tensors {
             let name = read_string(&mut f)?;
             let n_dims = read_u32(&mut f)?;
+            if n_dims > GGML_MAX_DIMS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "tensor {name} claims {n_dims} dimensions, at most {GGML_MAX_DIMS} allowed"
+                    ),
+                ));
+            }
             let mut dims = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
                 dims.push(read_u64(&mut f)?);
@@ -231,16 +254,101 @@ impl Gguf {
         let t = self
             .tensor(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}")))?;
-        let n = crate::dequant::nbytes(t.type_id, t.n_elements()).ok_or_else(|| {
+        let elems = t.checked_n_elements().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("type {} unsupported", t.type_id),
+                format!("tensor {name} dimensions overflow"),
+            )
+        })?;
+        let n = crate::dequant::nbytes(t.type_id, elems).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tensor {name}: type {} cannot hold {elems} elements",
+                    t.type_id
+                ),
             )
         })?;
         let mut f = File::open(path)?;
-        f.seek(SeekFrom::Start(self.data_start + t.offset))?;
-        let mut buf = vec![0u8; n as usize];
+        let start = self.data_start + t.offset;
+        // Refuse before allocating, not after: `n` comes from the file, and a 37 byte one claiming
+        // a 2^40 element tensor used to allocate a terabyte and abort (SIGABRT).
+        let file_len = f.metadata()?.len();
+        if start > file_len || n > file_len - start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tensor {name} needs {n} bytes at offset {start}, file is {file_len} bytes"
+                ),
+            ));
+        }
+        let n = usize::try_from(n).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tensor {name} is too large for this target"),
+            )
+        })?;
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; n];
         f.read_exact(&mut buf)?;
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_file(name: &str, body: &[u8]) -> String {
+        // A fixed directory, not the platform temp dir: the one-place-for-environment rule treats
+        // any environment read outside config.rs as a violation, and these fixtures have the same
+        // two names on every platform. The state tests write under /tmp for the same reason.
+        let dir = std::path::Path::new("/tmp");
+        std::fs::create_dir_all(dir).expect("create the fixture directory");
+        let path = dir.join(name);
+        let mut f = File::create(&path).expect("create the fixture");
+        f.write_all(body).expect("write the fixture");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn header(n_tensors: u64) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&n_tensors.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b
+    }
+
+    // Measured before the bound existed: this 37 byte file asked for 34 GB and the process died
+    // with SIGABRT instead of returning an error.
+    #[test]
+    fn a_tensor_claiming_more_dimensions_than_ggml_allows_is_refused() {
+        let mut b = header(1);
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(b'x');
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        let path = write_file("lrs-gguf-dims.gguf", &b);
+        let err = Gguf::open(&path).expect_err("must be refused");
+        assert!(err.to_string().contains("dimensions"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // The element count comes from the file, so the byte count it implies has to be checked
+    // against the file before anything is allocated for it.
+    #[test]
+    fn a_tensor_past_the_end_of_the_file_is_refused_before_allocating() {
+        let mut b = header(1);
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(b'x');
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        let path = write_file("lrs-gguf-huge.gguf", &b);
+        let g = Gguf::open(&path).expect("the header itself is well formed");
+        let err = g.read_tensor(&path, "x").expect_err("must be refused");
+        assert!(err.to_string().contains("file is"), "{err}");
+        let _ = std::fs::remove_file(&path);
     }
 }

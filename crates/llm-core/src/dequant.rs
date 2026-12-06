@@ -14,17 +14,21 @@ pub const Q4_K_SIZE: usize = 144;
 pub const Q6_K_SIZE: usize = 210;
 
 /// Bytes needed to store `n` elements of GGUF type `type_id`.
+///
+/// `None` covers both a type this reader does not know and a byte count that does not fit in
+/// `u64`: `n * 4` for F32 wraps for a large enough `n`, and the caller would then read a short
+/// buffer while the model expects a full tensor.
 pub fn nbytes(type_id: u32, n: u64) -> Option<u64> {
     let (block, size) = match type_id {
-        0 => return Some(n * 4),
-        1 => return Some(n * 2),
+        0 => return n.checked_mul(4),
+        1 => return n.checked_mul(2),
         2 => (QK4_0 as u64, Q4_0_SIZE as u64),
         8 => (QK8_0 as u64, Q8_0_SIZE as u64),
         12 => (QK_K as u64, Q4_K_SIZE as u64),
         14 => (QK_K as u64, Q6_K_SIZE as u64),
         _ => return None,
     };
-    Some(n.div_ceil(block) * size)
+    n.div_ceil(block).checked_mul(size)
 }
 
 /// IEEE 754 binary16 to f32, exact for every half value.
@@ -236,5 +240,8 @@ mod tests {
         assert_eq!(nbytes(2, 33), Some(36));
         assert_eq!(nbytes(0, 10), Some(40));
         assert_eq!(nbytes(99, 10), None);
+        // F32 of a count this large wraps `n * 4`; it has to come back as None, not as 0.
+        assert_eq!(nbytes(0, u64::MAX), None);
+        assert_eq!(nbytes(1, 1u64 << 63), None);
     }
 }
