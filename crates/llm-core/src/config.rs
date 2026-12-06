@@ -94,6 +94,7 @@ fn read() -> Config {
         max_layers: std::env::var("LLM_RS_LAYERS")
             .ok()
             .and_then(|v| v.parse().ok()),
+        attn_stats: std::env::var("LLM_RS_ATTN_STATS").ok().as_deref() == Some("1"),
         ds2_no_yarn: std::env::var("LLM_RS_NO_YARN").ok().as_deref() == Some("1"),
         ds2_expert_norm: match std::env::var("LLM_RS_EXPERT_NORM").ok().as_deref() {
             Some("1") => Some(true),
