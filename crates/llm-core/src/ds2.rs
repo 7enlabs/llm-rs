@@ -93,8 +93,10 @@ pub struct Ds2 {
     pub output: Option<Mat>,
     /// Key and value caches, one buffer per layer, indexed by position. The key head is
     /// `key_len` wide and the value head `value_len`, so the shared Llama cache does not fit.
-    keys: RefCell<Vec<Vec<f32>>>,
-    vals: RefCell<Vec<Vec<f32>>>,
+    // Half precision, like the cache in `model.rs`: a block reads its whole cache once per token,
+    // and 27 layers of f32 keys and values is what pinned the 16B file at ctx 8.
+    keys: RefCell<Vec<Vec<u16>>>,
+    vals: RefCell<Vec<Vec<u16>>>,
     pub ctx: usize,
 }
 
@@ -365,8 +367,8 @@ impl Ds2 {
             tok_embd,
             out_norm,
             output,
-            keys: RefCell::new(vec![vec![0.0; k_size]; n_layer]),
-            vals: RefCell::new(vec![vec![0.0; v_size]; n_layer]),
+            keys: RefCell::new(vec![vec![0u16; k_size]; n_layer]),
+            vals: RefCell::new(vec![vec![0u16; v_size]; n_layer]),
             ctx,
         })
     }
@@ -467,10 +469,10 @@ impl Ds2 {
                 if pos >= cap {
                     let nctx = (cap * 2).max(pos + 1);
                     for b in keys.iter_mut() {
-                        b.resize(nctx * c.n_head * c.key_len, 0.0);
+                        b.resize(nctx * c.n_head * c.key_len, 0u16);
                     }
                     for b in vals.iter_mut() {
-                        b.resize(nctx * c.n_head * c.value_len, 0.0);
+                        b.resize(nctx * c.n_head * c.value_len, 0u16);
                     }
                 }
                 let kbuf = &mut keys[li];
@@ -478,22 +480,29 @@ impl Ds2 {
                 for hh in 0..c.n_head {
                     let kpos = (pos * c.n_head + hh) * c.key_len;
                     let src = hh * row;
-                    kbuf[kpos..kpos + nope].copy_from_slice(&kv[src..src + nope]);
-                    kbuf[kpos + nope..kpos + c.key_len].copy_from_slice(&k_pe);
+                    for d in 0..nope {
+                        kbuf[kpos + d] = crate::model::f32_to_f16(kv[src + d]);
+                    }
+                    for (d, kp) in k_pe.iter().enumerate() {
+                        kbuf[kpos + nope + d] = crate::model::f32_to_f16(*kp);
+                    }
                     let vpos = (pos * c.n_head + hh) * c.value_len;
-                    vbuf[vpos..vpos + c.value_len].copy_from_slice(&kv[src + nope..src + row]);
+                    for d in 0..c.value_len {
+                        vbuf[vpos + d] = crate::model::f32_to_f16(kv[src + nope + d]);
+                    }
                 }
                 let keys = &keys[li];
                 let vals = &vals[li];
                 for hh in 0..c.n_head {
                     let qo = hh * c.key_len;
                     let mut sum = 0f32;
+                    let mut krow = vec![0f32; c.key_len];
                     for (j, sc) in scores.iter_mut().enumerate().take(pos + 1) {
                         let ko = (j * c.n_head + hh) * c.key_len;
-                        let s = crate::model::dot_f32(
-                            &q[qo..qo + c.key_len],
-                            &keys[ko..ko + c.key_len],
-                        ) * kq;
+                        for (d, slot) in krow.iter_mut().enumerate() {
+                            *slot = crate::model::f16_to_f32_scalar(keys[ko + d]);
+                        }
+                        let s = crate::model::dot_f32(&q[qo..qo + c.key_len], &krow) * kq;
                         *sc = s;
                         if s > sum {
                             sum = s;
@@ -518,7 +527,7 @@ impl Ds2 {
                         let w = sj / denom;
                         let vj = (j * c.n_head + hh) * c.value_len;
                         for d in 0..c.value_len {
-                            attn[vo + d] += w * vals[vj + d];
+                            attn[vo + d] += w * crate::model::f16_to_f32_scalar(vals[vj + d]);
                         }
                     }
                 }
