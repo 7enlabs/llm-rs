@@ -33,7 +33,15 @@ pub fn rope_is_interleaved(arch: &str) -> bool {
 pub fn supported_arch(arch: &str) -> bool {
     matches!(
         arch,
-        "qwen3" | "qwen2" | "llama" | "mistral" | "phi2" | "gemma2" | "gemma" | "deepseek2"
+        "qwen3"
+            | "qwen2"
+            | "llama"
+            | "mistral"
+            | "phi2"
+            | "gemma2"
+            | "gemma"
+            | "deepseek2"
+            | "stablelm"
     )
 }
 
@@ -1940,11 +1948,58 @@ impl Model {
                 },
             });
         }
-        if is_phi2 {
+        if is_phi2 || arch == "stablelm" {
             let mut pls = Vec::with_capacity(cfg.n_layer);
             for i in 0..cfg.n_layer {
                 let b = |s: &str| format!("blk.{i}.{s}");
+                // Phi-2 stores q, k and v in one matrix; StableLM ships them apart.
                 let name = b("attn_qkv.weight");
+                let (wq, wk, wv, qbias, kbias, vbias);
+                if g.tensor(&name).is_none() {
+                    wq = take(&mut mats, &b("attn_q.weight"))?;
+                    wk = take(&mut mats, &b("attn_k.weight"))?;
+                    wv = take(&mut mats, &b("attn_v.weight"))?;
+                    qbias = f32s.remove(&b("attn_q.bias"));
+                    kbias = f32s.remove(&b("attn_k.bias"));
+                    vbias = f32s.remove(&b("attn_v.bias"));
+                    let attn_norm_b = take(&mut f32s, &b("attn_norm.bias"))?;
+                    let ffn_norm = match (
+                        f32s.remove(&b("ffn_norm.weight")),
+                        f32s.remove(&b("ffn_norm.bias")),
+                    ) {
+                        (Some(w), Some(bias)) => Some((w, bias)),
+                        _ => None,
+                    };
+                    let empty = || Mat::F32 {
+                        data: Vec::new(),
+                        rows: 0,
+                        cols: 0,
+                    };
+                    layers.push(Layer {
+                        attn_norm: take(&mut f32s, &b("attn_norm.weight"))?,
+                        wq,
+                        q_norm: None,
+                        wk,
+                        k_norm: None,
+                        wv,
+                        qbias,
+                        kbias,
+                        vbias,
+                        wo: take(&mut mats, &b("attn_output.weight"))?,
+                        ffn_norm: Vec::new(),
+                        gate: mats.remove(&b("ffn_gate.weight")).unwrap_or_else(empty),
+                        up: take(&mut mats, &b("ffn_up.weight"))?,
+                        down: take(&mut mats, &b("ffn_down.weight"))?,
+                    });
+                    pls.push(Phi2Layer {
+                        attn_norm_b,
+                        ffn_norm,
+                        wo_bias: f32s.remove(&b("attn_output.bias")).unwrap_or_default(),
+                        up_bias: f32s.remove(&b("ffn_up.bias")).unwrap_or_default(),
+                        down_bias: f32s.remove(&b("ffn_down.bias")).unwrap_or_default(),
+                    });
+                    continue;
+                }
                 let t = g.tensor(&name).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}"))
                 })?;
@@ -2050,7 +2105,7 @@ impl Model {
             });
         }
         for i in 0..cfg.n_layer {
-            if is_phi2 || is_gemma {
+            if is_phi2 || is_gemma || arch == "stablelm" {
                 break;
             }
             let b = |s: &str| format!("blk.{i}.{s}");
@@ -3465,7 +3520,7 @@ mod tests {
         ] {
             assert!(super::supported_arch(arch), "{arch}");
         }
-        for arch in ["phi3", "stablelm", ""] {
+        for arch in ["phi3", ""] {
             assert!(!super::supported_arch(arch), "{arch}");
         }
     }
