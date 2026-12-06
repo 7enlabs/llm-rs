@@ -31,7 +31,10 @@ pub fn rope_is_interleaved(arch: &str) -> bool {
 /// optional, and a wrong guess produces fluent text that is simply not the model. Refuse it by name
 /// instead; adding one entry is a one line change once it has been measured.
 pub fn supported_arch(arch: &str) -> bool {
-    matches!(arch, "qwen3" | "qwen2" | "llama" | "mistral" | "phi2")
+    matches!(
+        arch,
+        "qwen3" | "qwen2" | "llama" | "mistral" | "phi2" | "gemma2"
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -556,6 +559,21 @@ impl Mat {
     }
 }
 
+/// Gemma keeps four normalisations per layer where Phi-2 and the Llama block keep two: one after
+/// attention and one after the feed forward, each applied to that block's output before the
+/// residual add. It also scales the embedding by the square root of the hidden size.
+#[derive(Debug)]
+pub struct GemmaArch {
+    pub post_attn_norm: Vec<Vec<f32>>,
+    pub post_ffw_norm: Vec<Vec<f32>>,
+    pub embed_scale: f32,
+    /// Gemma 2 caps the attention scores and the final logits with `cap * tanh(x / cap)`.
+    pub attn_cap: Option<f32>,
+    pub logit_cap: Option<f32>,
+    /// Even layers look at the last `window` positions only.
+    pub window: Option<usize>,
+}
+
 #[derive(Debug)]
 pub struct Layer {
     pub attn_norm: Vec<f32>,
@@ -599,6 +617,8 @@ pub struct Model {
     pub out_norm: Vec<f32>,
     /// Present only for a Phi-2 file; its presence is also the forward dispatch.
     pub phi2: Option<Phi2Arch>,
+    /// Present only for a Gemma file, same rule.
+    pub gemma: Option<GemmaArch>,
 }
 
 #[inline]
@@ -1629,7 +1649,7 @@ impl Model {
                 io::ErrorKind::Unsupported,
                 format!(
                     "architecture {arch:?} is not supported: this engine has measured qwen3, \
-                     qwen2, llama, mistral and phi2 against llama.cpp, and guessing the block of \
+                     qwen2, llama, mistral, phi2 and gemma2 against llama.cpp, and guessing the block of \
                      another family would produce text that is not the model"
                 ),
             ));
@@ -1665,6 +1685,7 @@ impl Model {
         };
 
         let is_phi2 = arch == "phi2";
+        let is_gemma = arch == "gemma2";
         let mut mats: HashMap<String, Mat> = HashMap::new();
         let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
         // `force_raw` is passed in, not read here: a process wide flag read at load
@@ -1828,6 +1849,49 @@ impl Model {
         let out_norm = take(&mut f32s, "output_norm.weight")?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut phi2 = None;
+        let mut gemma = None;
+        if is_gemma {
+            let mut post_attn = Vec::with_capacity(cfg.n_layer);
+            let mut post_ffw = Vec::with_capacity(cfg.n_layer);
+            for i in 0..cfg.n_layer {
+                let b = |s: &str| format!("blk.{i}.{s}");
+                layers.push(Layer {
+                    attn_norm: take(&mut f32s, &b("attn_norm.weight"))?,
+                    wq: take(&mut mats, &b("attn_q.weight"))?,
+                    q_norm: None,
+                    wk: take(&mut mats, &b("attn_k.weight"))?,
+                    k_norm: None,
+                    wv: take(&mut mats, &b("attn_v.weight"))?,
+                    qbias: None,
+                    kbias: None,
+                    vbias: None,
+                    wo: take(&mut mats, &b("attn_output.weight"))?,
+                    ffn_norm: take(&mut f32s, &b("ffn_norm.weight"))?,
+                    gate: take(&mut mats, &b("ffn_gate.weight"))?,
+                    up: take(&mut mats, &b("ffn_up.weight"))?,
+                    down: take(&mut mats, &b("ffn_down.weight"))?,
+                });
+                post_attn.push(take(&mut f32s, &b("post_attention_norm.weight"))?);
+                post_ffw.push(take(&mut f32s, &b("post_ffw_norm.weight"))?);
+            }
+            gemma = Some(GemmaArch {
+                post_attn_norm: post_attn,
+                post_ffw_norm: post_ffw,
+                embed_scale: (cfg.n_embd as f32).sqrt(),
+                attn_cap: match g.kv.get("gemma2.attn_logit_softcapping") {
+                    Some(Value::F(v)) if *v > 0.0 => Some(*v as f32),
+                    _ => None,
+                },
+                logit_cap: match g.kv.get("gemma2.final_logit_softcapping") {
+                    Some(Value::F(v)) if *v > 0.0 => Some(*v as f32),
+                    _ => None,
+                },
+                window: match g.kv.get("gemma2.attention.sliding_window") {
+                    Some(Value::U(v)) if *v > 0 => Some(*v as usize),
+                    _ => None,
+                },
+            });
+        }
         if is_phi2 {
             let mut pls = Vec::with_capacity(cfg.n_layer);
             for i in 0..cfg.n_layer {
@@ -1926,7 +1990,7 @@ impl Model {
             });
         }
         for i in 0..cfg.n_layer {
-            if is_phi2 {
+            if is_phi2 || is_gemma {
                 break;
             }
             let b = |s: &str| format!("blk.{i}.{s}");
@@ -1975,6 +2039,7 @@ impl Model {
             layers,
             out_norm,
             phi2,
+            gemma,
         })
     }
 
@@ -1991,6 +2056,9 @@ impl Model {
         kv: &mut KvCache,
         pool: Option<&Pool>,
     ) -> Vec<f32> {
+        if let Some(ga) = &self.gemma {
+            return self.forward_gemma(token, pos, kv, pool, ga);
+        }
         if let Some(pa) = &self.phi2 {
             return self.forward_phi2(token, pos, kv, pool, pa);
         }
@@ -2356,6 +2424,181 @@ impl Model {
         Ok(())
     }
 
+    /// Write this layer's k and v into the cache, then run every head against the positions it is
+    /// allowed to see. Shared by the blocks that differ only above and below attention.
+    ///
+    /// `softcap` is Gemma 2's, applied to the scores before the softmax; `window` is its sliding
+    /// window, which limits the older layers to the last `window` positions.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        li: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        kv: &mut KvCache,
+        attn: &mut [f32],
+        scores: &mut Vec<f32>,
+        pos: usize,
+        softcap: Option<f32>,
+        window: Option<usize>,
+    ) {
+        let c = &self.cfg;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let base = li * kv.ctx * kv_dim + pos * kv_dim;
+        store_f16(&mut kv.k[base..base + kv_dim], k);
+        store_f16(&mut kv.v[base..base + kv_dim], v);
+        if li + 1 == self.layers.len() {
+            kv.len = pos + 1;
+        }
+        let group = c.n_head / c.n_head_kv;
+        let first = match window {
+            Some(w) => (pos + 1).saturating_sub(w),
+            None => 0,
+        };
+        attn.iter_mut().for_each(|v| *v = 0.0);
+        if scores.len() < pos + 1 {
+            scores.resize(pos + 1, 0.0);
+        }
+        let inv = 1.0 / (c.head_dim as f32).sqrt();
+        let hd = c.head_dim;
+        for hh in 0..c.n_head {
+            let kvh = hh / group;
+            let qh = &q[hh * hd..(hh + 1) * hd];
+            let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+            let mut t = first;
+            while t + 8 <= pos + 1 {
+                let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
+                scores[t..t + 8].copy_from_slice(&s);
+                t += 8;
+            }
+            while t <= pos {
+                let kb = layer_base + t * kv_dim;
+                scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
+                t += 1;
+            }
+            for v in scores[..pos + 1].iter_mut() {
+                *v *= inv;
+                if let Some(cap) = softcap {
+                    *v = cap * (*v / cap).tanh();
+                }
+            }
+            // Positions before the window still take part in the softmax: the reference caps
+            // them, so they contribute nothing rather than shortening the denominator.
+            for v in scores[..first].iter_mut() {
+                *v = f32::NEG_INFINITY;
+            }
+            softmax_inplace(&mut scores[..pos + 1]);
+            let out = &mut attn[hh * hd..(hh + 1) * hd];
+            let mut t = first;
+            while t + 8 <= pos + 1 {
+                let mut w = [0f32; 8];
+                for (k, wt) in w.iter_mut().enumerate() {
+                    *wt = scores[t + k];
+                }
+                axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                t += 8;
+            }
+            while t <= pos {
+                let vb = layer_base + t * kv_dim;
+                axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
+                t += 1;
+            }
+        }
+    }
+
+    /// Gemma's block: four RMS normalisations per layer, the embedding scaled by the square root
+    /// of the hidden size, GeGLU, and, for Gemma 2, soft capped attention scores and logits with a
+    /// sliding window on the even layers.
+    fn forward_gemma(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        ga: &GemmaArch,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let mut x = self.tok_embd.row(token as usize);
+        for v in x.iter_mut() {
+            *v *= ga.embed_scale;
+        }
+        let mut attn = vec![0f32; c.n_head * c.head_dim];
+        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
+        let mm = |m: &Mat, a: &ActQ8| match pool {
+            Some(p) => p.gemv_mat(m, a),
+            None => m.gemv(a),
+        };
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let h = rmsnorm(&x, &layer.attn_norm, c.eps);
+            let ha = quantize(&h);
+            let mut q = mm(&layer.wq, &ha);
+            let mut k = mm(&layer.wk, &ha);
+            let v = mm(&layer.wv, &ha);
+            for hh in 0..c.n_head {
+                let s = hh * c.head_dim;
+                rope_style(
+                    &mut q[s..s + c.head_dim],
+                    pos,
+                    c.rope_base,
+                    c.rope_interleaved,
+                );
+            }
+            for hh in 0..c.n_head_kv {
+                let s = hh * c.head_dim;
+                rope_style(
+                    &mut k[s..s + c.head_dim],
+                    pos,
+                    c.rope_base,
+                    c.rope_interleaved,
+                );
+            }
+            // Gemma 2 alternates: even layers are local, odd layers see the whole context.
+            let window = match ga.window {
+                Some(w) if li.is_multiple_of(2) => Some(w),
+                _ => None,
+            };
+            self.attend(
+                li,
+                &q,
+                &k,
+                &v,
+                kv,
+                &mut attn,
+                &mut scores,
+                pos,
+                ga.attn_cap,
+                window,
+            );
+            let o = mm(&layer.wo, &quantize(&attn));
+            let po = rmsnorm(&o, &ga.post_attn_norm[li], c.eps);
+            for (xi, p) in x.iter_mut().zip(&po) {
+                *xi += p;
+            }
+
+            let g = rmsnorm(&x, &layer.ffn_norm, c.eps);
+            let hg = quantize(&g);
+            let gate = mm(&layer.gate, &hg);
+            let up = mm(&layer.up, &hg);
+            let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| gelu(*g) * u).collect();
+            let d = mm(&layer.down, &quantize(&act));
+            let pd = rmsnorm(&d, &ga.post_ffw_norm[li], c.eps);
+            for (xi, p) in x.iter_mut().zip(&pd) {
+                *xi += p;
+            }
+        }
+
+        let xf = rmsnorm(&x, &self.out_norm, c.eps);
+        let mut logits = mm(self.lm(), &quantize(&xf));
+        if let Some(cap) = ga.logit_cap {
+            for l in logits.iter_mut() {
+                *l = cap * (*l / cap).tanh();
+            }
+        }
+        logits
+    }
+
     /// Phi-2's block: LayerNorm with a bias, a fused qkv split at load, GELU in a sequential FFN,
     /// and the FFN reading the same normalised tensor the attention saw.
     fn forward_phi2(
@@ -2367,7 +2610,6 @@ impl Model {
         pa: &Phi2Arch,
     ) -> Vec<f32> {
         let c = &self.cfg;
-        let kv_dim = c.n_head_kv * c.head_dim;
         let mut x = self.tok_embd.row(token as usize);
         let mut attn = vec![0f32; c.n_head * c.head_dim];
         let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
@@ -2412,55 +2654,7 @@ impl Model {
                 rope_partial(&mut k[s..s + c.head_dim], pos, c.rope_base, pa.n_rot);
             }
 
-            let base = li * kv.ctx * kv_dim + pos * kv_dim;
-            store_f16(&mut kv.k[base..base + kv_dim], &k);
-            store_f16(&mut kv.v[base..base + kv_dim], &v);
-            if li + 1 == self.layers.len() {
-                kv.len = pos + 1;
-            }
-
-            let group = c.n_head / c.n_head_kv;
-            attn.iter_mut().for_each(|v| *v = 0.0);
-            if scores.len() < pos + 1 {
-                scores.resize(pos + 1, 0.0);
-            }
-            let inv = 1.0 / (c.head_dim as f32).sqrt();
-            let hd = c.head_dim;
-            for hh in 0..c.n_head {
-                let kvh = hh / group;
-                let qh = &q[hh * hd..(hh + 1) * hd];
-                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
-                let mut t = 0;
-                while t + 8 <= pos + 1 {
-                    let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
-                    scores[t..t + 8].copy_from_slice(&s);
-                    t += 8;
-                }
-                while t <= pos {
-                    let kb = layer_base + t * kv_dim;
-                    scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
-                    t += 1;
-                }
-                for v in scores[..pos + 1].iter_mut() {
-                    *v *= inv;
-                }
-                softmax_inplace(&mut scores[..pos + 1]);
-                let out = &mut attn[hh * hd..(hh + 1) * hd];
-                let mut t = 0;
-                while t + 8 <= pos + 1 {
-                    let mut w = [0f32; 8];
-                    for (k, wt) in w.iter_mut().enumerate() {
-                        *wt = scores[t + k];
-                    }
-                    axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
-                    t += 8;
-                }
-                while t <= pos {
-                    let vb = layer_base + t * kv_dim;
-                    axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
-                    t += 1;
-                }
-            }
+            self.attend(li, &q, &k, &v, kv, &mut attn, &mut scores, pos, None, None);
 
             let ao = mm(&layer.wo, &quantize(&attn));
             for ((xi, a), b) in x.iter_mut().zip(&ao).zip(&pl.wo_bias) {
@@ -2495,7 +2689,7 @@ impl Model {
         batch: usize,
     ) -> Result<Vec<f32>, String> {
         let t_all = std::time::Instant::now();
-        if self.phi2.is_some() {
+        if self.phi2.is_some() || self.gemma.is_some() {
             // The batched prefill paths are written for the Llama block. Phi-2 runs the same
             // single token step per position: correct, and slow only on long prompts.
             let mut logits = Vec::new();
