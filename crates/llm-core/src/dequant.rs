@@ -262,9 +262,89 @@ mod tests {
             let want = (256 / block_values(name) * block_size(name).expect(name)) as u64;
             assert_eq!(nbytes(id as u32, 256), Some(want), "{name}");
         }
-        assert_eq!(decodable_ids, 13, "the number of types formats can decode");
+        // 13 was the count before IQ4_NL; the number is pinned so that adding a decodable type is a
+        // decision someone makes here, not a side effect of adding a kernel.
+        assert_eq!(decodable_ids, 14, "the number of types formats can decode");
         assert_eq!(nbytes(13, 256), Some(176), "Q5_K");
         assert_eq!(nbytes(10, 256), Some(84), "Q2_K");
         assert_eq!(nbytes(9, 256), Some(288), "Q8_1");
+    }
+}
+
+/// IQ4_NL: 32 values in 18 bytes, a non-linear 4 bit table and one f16 scale per block.
+///
+/// The levels are not evenly spaced, so the nibble indexes a table rather than a multiplier; that
+/// is the whole difference from Q4_0 and the reason a Q4_0 kernel cannot read it.
+pub const IQ4_NL_SIZE: usize = 18;
+pub const IQ4_NL_VALUES: usize = 32;
+
+const IQ4_NL_TABLE: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+pub fn dequant_iq4_nl(blocks: &[u8]) -> Vec<f32> {
+    let nb = blocks.len() / IQ4_NL_SIZE;
+    let mut out = vec![0f32; nb * IQ4_NL_VALUES];
+    for (i, b) in blocks.as_chunks::<IQ4_NL_SIZE>().0.iter().enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let qs = &b[2..18];
+        let o = i * IQ4_NL_VALUES;
+        for j in 0..16 {
+            let lo = (qs[j] & 0x0F) as usize;
+            let hi = (qs[j] >> 4) as usize;
+            out[o + j] = d * IQ4_NL_TABLE[lo] as f32;
+            out[o + j + 16] = d * IQ4_NL_TABLE[hi] as f32;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod iq4nl_tests {
+    use super::*;
+
+    fn block(scale: f32, nibbles: u8) -> Vec<u8> {
+        let mut b = vec![0u8; IQ4_NL_SIZE];
+        let h = f32_to_f16_test(scale);
+        b[0..2].copy_from_slice(&h.to_le_bytes());
+        for byte in b.iter_mut().skip(2) {
+            *byte = nibbles;
+        }
+        b
+    }
+
+    fn f32_to_f16_test(v: f32) -> u16 {
+        // 1.0 is 0x3C00 and 2.0 is 0x4000 in binary16; the test only needs those two.
+        if (v - 1.0).abs() < 1e-6 {
+            0x3C00
+        } else {
+            0x4000
+        }
+    }
+
+    #[test]
+    fn the_lowest_nibble_takes_the_lowest_level() {
+        let v = dequant_iq4_nl(&block(1.0, 0x00));
+        assert_eq!(v.len(), IQ4_NL_VALUES);
+        for x in &v {
+            assert!((*x + 127.0).abs() < 1e-6, "{x}");
+        }
+    }
+
+    #[test]
+    fn the_highest_nibble_takes_the_highest_level_and_the_scale_applies() {
+        let v = dequant_iq4_nl(&block(2.0, 0xFF));
+        for x in &v {
+            assert!((*x - 226.0).abs() < 1e-6, "{x}");
+        }
+    }
+
+    #[test]
+    fn the_two_nibbles_of_a_byte_land_sixteen_apart() {
+        let v = dequant_iq4_nl(&block(1.0, 0x10));
+        for j in 0..16 {
+            assert!((v[j] + 127.0).abs() < 1e-6, "lo {j}: {}", v[j]);
+            assert!((v[j + 16] + 104.0).abs() < 1e-6, "hi {j}: {}", v[j + 16]);
+        }
     }
 }
