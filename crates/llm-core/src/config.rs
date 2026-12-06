@@ -17,6 +17,9 @@ pub struct Config {
     /// `LLM_RS_DS2_TRACE=1`: print the norm of the hidden state at the checkpoints of layer 0, for
     /// comparing the block against an independent pass.
     pub ds2_trace: bool,
+    /// `LLM_RS_LAYERS=N`: stop after N blocks at load. A single layer can then be compared against
+    /// an outside pass without running the whole model, which is what the logit gap needs.
+    pub max_layers: Option<usize>,
     /// `LLM_RS_NO_YARN=1`: read a file as if it declared no rope scaling, for A/B runs against a
     /// reference that does not pick the scaling up.
     pub ds2_no_yarn: bool,
@@ -85,6 +88,9 @@ fn read() -> Config {
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
         ds2_trace: std::env::var("LLM_RS_DS2_TRACE").ok().as_deref() == Some("1"),
+        max_layers: std::env::var("LLM_RS_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok()),
         ds2_no_yarn: std::env::var("LLM_RS_NO_YARN").ok().as_deref() == Some("1"),
         ds2_expert_norm: match std::env::var("LLM_RS_EXPERT_NORM").ok().as_deref() {
             Some("1") => Some(true),

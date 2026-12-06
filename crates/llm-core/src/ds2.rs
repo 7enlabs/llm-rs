@@ -247,6 +247,14 @@ impl Ds2 {
             })
         };
 
+        // Truncation is for measurement only: with a shorter stack a single block can be checked
+        // against an independent implementation without paying for the whole model.
+        let n_layer = crate::config::get()
+            .max_layers
+            .map(|n| n.min(cfg.n_layer))
+            .unwrap_or(cfg.n_layer);
+        let cfg = Ds2Config { n_layer, ..cfg };
+
         let tok_embd = get("token_embd.weight", cfg.n_vocab, cfg.n_embd)?;
         let out_norm = vec1("output_norm.weight")?;
         let output = if g.tensors.iter().any(|t| t.name == "output.weight") {
