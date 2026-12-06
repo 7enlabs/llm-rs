@@ -66,9 +66,9 @@ impl StagePool {
             handles.push(std::thread::spawn(move || {
                 let mut seen = 0u64;
                 loop {
-                    let mut st = inner.shared.lock().unwrap();
+                    let mut st = inner.shared.lock().expect("stage pool mutex poisoned");
                     while !st.stop && st.generation == seen {
-                        st = inner.work.wait(st).unwrap();
+                        st = inner.work.wait(st).expect("stage pool mutex poisoned");
                     }
                     if st.stop {
                         return;
@@ -90,7 +90,7 @@ impl StagePool {
                             i += stride;
                         }
                     }));
-                    let mut st = inner.shared.lock().unwrap();
+                    let mut st = inner.shared.lock().expect("stage pool mutex poisoned");
                     if outcome.is_err() {
                         st.panicked = true;
                     }
@@ -132,26 +132,33 @@ impl StagePool {
         {
             let erased: *const (dyn Fn(usize) + Sync + 'static) =
                 unsafe { std::mem::transmute(f as *const (dyn Fn(usize) + Sync + '_)) };
-            let mut st = self.inner.shared.lock().unwrap();
+            let mut st = self.inner.shared.lock().expect("stage pool mutex poisoned");
             st.job = Some(JobPtr(erased));
             st.items = items;
             st.finished = 0;
             st.generation += 1;
             self.inner.work.notify_all();
         }
-        // The caller takes the last share instead of waiting idle for it.
+        // The caller's share can panic too. Before this, the pointer erased above then outlived
+        // the frame it points into: `run` unwound while workers were still dereferencing it.
+        // Catch here, wait for the workers, then resume the caller's own panic.
         let mut i = self.workers;
-        while i < items {
-            f(i);
-            i += stride;
-        }
-        let mut st = self.inner.shared.lock().unwrap();
+        let caller = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            while i < items {
+                f(i);
+                i += stride;
+            }
+        }));
+        let mut st = self.inner.shared.lock().expect("stage pool mutex poisoned");
         while st.finished < self.workers {
-            st = self.inner.done.wait(st).unwrap();
+            st = self.inner.done.wait(st).expect("stage pool mutex poisoned");
         }
         let panicked = std::mem::take(&mut st.panicked);
         st.job = None;
         drop(st);
+        if let Err(payload) = caller {
+            std::panic::resume_unwind(payload);
+        }
         if panicked {
             panic!("stage job panicked");
         }
@@ -161,7 +168,7 @@ impl StagePool {
 impl Drop for StagePool {
     fn drop(&mut self) {
         {
-            let mut st = self.inner.shared.lock().unwrap();
+            let mut st = self.inner.shared.lock().expect("stage pool mutex poisoned");
             st.stop = true;
             st.job = None;
             self.inner.work.notify_all();
@@ -243,6 +250,23 @@ mod tests {
         }));
         assert!(caught.is_err(), "caller must see the panic");
         // The pool is still usable afterwards.
+        let hits = Mutex::new(0usize);
+        pool.run(6, &|_| *hits.lock().unwrap() += 1);
+        assert_eq!(*hits.lock().unwrap(), 6);
+    }
+
+    #[test]
+    fn a_panic_in_the_callers_share_leaves_the_pool_usable() {
+        let pool = StagePool::new(2);
+        // With two workers the caller takes indices 2, 5, 8; this panics on its first share.
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.run(9, &|i| {
+                if i == 2 {
+                    panic!("boom on the caller");
+                }
+            });
+        }));
+        assert!(caught.is_err(), "the caller's panic must come back");
         let hits = Mutex::new(0usize);
         pool.run(6, &|_| *hits.lock().unwrap() += 1);
         assert_eq!(*hits.lock().unwrap(), 6);
