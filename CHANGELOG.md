@@ -6,6 +6,17 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+- Qwen2 files run: the loader reads the q, k and v bias Qwen2 carries and adds it to each
+  projection in all four passes (decode, chunked prefill, piped prefill, integer prefill). Verified
+  against llama.cpp on Qwen2.5-1.5B-Instruct Q4_K_M and the same ids: top-1 to top-4 agree
+  (`15678 22.08 / 24650 20.98 / 38835 17.02 / 27879 16.82` against `22.21 / 20.84 / 17.14 /
+  17.12`), and the model answers "The capital of France is" with " Paris".
+- The architecture is checked at load: qwen3, qwen2 and llama are the three measured against a
+  reference, and anything else is refused by name instead of guessing its rope layout. The rope
+  layout itself comes from llama.cpp's table: consecutive pairs for llama, offset pairs for the
+  Qwen family.
+- A hidden size that is not a multiple of 256 (Qwen2.5-0.5B is 896) used to reach the `requantize`
+  assert and abort in the middle of generation; it is refused at load with the reason.
 - Llama architecture files load and answer: the loader takes a missing `attn_q_norm`/`attn_k_norm`
   as "this model has no QK norm", uses a separate `output.weight` when the file carries one, and
   fills `key_length` and `head_count_kv` from the model shape when the file omits them. The
