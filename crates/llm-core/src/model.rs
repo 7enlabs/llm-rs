@@ -33,7 +33,7 @@ pub fn rope_is_interleaved(arch: &str) -> bool {
 pub fn supported_arch(arch: &str) -> bool {
     matches!(
         arch,
-        "qwen3" | "qwen2" | "llama" | "mistral" | "phi2" | "gemma2"
+        "qwen3" | "qwen2" | "llama" | "mistral" | "phi2" | "gemma2" | "gemma"
     )
 }
 
@@ -564,8 +564,9 @@ impl Mat {
 /// residual add. It also scales the embedding by the square root of the hidden size.
 #[derive(Debug)]
 pub struct GemmaArch {
-    pub post_attn_norm: Vec<Vec<f32>>,
-    pub post_ffw_norm: Vec<Vec<f32>>,
+    /// Gemma 2 normalises each sub block's output before the residual add; Gemma 1 adds it plain.
+    pub post_attn_norm: Option<Vec<Vec<f32>>>,
+    pub post_ffw_norm: Option<Vec<Vec<f32>>>,
     pub embed_scale: f32,
     /// Gemma 2 caps the attention scores and the final logits with `cap * tanh(x / cap)`.
     pub attn_cap: Option<f32>,
@@ -1685,7 +1686,9 @@ impl Model {
         };
 
         let is_phi2 = arch == "phi2";
-        let is_gemma = arch == "gemma2";
+        // Gemma 1 and 2 share a block; the second adds two soft caps and a sliding window, both
+        // read from the file, so one loader covers both.
+        let is_gemma = arch == "gemma" || arch == "gemma2";
         let mut mats: HashMap<String, Mat> = HashMap::new();
         let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
         // `force_raw` is passed in, not read here: a process wide flag read at load
@@ -1871,22 +1874,27 @@ impl Model {
                     up: take(&mut mats, &b("ffn_up.weight"))?,
                     down: take(&mut mats, &b("ffn_down.weight"))?,
                 });
-                post_attn.push(take(&mut f32s, &b("post_attention_norm.weight"))?);
-                post_ffw.push(take(&mut f32s, &b("post_ffw_norm.weight"))?);
+                // Gemma 1 has neither of these; Gemma 2 has both, on every layer.
+                if let Some(v) = f32s.remove(&b("post_attention_norm.weight")) {
+                    post_attn.push(v);
+                }
+                if let Some(v) = f32s.remove(&b("post_ffw_norm.weight")) {
+                    post_ffw.push(v);
+                }
             }
             gemma = Some(GemmaArch {
-                post_attn_norm: post_attn,
-                post_ffw_norm: post_ffw,
+                post_attn_norm: (!post_attn.is_empty()).then_some(post_attn),
+                post_ffw_norm: (!post_ffw.is_empty()).then_some(post_ffw),
                 embed_scale: (cfg.n_embd as f32).sqrt(),
-                attn_cap: match g.kv.get("gemma2.attn_logit_softcapping") {
+                attn_cap: match g.kv.get(&p("attn_logit_softcapping")) {
                     Some(Value::F(v)) if *v > 0.0 => Some(*v as f32),
                     _ => None,
                 },
-                logit_cap: match g.kv.get("gemma2.final_logit_softcapping") {
+                logit_cap: match g.kv.get(&p("final_logit_softcapping")) {
                     Some(Value::F(v)) if *v > 0.0 => Some(*v as f32),
                     _ => None,
                 },
-                window: match g.kv.get("gemma2.attention.sliding_window") {
+                window: match g.kv.get(&p("attention.sliding_window")) {
                     Some(Value::U(v)) if *v > 0 => Some(*v as usize),
                     _ => None,
                 },
@@ -2572,9 +2580,18 @@ impl Model {
                 window,
             );
             let o = mm(&layer.wo, &quantize(&attn));
-            let po = rmsnorm(&o, &ga.post_attn_norm[li], c.eps);
-            for (xi, p) in x.iter_mut().zip(&po) {
-                *xi += p;
+            match &ga.post_attn_norm {
+                Some(norms) => {
+                    let po = rmsnorm(&o, &norms[li], c.eps);
+                    for (xi, p) in x.iter_mut().zip(&po) {
+                        *xi += p;
+                    }
+                }
+                None => {
+                    for (xi, p) in x.iter_mut().zip(&o) {
+                        *xi += p;
+                    }
+                }
             }
 
             let g = rmsnorm(&x, &layer.ffn_norm, c.eps);
@@ -2583,9 +2600,18 @@ impl Model {
             let up = mm(&layer.up, &hg);
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| gelu(*g) * u).collect();
             let d = mm(&layer.down, &quantize(&act));
-            let pd = rmsnorm(&d, &ga.post_ffw_norm[li], c.eps);
-            for (xi, p) in x.iter_mut().zip(&pd) {
-                *xi += p;
+            match &ga.post_ffw_norm {
+                Some(norms) => {
+                    let pd = rmsnorm(&d, &norms[li], c.eps);
+                    for (xi, p) in x.iter_mut().zip(&pd) {
+                        *xi += p;
+                    }
+                }
+                None => {
+                    for (xi, p) in x.iter_mut().zip(&d) {
+                        *xi += p;
+                    }
+                }
             }
         }
 
@@ -3347,10 +3373,12 @@ mod tests {
 
         assert!(!rope_is_interleaved("phi2"));
 
-        for arch in ["qwen3", "qwen2", "llama", "mistral", "phi2"] {
+        for arch in [
+            "qwen3", "qwen2", "llama", "mistral", "phi2", "gemma", "gemma2",
+        ] {
             assert!(super::supported_arch(arch), "{arch}");
         }
-        for arch in ["gemma", "phi3", "deepseek2", ""] {
+        for arch in ["phi3", "deepseek2", "stablelm", ""] {
             assert!(!super::supported_arch(arch), "{arch}");
         }
     }
