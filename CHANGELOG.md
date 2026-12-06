@@ -6,6 +6,11 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+- The GGUF reader refused Q5_K, Q2_K, Q3_K, Q4_1, Q5_0, Q5_1 and Q8_1 tensors, though `formats`
+  decoded all of them and the loader has a raw branch for every other type: the byte table was a
+  second, shorter copy of the type list. It now reads the type name from `gguf::TYPES` and the block
+  layout from `formats`, so a Q5_K_M file reaches the raw branch instead of dying in `read_tensor`
+  (`tensor x: type 13 cannot hold 256 elements`, measured before the change).
 - Prefill chunks default to 256 activations, not 32: 576 tokens, twelve alternating runs each,
   medians 1.76 s against 1.99 s, paired median -230 ms, 11 of 12 faster; equal at 144 tokens,
   and at 1026 the medians of four are 3.44 against 3.91 s.

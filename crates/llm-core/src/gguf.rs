@@ -334,6 +334,31 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // A Q5_K tensor used to fail here: the reader's byte table only knew six type ids, so the
+    // loader's `Mat::Raw` branch, which handles every other type, was unreachable. Measured on a
+    // Q5_K_M file before the fix: `tensor x: type 13 cannot hold 256 elements`.
+    #[test]
+    fn a_q5_k_tensor_can_be_read_and_dequantised() {
+        let mut b = header(1);
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(b'x');
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&256u64.to_le_bytes());
+        b.extend_from_slice(&13u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        while !b.len().is_multiple_of(32) {
+            b.push(0);
+        }
+        b.extend_from_slice(&[0u8; 176]);
+        let path = write_file("lrs-gguf-q5k.gguf", &b);
+        let g = Gguf::open(&path).expect("the header is well formed");
+        let raw = g.read_tensor(&path, "x").expect("Q5_K is decodable");
+        assert_eq!(raw.len(), 176);
+        let values = crate::formats::dequant_by_name("Q5_K", &raw).expect("dequantises");
+        assert_eq!(values.len(), 256);
+        let _ = std::fs::remove_file(&path);
+    }
+
     // The element count comes from the file, so the byte count it implies has to be checked
     // against the file before anything is allocated for it.
     #[test]
