@@ -6,6 +6,10 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+- `Pool::finish` waited on group 0 whatever group the jobs were pushed into. A blocking call made
+  while another group had work in flight returned as soon as that work finished, handing back a
+  buffer its own workers were still writing; the caller drops that buffer, so it is a
+  use-after-free, measured as SIGSEGV from the new test once the matrix was large enough.
 - The GGUF reader refused Q5_K, Q2_K, Q3_K, Q4_1, Q5_0, Q5_1 and Q8_1 tensors, though `formats`
   decoded all of them and the loader has a raw branch for every other type: the byte table was a
   second, shorter copy of the type list. It now reads the type name from `gguf::TYPES` and the block

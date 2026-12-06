@@ -52,6 +52,50 @@ fn a_group_waits_for_its_own_jobs() {
     }
 }
 
+/// A blocking call has to wait on the group it dispatched into. `finish` used to wait on group 0
+/// whatever group the jobs went to, so a call made while another group had work in flight returned
+/// as soon as *that* work finished and handed back a buffer its own jobs were still writing.
+///
+/// The pool is kept busy with a batch in group 0 first, so the group 1 jobs are still queued when
+/// the buggy wait returns. No manual `wait_group` here on purpose: the call is supposed to do it.
+#[test]
+fn a_blocking_dispatch_waits_its_own_group() {
+    if !need_avx512() {
+        return;
+    }
+    // Large enough that the group 1 jobs cannot finish inside the wait for group 0.
+    let (rows, cols) = (131_072usize, 256usize);
+    let w = weights(rows, cols);
+    let mat = crate::model::Mat::Q4KV2(crate::q4k_v2::pack_f32(&w, rows, cols));
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.05).cos()).collect();
+    let act = quantize(&x);
+    let wides: Vec<_> = (0..4)
+        .map(|k| {
+            let v: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.07 + k as f32).sin())
+                .collect();
+            crate::q4k_v2::requantize(&quantize(&v))
+        })
+        .collect();
+    let pool = Pool::new(2);
+
+    // Keep the workers busy in group 0 so the group 1 jobs below are still queued when the
+    // buggy wait returns.
+    assert!(
+        pool.gemm_batch_begin(0, &mat, &wides),
+        "the batch path is available here"
+    );
+    pool.set_group(1);
+    let _ = pool.gemv_mat(&mat, &act);
+    let still_running = pool.pending[1].load(std::sync::atomic::Ordering::Acquire);
+    pool.set_group(0);
+    let _ = pool.gemm_batch_end(0);
+    assert_eq!(
+        still_running, 0,
+        "the call returned with {still_running} of its own group's jobs still running"
+    );
+}
+
 /// Two four-wide batches can be in flight at once and both come back with the numbers a blocking
 /// call produces. This is the shape the two chunk pipeline needs: dispatch into one group, do
 /// work for the other, then collect.
