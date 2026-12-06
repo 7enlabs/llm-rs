@@ -417,10 +417,10 @@ impl Ds2 {
         };
         let kq = {
             // The file writes `yarn_log_multiplier` ten times smaller than the HF value (measured:
-            // 0.0707 against mscale_all_dim 0.707), and llama.cpp reads the key raw, so this is one
-            // of the places the two engines part. Multiplying by 0.1 here as well made the term a
-            // hundred times too small: the attention came out cooler and every logit sat about seven
-            // points below the reference.
+            // 0.0707 against mscale_all_dim 0.707), and both references restore it: HF uses
+            // mscale_all_dim directly, llama.cpp divides by 0.1 when it loads the key for deepseek2.
+            // Multiplying by 0.1 here as well made the term a hundred times too small, and the
+            // attention came out cooler.
             let mscale = attn_scale * kernel * logmul;
             mscale * mscale / (c.key_len as f32).sqrt()
         };
@@ -772,25 +772,21 @@ fn rope_params(c: &Ds2Config) -> (f32, f32, f32, [f32; 2]) {
         Some(y) => {
             let freq_scale = 1.0 / y.factor;
             let ext = 1.0;
-            // Where this number comes from, in llama.cpp at `master` (read 06/12/2026):
-            //   `llama-model.cpp::get_yarn_attn_factor` returns mscale(1)/mscale(log_mul), with
-            //   mscale(x) = 0.1*x*ln(factor)+1 and mscale(1) assumed because the file carries no
-            //   mscale key; `llama-context.cpp` then divides by (1+0.1*ln(factor)), and ggml's
-            //   `rope_yarn` multiplies it back when ext_factor != 0, so the net factor on cos and sin
-            //   is mscale(1)/mscale(log_mul), which is one/all here.
+            // The magnitude, for a deepseek2 file whose config sets mscale == mscale_all_dim (this
+            // one: 0.707 and 0.707). llama.cpp returns 1.0 from the deepseek2
+            // `get_yarn_attn_factor` for exactly that case (`src/models/deepseek2.cpp`, tagged
+            // YARN_LOG_MUL_FIX), then `llama-context.cpp` divides by (1+0.1*ln(factor)) and ggml's
+            // `rope_yarn` multiplies it back when ext_factor != 0, so the net on cos and sin is 1.0.
+            // HF's `_compute_yarn_parameters` agrees: mscale(0.707)/mscale(0.707) = 1.0.
             //
-            // At factor 40 with this file's stored log_mul the net is 1.0857. HF's
-            // `_compute_yarn_parameters` gives mscale(0.707)/mscale(0.707) = 1.0 for the same file,
-            // because its config sets mscale = mscale_all_dim = 0.707. The two references disagree
-            // and this block matches neither exactly; #79 carries the comparison and the A/B numbers
-            // rather than a claim that it reproduces one of them.
+            // The old `(one/all)/one` left the net at one/all = 1.0857 and the score scale at
+            // one^2, where both references use mscale(0.707)^2 = 1.5896: 39 percent hotter in total,
+            // which is the logit gap #71/#72/#79 chased.
             let factor = 1.0 / freq_scale;
             let one = 0.1 * factor.ln() + 1.0;
-            // The file stores 0.0707 where the HF config says mscale_all_dim = 0.707: read from the
-            // Q2_K file's header (`deepseek2.rope.scaling.yarn_log_multiplier`), not assumed. The
-            // factor of ten is restored here, so `all` is mscale(0.707) = 1.2608, not 1.0261.
-            let all = 0.1 * (y.log_mul * 10.0) * factor.ln() + 1.0;
-            let attn = (one / all) / one;
+            // 1/one, so that rope_apply's own `attn * (1 + 0.1*ln factor)`, applied when
+            // ext != 0, lands on 1.0 instead of stacking a second copy of the kernel factor.
+            let attn = 1.0 / one;
             let corr_dim = |n_rot: f32| -> f32 {
                 let d = c.rope_dim as f32;
                 d * (y.orig_ctx as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
@@ -877,6 +873,11 @@ mod tests {
 
     #[test]
     fn yarn_moves_the_angle_and_plain_rope_does_not() {
+        // rope_apply rotates the pair (v[i], v[i + half]), so with a 4 dim head i = 0 lives at
+        // indices 0 and 2, and i = 1 at 1 and 3. The ramp only mixes interpolation into the dims
+        // above corr[0] (0.654 for this head), so i = 0 is pure extrapolation and its angle equals
+        // plain rope's: comparing it compares magnitudes. i = 1 falls inside the ramp, so index 1 is
+        // where yarn actually moves the angle.
         let plain = cfg();
         let mut y = cfg();
         y.yarn = Some(Yarn {
@@ -891,10 +892,34 @@ mod tests {
         let mut b = vec![1.0f32; 4];
         rope_apply(&mut b, 5, &y, fs, ext, at, corr);
         assert!(
-            (a[0] - b[0]).abs() > 1e-4,
+            (a[1] - b[1]).abs() > 1e-4,
             "yarn must change the angle: {} vs {}",
-            a[0],
-            b[0]
+            a[1],
+            b[1]
+        );
+    }
+
+    /// A rotation keeps the norm, so the only thing that can change it is the magnitude: llama.cpp
+    /// cancels the kernel factor for deepseek2 (`get_yarn_attn_factor` returns 1.0 when the file's
+    /// config has mscale == mscale_all_dim, which DeepSeek-V2-Lite does), so the net is 1.0 and the
+    /// norm must not move. It grew by (one/all)^2 = 1.18 before this was pinned, which is the 6
+    /// percent logit gap #79 chased.
+    #[test]
+    fn yarn_rope_keeps_the_norm() {
+        let mut y = cfg();
+        y.yarn = Some(Yarn {
+            factor: 40.0,
+            orig_ctx: 4096,
+            log_mul: 0.0707,
+        });
+        let (fs, ext, at, corr) = rope_params(&y);
+        let mut v = vec![1.0f32, 2.0, -3.0, 0.5];
+        let before: f32 = v.iter().map(|x| x * x).sum();
+        rope_apply(&mut v, 5, &y, fs, ext, at, corr);
+        let after: f32 = v.iter().map(|x| x * x).sum();
+        assert!(
+            (before - after).abs() < 1e-4,
+            "rope must keep the norm when the kernel factor cancels: {before} -> {after}"
         );
     }
 
