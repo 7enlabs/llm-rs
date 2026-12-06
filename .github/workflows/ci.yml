@@ -8,6 +8,12 @@ on:
   # commit was ignored too, so there is now a way to ask for a run by hand.
   workflow_dispatch:
 
+# Read is all this workflow does: it checks out, builds and tests. Code scanning flagged every job
+# for leaving the token unbounded, and a job that never needs to write anything should not be able
+# to. Setting it once here covers the three jobs; a job that later needs more gets its own block.
+permissions:
+  contents: read
+
 jobs:
   check:
     # The job is the Linux one: x86_64 tests, then the same tests for aarch64 under qemu. It used
