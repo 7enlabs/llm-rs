@@ -10,13 +10,13 @@ This is a scaffold with measurements, not a production engine.
 
 | Item | Value |
 |---|---|
-| Tests | 30 passing (`cargo test`) |
+| Tests | 97 passing (`cargo test`), 94 of them in the library |
 | Dependencies | none |
-| Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed |
+| Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed; Q4_K v2 and Q6_K v2 row kernels |
 | Model | Qwen3 decoder: GQA, per-head QK norm, RoPE, SwiGLU, tied output |
 | Formats | every ggml block type: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
 | Tokenizer | byte level BPE from GGUF, round trip 5/5 on mixed English and Vietnamese |
-| Targets | x86-64 (AVX2), scalar fallback |
+| Targets | x86-64 (AVX2, AVX-512 VNNI for Q4_K), aarch64 (NEON dot, run in CI), scalar fallback |
 
 ## Layout
 
@@ -141,10 +141,11 @@ Q4_K_M is not faster than Q8_0 here even though it reads 38% fewer bytes: unpack
 nibbles and the extra per-sub-block min term costs more than the bandwidth saved at
 this size. On a model large enough to be bandwidth bound the order flips.
 
-Threads: `LLM_RS_THREADS=2` (or more) splits rows across a persistent pool. On this
-VM it is slower, 25.7 down to 12.3 tok/s, because there are only two real cores and
-each matmul is small enough that channel round trips cost more than the split saves.
-The pool is kept for machines with real cores; it is off by default.
+Threads: the pool is on by default, one worker per logical core minus the calling thread
+(`workers_for`, spec 010); `LLM_RS_THREADS=0` forces single threaded and `LLM_RS_THREADS=N`
+asks for N. On a two core VM the split is slower than one thread, 25.7 down to 12.3 tok/s,
+because each matmul is small enough that channel round trips cost more than the split saves.
+On the four vCPU box the same file decodes at 80 tok/s with three workers.
 
 ## DRAM traffic, counted
 
