@@ -20,6 +20,9 @@ pub struct Config {
     /// `LLM_RS_LAYERS=N`: stop after N blocks at load. A single layer can then be compared against
     /// an outside pass without running the whole model, which is what the logit gap needs.
     pub max_layers: Option<usize>,
+    /// `LLM_RS_ATTN_STATS=1`: print the attention score spread, which says whether the softmax has
+    /// already collapsed onto one key.
+    pub attn_stats: bool,
     /// `LLM_RS_NO_YARN=1`: read a file as if it declared no rope scaling, for A/B runs against a
     /// reference that does not pick the scaling up.
     pub ds2_no_yarn: bool,
@@ -91,6 +94,7 @@ fn read() -> Config {
         max_layers: std::env::var("LLM_RS_LAYERS")
             .ok()
             .and_then(|v| v.parse().ok()),
+        attn_stats: std::env::var("LLM_RS_ATTN_STATS").ok().as_deref() == Some("1"),
         ds2_no_yarn: std::env::var("LLM_RS_NO_YARN").ok().as_deref() == Some("1"),
         ds2_expert_norm: match std::env::var("LLM_RS_EXPERT_NORM").ok().as_deref() {
             Some("1") => Some(true),
