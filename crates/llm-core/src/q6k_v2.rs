@@ -604,6 +604,44 @@ mod neon_tests {
     }
 }
 
+/// Every value of a packed matrix, in row major order, for the batched integer kernel.
+///
+/// Same six bit unpack as [`crate::q6k::to_f32`], with the block factor and the int8 scale kept
+/// apart here, so the product is `d * si * (q - 32)`.
+pub fn to_f32(p: &PackedQ6KV2) -> Vec<f32> {
+    let bpr = p.blocks_per_row();
+    let mut out = vec![0f32; p.rows * p.cols];
+    for r in 0..p.rows {
+        for b in 0..bpr {
+            let blk = r * bpr + b;
+            let lb = blk * 128;
+            let hb = blk * 64;
+            let sb = blk * 16;
+            let base = r * p.cols + b * QK_K;
+            for n in 0..2 {
+                let (qlo, qho, sco) = (lb + n * 64, hb + n * 32, sb + n * 8);
+                for l in 0..32usize {
+                    let is = l / 16;
+                    let q1 = ((p.ql[qlo + l] & 0x0f) | ((p.qh[qho + l] & 3) << 4)) as i32 - 32;
+                    let q2 = ((p.ql[qlo + l + 32] & 0x0f) | (((p.qh[qho + l] >> 2) & 3) << 4))
+                        as i32
+                        - 32;
+                    let q3 = ((p.ql[qlo + l] >> 4) | (((p.qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 =
+                        ((p.ql[qlo + l + 32] >> 4) | (((p.qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
+                    let b0 = base + n * 128;
+                    let d = p.d[blk];
+                    out[b0 + l] = d * p.si[sco + is] as f32 * q1 as f32;
+                    out[b0 + l + 32] = d * p.si[sco + is + 2] as f32 * q2 as f32;
+                    out[b0 + l + 64] = d * p.si[sco + is + 4] as f32 * q3 as f32;
+                    out[b0 + l + 96] = d * p.si[sco + is + 6] as f32 * q4 as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,42 +741,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Every value of a packed matrix, in row major order, for the batched integer kernel.
-///
-/// Same six bit unpack as [`crate::q6k::to_f32`], with the block factor and the int8 scale kept
-/// apart here, so the product is `d * si * (q - 32)`.
-pub fn to_f32(p: &PackedQ6KV2) -> Vec<f32> {
-    let bpr = p.blocks_per_row();
-    let mut out = vec![0f32; p.rows * p.cols];
-    for r in 0..p.rows {
-        for b in 0..bpr {
-            let blk = r * bpr + b;
-            let lb = blk * 128;
-            let hb = blk * 64;
-            let sb = blk * 16;
-            let base = r * p.cols + b * QK_K;
-            for n in 0..2 {
-                let (qlo, qho, sco) = (lb + n * 64, hb + n * 32, sb + n * 8);
-                for l in 0..32usize {
-                    let is = l / 16;
-                    let q1 = ((p.ql[qlo + l] & 0x0f) | ((p.qh[qho + l] & 3) << 4)) as i32 - 32;
-                    let q2 = ((p.ql[qlo + l + 32] & 0x0f) | (((p.qh[qho + l] >> 2) & 3) << 4))
-                        as i32
-                        - 32;
-                    let q3 = ((p.ql[qlo + l] >> 4) | (((p.qh[qho + l] >> 4) & 3) << 4)) as i32 - 32;
-                    let q4 =
-                        ((p.ql[qlo + l + 32] >> 4) | (((p.qh[qho + l] >> 6) & 3) << 4)) as i32 - 32;
-                    let b0 = base + n * 128;
-                    let d = p.d[blk];
-                    out[b0 + l] = d * p.si[sco + is] as f32 * q1 as f32;
-                    out[b0 + l + 32] = d * p.si[sco + is + 2] as f32 * q2 as f32;
-                    out[b0 + l + 64] = d * p.si[sco + is + 4] as f32 * q3 as f32;
-                    out[b0 + l + 96] = d * p.si[sco + is + 6] as f32 * q4 as f32;
-                }
-            }
-        }
-    }
-    out
 }
