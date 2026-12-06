@@ -40,6 +40,9 @@ pub struct Tokenizer {
     scores: HashMap<String, f32>,
     /// BOS in front of a prompt, as `tokenizer.ggml.add_bos_token` asks (true for SentencePiece).
     add_bos: bool,
+    /// Whether a run of text starts with the U+2581 word marker. Gemma sets this false, so `The`
+    /// is one token and not `▁The`; the two are different ids in its vocabulary.
+    add_space_prefix: bool,
     /// id -> token string
     pub id_to_token: Vec<String>,
     /// token string -> id
@@ -84,6 +87,10 @@ impl Tokenizer {
             }
         }
         let spm = matches!(g.kv.get("tokenizer.ggml.model"), Some(Value::Str(s)) if s == "llama" || s == "spm");
+        let add_space_prefix = match g.kv.get("tokenizer.ggml.add_space_prefix") {
+            Some(Value::Bool(b)) => *b,
+            _ => true,
+        };
         // A SentencePiece file either carries merges (BPE, Llama 2 style) or per piece scores
         // (unigram, Mistral). Same U+2581 space and <0xXX> bytes, different encoder.
         let mut scores: HashMap<String, f32> = HashMap::new();
@@ -115,6 +122,7 @@ impl Tokenizer {
             unigram,
             scores,
             add_bos,
+            add_space_prefix,
             id_to_token,
             token_to_id,
             ranks,
@@ -218,8 +226,10 @@ impl Tokenizer {
     /// "The capital of France is" where the reference picks 6.
     fn spm_merge(&self, chunk: &str) -> Vec<u32> {
         let mut syms: Vec<String> = Vec::with_capacity(chunk.len() + 1);
-        // SentencePiece marks the start of a word with U+2581, including the first one.
-        if !chunk.starts_with(' ') {
+        // SentencePiece marks the start of a word with U+2581, including the first one, unless the
+        // file says otherwise: Gemma's `add_space_prefix` is false, so `The` is one token and
+        // `▁The` is a different id in its vocabulary.
+        if self.add_space_prefix && !chunk.starts_with(' ') {
             syms.push("\u{2581}".to_string());
         }
         for c in chunk.chars() {
@@ -432,6 +442,7 @@ mod tests {
             unigram: false,
             scores: HashMap::new(),
             add_bos: true,
+            add_space_prefix: true,
             id_to_token,
             token_to_id,
             ranks: HashMap::new(),
@@ -488,6 +499,7 @@ mod tests {
             unigram: true,
             scores,
             add_bos: false,
+            add_space_prefix: true,
             id_to_token,
             token_to_id,
             ranks: HashMap::new(),
@@ -515,6 +527,59 @@ mod tests {
             "the mergeable run still becomes one piece: {ids:?}"
         );
         assert!(ids.len() > 1);
+    }
+
+    /// Gemma sets `add_space_prefix` false: its vocabulary holds both `The` and `▁The` as
+    /// different ids, and the reference picks the naked one at the start of a prompt.
+    #[test]
+    fn a_vocabulary_without_a_space_prefix_keeps_the_first_word_naked() {
+        let byte_enc = bytes_to_unicode();
+        let mut byte_dec = HashMap::new();
+        for (b, c) in byte_enc.iter().enumerate() {
+            byte_dec.insert(*c, b as u8);
+        }
+        let pieces = [
+            "<unk>",
+            "\u{2581}",
+            "T",
+            "h",
+            "e",
+            "Th",
+            "he",
+            "The",
+            "\u{2581}T",
+            "\u{2581}Th",
+            "\u{2581}The",
+        ];
+        let id_to_token: Vec<String> = pieces.iter().map(|t| t.to_string()).collect();
+        let mut token_to_id = HashMap::new();
+        let mut scores = HashMap::new();
+        for (i, t) in id_to_token.iter().enumerate() {
+            token_to_id.insert(t.clone(), i as u32);
+            scores.insert(t.clone(), -(i as f32) - 1.0);
+        }
+        let mut t = Tokenizer {
+            spm: true,
+            unigram: true,
+            scores,
+            add_bos: false,
+            add_space_prefix: false,
+            id_to_token,
+            token_to_id,
+            ranks: HashMap::new(),
+            merges: Vec::new(),
+            byte_enc,
+            byte_dec,
+            eos: 0,
+            bos: 0,
+        };
+        assert_eq!(t.encode("The"), vec![7], "naked `The`");
+        t.add_space_prefix = true;
+        assert_eq!(
+            t.encode("The"),
+            vec![10],
+            "`▁The` once the file asks for a prefix"
+        );
     }
 
     #[test]
