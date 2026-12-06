@@ -277,6 +277,14 @@ pub unsafe fn matmul(rep: &Repacked, acts: &[ActView], out: *mut f32, stride: us
         0,
         "token rows must be a multiple of eight"
     );
+    // The row loop is `while j0 + COLS <= rep.rows`, so a matrix whose output rows are not a
+    // multiple of sixteen left its last rows unwritten and returned zeros without a word.
+    assert_eq!(
+        rep.rows % COLS,
+        0,
+        "output rows must be a multiple of sixteen, got {}",
+        rep.rows
+    );
     // Row tiles outside, token blocks inside: the weights of one row tile are read once and used
     // for every block of tokens. With the loops the other way round the whole matrix was walked
     // again for each block of eight tokens.
@@ -365,6 +373,45 @@ mod tests {
 
     /// The tile must agree with the four wide kernel on the same quantised inputs. Not bit for bit,
     /// because the scale lands once per 32 values here and once per 256 there.
+    /// The row loop used to be `while j0 + COLS <= rep.rows` with no word about the remainder:
+    /// 24 output rows returned rows 16..24 as the zeros the buffer started with. It refuses now.
+    ///
+    /// Not `#[should_panic]`: the kernel needs AVX-512 and this test has to skip cleanly on a
+    /// machine that has none, which a should_panic test cannot do (it would report a missing
+    /// panic as the failure).
+    #[test]
+    fn a_row_count_the_tile_cannot_cover_panics() {
+        if !need_avx512() {
+            return;
+        }
+        let (rows, cols) = (24usize, 512usize);
+        let vals: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * 0.001).sin()).collect();
+        let rep = Repacked::from_f32(&vals, rows, cols);
+        let acts: Vec<_> = (0..8)
+            .map(|t| {
+                let a: Vec<f32> = (0..cols)
+                    .map(|i| (i as f32 * 0.01 + t as f32).cos())
+                    .collect();
+                crate::q4k_v2::requantize(&crate::quant::quantize(&a))
+            })
+            .collect();
+        let views: Vec<ActView> = acts.iter().map(|a| a.view()).collect();
+        let mut out = vec![0f32; 8 * rows];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            matmul(&rep, &views, out.as_mut_ptr(), rows)
+        }));
+        let payload = caught.err().expect("24 output rows must be refused");
+        let text = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(
+            text.contains("multiple of sixteen"),
+            "unexpected panic message: {text}"
+        );
+    }
+
     #[test]
     fn tile_matches_four_wide() {
         if !(std::is_x86_feature_detected!("avx512vnni")
@@ -442,6 +489,14 @@ pub unsafe fn matmul_cols(
         acts.len() % ROWS,
         0,
         "token rows must be a multiple of eight"
+    );
+    // The row loop is `while j0 + COLS <= rep.rows`, so a matrix whose output rows are not a
+    // multiple of sixteen left its last rows unwritten and returned zeros without a word.
+    assert_eq!(
+        rep.rows % COLS,
+        0,
+        "output rows must be a multiple of sixteen, got {}",
+        rep.rows
     );
     let mut i0 = 0;
     while i0 < acts.len() {
