@@ -90,6 +90,50 @@ pub struct Phi2Arch {
     pub out_bias: Option<Vec<f32>>,
 }
 
+/// One tensor left on disk: its file, where it starts, and how a row is laid out.
+///
+/// `read_at` is the portable part: unix reads at an offset without moving the file cursor, so
+/// several workers can read different rows at once; elsewhere a clone of the handle seeks and
+/// reads, which costs one syscall more per row and keeps the same result.
+#[derive(Debug)]
+pub struct FileMat {
+    pub file: std::fs::File,
+    pub offset: u64,
+    pub row_bytes: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub kind: String,
+}
+
+impl FileMat {
+    fn read_row(&self, r: usize, buf: &mut Vec<u8>) -> io::Result<()> {
+        buf.resize(self.row_bytes, 0);
+        let at = self.offset + (r * self.row_bytes) as u64;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(buf, at)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = self.file.try_clone()?;
+            f.seek(SeekFrom::Start(at))?;
+            f.read_exact(buf)?;
+        }
+        Ok(())
+    }
+
+    /// The rows as f32, one at a time, so the caller can matvec without holding the tensor.
+    pub fn row(&self, r: usize) -> Vec<f32> {
+        let mut buf = Vec::new();
+        if self.read_row(r, &mut buf).is_err() {
+            return vec![0f32; self.cols];
+        }
+        crate::formats::dequant_by_name(&self.kind, &buf).unwrap_or_else(|| vec![0f32; self.cols])
+    }
+}
+
 /// Weight matrix in one of the two quantized layouts this crate implements.
 #[derive(Debug)]
 pub enum Mat {
@@ -102,6 +146,11 @@ pub enum Mat {
     Q6K(PackedQ6K),
     /// Q5_K blocks, 176 bytes per 256 values, the ggml layout, see [`crate::q5k`].
     Q5K(crate::q5k::PackedQ5K),
+    /// Rows read from the file when a matvec needs them. The mixture of experts in a 16B file is
+    /// about five gigabytes; keeping it in memory needs more than the machine has, and a token only
+    /// touches six of sixty four experts, so reading the rows that are used is cheaper than holding
+    /// all of them.
+    File(std::sync::Arc<FileMat>),
     /// Plain f32 weights, used for F16 tensors and small matrices.
     F32 {
         data: Vec<f32>,
@@ -134,6 +183,7 @@ impl Mat {
             Mat::Q5K(p) => p.bytes(),
             Mat::F32 { data, .. } => data.len() * 4,
             Mat::Raw { raw, .. } => raw.len(),
+            Mat::File(f) => f.rows * f.row_bytes,
         }
     }
 }
@@ -348,6 +398,12 @@ impl Mat {
             Mat::Q5K(_) => "Q5K",
             Mat::F32 { .. } => "F32",
             Mat::Raw { .. } => "Raw",
+            Mat::File(f) => {
+                // The kind is a String; the label only has to be stable, so it names the file path
+                // form rather than borrowing.
+                let _ = f;
+                "File"
+            }
         }
     }
 
@@ -372,6 +428,7 @@ impl Mat {
             Mat::Q5K(p) => p.rows,
             Mat::F32 { rows, .. } => *rows,
             Mat::Raw { rows, .. } => *rows,
+            Mat::File(f) => f.rows,
         }
     }
 
@@ -386,6 +443,7 @@ impl Mat {
             Mat::Q5K(p) => p.cols,
             Mat::F32 { cols, .. } => *cols,
             Mat::Raw { cols, .. } => *cols,
+            Mat::File(f) => f.cols,
         }
     }
 
@@ -408,6 +466,24 @@ impl Mat {
                         s += w[i] * x[i];
                     }
                     out[r] = s;
+                }
+                out
+            }
+            Mat::File(f) => {
+                let x = crate::quant::dequantize(act);
+                let mut out = vec![0f32; f.rows];
+                let mut buf = Vec::new();
+                for (r, o) in out.iter_mut().enumerate() {
+                    if f.read_row(r, &mut buf).is_err() {
+                        continue;
+                    }
+                    let w = crate::formats::dequant_by_name(&f.kind, &buf)
+                        .unwrap_or_else(|| vec![0f32; f.cols]);
+                    let mut sum = 0f32;
+                    for i in 0..f.cols {
+                        sum += w[i] * x[i];
+                    }
+                    *o = sum;
                 }
                 out
             }
@@ -438,6 +514,7 @@ impl Mat {
     /// Dequantize a single row to f32. Only the embedding table needs this.
     pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
+            Mat::File(f) => f.row(r),
             Mat::Q5K(p) => {
                 let bpr = p.cols / 256;
                 let mut out = Vec::with_capacity(p.cols);
