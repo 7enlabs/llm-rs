@@ -736,7 +736,9 @@ fn rope_apply(
             let ramp = 1.0 - y.clamp(0.0, 1.0);
             let mix = ramp * ext;
             theta = theta_interp * (1.0 - mix) + theta_extrap * mix;
-            scale = attn * (1.0 + 0.1 * (1.0 / freq_scale).ln());
+            // `attn` already carries 1 + 0.1*ln(1/freq_scale); ggml multiplies that factor in once,
+            // and applying it twice made the attention 1.37 times sharper than the reference, which
+            // squeezes the average towards one position and shrinks every logit.
         }
         let (s, cth) = theta.sin_cos();
         let (a, b) = (v[i], v[i + half]);
