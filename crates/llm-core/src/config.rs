@@ -75,6 +75,9 @@ pub struct Config {
     pub mem: bool,
     /// `LLM_RS_DUMP_LOGITS`: write the logits of every step to this file.
     pub dump_logits: Option<&'static str>,
+    /// `LLM_RS_DUMP_XN`: write the final normed hidden state (llama.cpp's `result_norm`) of the
+    /// sixth token to this file, for an element by element comparison between the two engines.
+    pub dump_xn: Option<&'static str>,
     /// `LLM_RS_KINDS_VERBOSE`: per tensor detail in the kinds report.
     pub kinds_verbose: bool,
     /// `LLM_RS_ATTN_POOL`: threads that share one chunk's attention. Unset means one per gemm
@@ -131,6 +134,9 @@ fn read() -> Config {
         mem: std::env::var("LLM_RS_MEM").is_ok(),
         // Leaked once, at startup: Config is Copy and this is the only string it carries.
         dump_logits: std::env::var("LLM_RS_DUMP_LOGITS")
+            .ok()
+            .map(|s| &*Box::leak(s.into_boxed_str())),
+        dump_xn: std::env::var("LLM_RS_DUMP_XN")
             .ok()
             .map(|s| &*Box::leak(s.into_boxed_str())),
         kinds_verbose: std::env::var("LLM_RS_KINDS_VERBOSE").is_ok(),
