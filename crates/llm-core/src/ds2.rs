@@ -185,9 +185,20 @@ impl Ds2 {
             },
             eps: f32kv(g, &p("attention.layer_norm_rms_epsilon"), 1e-6),
             rope_base: f32kv(g, &p("rope.freq_base"), 10_000.0),
-            yarn: yarn_from(g, &p("rope.scaling.")),
+            // LLM_RS_NO_YARN=1 reads the file as if it declared no scaling, which is how the
+            // reference behaves when it does not pick the type up.
+            yarn: if crate::config::get().ds2_no_yarn {
+                None
+            } else {
+                yarn_from(g, &p("rope.scaling."))
+            },
             expert_scale: f32kv(g, &p("expert_weights_scale"), 1.0),
-            expert_norm: boolkv(g, &p("expert_weights_norm"), false),
+            // DeepSeek-V2 normalises the top-k weights (norm_topk_prob in the reference config) and
+            // the file does not always carry the key; without it the mixture comes out small and
+            // every logit sits about a third below the reference.
+            expert_norm: crate::config::get()
+                .ds2_expert_norm
+                .unwrap_or_else(|| boolkv(g, &p("expert_weights_norm"), true)),
             gating_sigmoid: matches!(g.kv.get(&p("expert_gating_func")), Some(Value::Str(s)) if s == "sigmoid"),
         };
         if cfg.n_embd == 0 || cfg.n_head == 0 || cfg.key_len == 0 {

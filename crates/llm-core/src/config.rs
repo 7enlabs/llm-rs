@@ -14,6 +14,12 @@ pub struct Config {
     pub threads: Option<usize>,
     /// `LLM_RS_FORCE_RAW`: take the slow dequantising path, for debugging.
     pub force_raw: bool,
+    /// `LLM_RS_NO_YARN=1`: read a file as if it declared no rope scaling, for A/B runs against a
+    /// reference that does not pick the scaling up.
+    pub ds2_no_yarn: bool,
+    /// `LLM_RS_EXPERT_NORM=0|1` forces the expert weight normalisation on or off. `None` lets the
+    /// file decide, which is the normal case.
+    pub ds2_expert_norm: Option<bool>,
     /// `LLM_RS_EXPERT_STREAM=0` disables reading the mixture of experts from the file on demand.
     ///
     /// The 16B DeepSeek file keeps about 5 GB of experts; holding them in memory needs more RAM
@@ -75,6 +81,12 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok()),
         force_raw: std::env::var("LLM_RS_FORCE_RAW").ok().as_deref() == Some("1"),
+        ds2_no_yarn: std::env::var("LLM_RS_NO_YARN").ok().as_deref() == Some("1"),
+        ds2_expert_norm: match std::env::var("LLM_RS_EXPERT_NORM").ok().as_deref() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        },
         expert_stream: std::env::var("LLM_RS_EXPERT_STREAM").ok().as_deref() != Some("0"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
         pin: std::env::var("LLM_RS_NO_PIN").is_err(),
