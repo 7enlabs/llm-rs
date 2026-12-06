@@ -23,6 +23,9 @@ pub struct Config {
     /// `LLM_RS_ATTN_STATS=1`: print the attention score spread, which says whether the softmax has
     /// already collapsed onto one key.
     pub attn_stats: bool,
+    /// `LLM_RS_ATTN_DUMP=1`: write the first head of block 0 for a two token prompt to
+    /// `attn-dump.txt`, so the attention can be recomputed outside the engine.
+    pub attn_dump: bool,
     /// `LLM_RS_NO_YARN=1`: read a file as if it declared no rope scaling, for A/B runs against a
     /// reference that does not pick the scaling up.
     pub ds2_no_yarn: bool,
@@ -95,6 +98,7 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok()),
         attn_stats: std::env::var("LLM_RS_ATTN_STATS").ok().as_deref() == Some("1"),
+        attn_dump: std::env::var("LLM_RS_ATTN_DUMP").ok().as_deref() == Some("1"),
         ds2_no_yarn: std::env::var("LLM_RS_NO_YARN").ok().as_deref() == Some("1"),
         ds2_expert_norm: match std::env::var("LLM_RS_EXPERT_NORM").ok().as_deref() {
             Some("1") => Some(true),

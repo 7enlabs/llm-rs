@@ -512,6 +512,52 @@ impl Ds2 {
                         let hi = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                         eprintln!("attn pos={pos} scores lo={lo:.4} hi={hi:.4}");
                     }
+                    if li == 0 && hh == 0 && pos + 1 == 2 {
+                        if crate::config::get().attn_dump {
+                            // One head, two positions: enough to recompute the mix from the
+                            // outside and see whether the arithmetic or the inputs are wrong.
+                            let mut out = String::new();
+                            out.push_str(&format!("kq {}\n", kq));
+                            for j in 0..=pos {
+                                let ko = (j * c.n_head + 0) * c.key_len;
+                                let vj = (j * c.n_head + 0) * c.value_len;
+                                out.push_str(&format!(
+                                    "k{j} {}\n",
+                                    keys[ko..ko + c.key_len]
+                                        .iter()
+                                        .map(|v| v.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                ));
+                                out.push_str(&format!(
+                                    "v{j} {}\n",
+                                    vals[vj..vj + c.value_len]
+                                        .iter()
+                                        .map(|v| v.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                ));
+                            }
+                            out.push_str(&format!(
+                                "q {}\n",
+                                q[..c.key_len]
+                                    .iter()
+                                    .map(|v| v.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
+                            out.push_str(&format!(
+                                "w {}\n",
+                                scores
+                                    .iter()
+                                    .take(pos + 1)
+                                    .map(|v| v.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
+                            let _ = std::fs::write("attn-dump.txt", out);
+                        }
+                    }
                     let vo = hh * c.value_len;
                     attn[vo..vo + c.value_len].fill(0.0);
                     for (j, &sj) in scores.iter().enumerate().take(pos + 1) {
