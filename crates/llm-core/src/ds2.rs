@@ -496,6 +496,13 @@ impl Ds2 {
                 for hh in 0..c.n_head {
                     let qo = hh * c.key_len;
                     let mut sum = 0f32;
+                    // The saturation check asks whether the raw scores are tens apart. The softmax
+                    // below overwrites `scores` in place, so the two magnitudes have to be kept here,
+                    // where the score is already in a register.
+                    let stats =
+                        crate::config::get().attn_stats && li == 0 && hh == 0 && pos + 1 == 6;
+                    let mut lo = f32::INFINITY;
+                    let mut hi = f32::NEG_INFINITY;
                     let mut krow = vec![0f32; c.key_len];
                     for (j, sc) in scores.iter_mut().enumerate().take(pos + 1) {
                         let ko = (j * c.n_head + hh) * c.key_len;
@@ -504,6 +511,10 @@ impl Ds2 {
                         }
                         let s = crate::model::dot_f32(&q[qo..qo + c.key_len], &krow) * kq;
                         *sc = s;
+                        if stats {
+                            lo = lo.min(s);
+                            hi = hi.max(s);
+                        }
                         if s > sum {
                             sum = s;
                         }
@@ -514,12 +525,18 @@ impl Ds2 {
                         *s = e;
                         denom += e;
                     }
-                    if crate::config::get().attn_stats && li == 0 && hh == 0 && pos + 1 == 6 {
-                        // Saturation check: if these scores are tens apart the softmax has already
-                        // picked one key, and no weight side hypothesis can explain a logit gap.
-                        let lo = scores.iter().cloned().fold(f32::INFINITY, f32::min);
-                        let hi = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        eprintln!("attn pos={pos} scores lo={lo:.4} hi={hi:.4}");
+                    if stats {
+                        // `scores` holds exp(score - max) now: the largest is exactly 1.0 and the
+                        // rest are weights in (0, 1], which is what this block printed while calling
+                        // them scores. A spread of weights can never read "tens apart", so the check
+                        // could not fail. Print the raw pair, and the first and last weight next to
+                        // it so the normalisation stays visible.
+                        eprintln!(
+                            "attn pos={pos} raw scores lo={lo:.4} hi={hi:.4} spread={:.4} w_first={:.6} w_last={:.6}",
+                            hi - lo,
+                            scores[0] / denom,
+                            scores[pos] / denom
+                        );
                     }
                     let vo = hh * c.value_len;
                     attn[vo..vo + c.value_len].fill(0.0);
