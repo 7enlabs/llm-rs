@@ -6,6 +6,14 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Q5_K, vectorised
+- The Q5_K row path sums in integers, 32 values at a time: `sum(q * a)` and `sum(a)` per group,
+  then `d * s` and `dmin * m` applied once per group. Same expression as the scalar path, with the
+  two rounding steps moved from every value to every group, and the result is identical to the
+  last digit (`6342 18.680935` on both).
+- Phi-2 Q4_K_M on four cores: **5.9 -> 17.8 tok/s** (single thread 1.8 -> 7.4), which is 16x the
+  1.1 tok/s the file gave while its fused qkv ran on the raw path.
+
 ### Q5_K
 - Q5_K now has the layout a `.gguf` actually stores: 176 bytes per 256 values, two f16 terms
   (`d` and `dmin`), twelve bytes of packed six bit scales and mins, 32 bytes of fifth bits, 128

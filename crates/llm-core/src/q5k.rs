@@ -275,6 +275,23 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ5K {
 /// `w` must point at `bpr * BLOCK_BYTES` readable bytes, `aq` at `bpr * 256` values and `ad` at
 /// `bpr` scales, all alive for the call.
 pub unsafe fn row_ptr(w: *const u8, aq: *const i8, ad: *const f32, bpr: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the caller promises the pointers cover `bpr` blocks and their activations.
+            return unsafe { row_avx2(w, aq, ad, bpr) };
+        }
+    }
+    // SAFETY: same promise as above.
+    unsafe { row_scalar(w, aq, ad, bpr) }
+}
+
+/// One row, one block at a time, in plain arithmetic. This is the reference the vector path is
+/// checked against, and the path every CPU without AVX2 takes.
+///
+/// # Safety
+/// Same promise as [`row_ptr`].
+pub unsafe fn row_scalar(w: *const u8, aq: *const i8, ad: *const f32, bpr: usize) -> f32 {
     let mut sum = 0f32;
     for b in 0..bpr {
         let blk = unsafe { std::slice::from_raw_parts(w.add(b * BLOCK_BYTES), BLOCK_BYTES) };
@@ -299,6 +316,88 @@ pub unsafe fn row_ptr(w: *const u8, aq: *const i8, ad: *const f32, bpr: usize) -
                 let bits = if qh[l] & u2 != 0 { 16u8 } else { 0 };
                 acc += (d2 * ((q[l] >> 4) + bits) as f32 - m2) * act[j * 64 + 32 + l] as f32;
             }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+        sum += acc * da;
+    }
+    sum
+}
+
+/// One row against quantised activations, 32 values at a time.
+///
+/// The trick that makes this fast is doing the sum in integers: `sum(q * a)` and `sum(a)` per
+/// group of 32, then applying `d * s` and `dmin * m` once per group. That is the same expression
+/// the scalar path evaluates element by element, with the two rounding steps moved to the group.
+///
+/// # Safety
+/// Same promise as [`row_ptr`], and the CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn row_avx2(w: *const u8, aq: *const i8, ad: *const f32, bpr: usize) -> f32 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    unsafe fn hsum(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256(v, 1);
+        let lo = _mm256_castsi256_si128(v);
+        let s = _mm_add_epi32(lo, hi);
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+        _mm_cvtsi128_si32(s)
+    }
+
+    #[inline]
+    unsafe fn group(code: __m256i, act: __m256i, ones: __m256i, ones16: __m256i) -> (i32, i32) {
+        // code is 0..31 unsigned, act is signed: maddubs pairs them into i16 without overflowing
+        // (31 * 127 = 3937, and two of those still fit).
+        let pairs = _mm256_maddubs_epi16(code, act);
+        let qa = hsum(_mm256_madd_epi16(pairs, ones16));
+        let pa = _mm256_maddubs_epi16(ones, act);
+        let a = hsum(_mm256_madd_epi16(pa, ones16));
+        (qa, a)
+    }
+
+    let ones = _mm256_set1_epi8(1);
+    let ones16 = _mm256_set1_epi16(1);
+    let nib = _mm256_set1_epi8(0x0f);
+    let sixteen = _mm256_set1_epi8(16);
+    let zero = _mm256_setzero_si256();
+    let mut sum = 0f32;
+
+    for b in 0..bpr {
+        let blk = unsafe { std::slice::from_raw_parts(w.add(b * BLOCK_BYTES), BLOCK_BYTES) };
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let (sc, mn) = unpack_scales(&blk[4..16]);
+        let qh = blk[16..48].as_ptr();
+        let qs = blk[48..176].as_ptr();
+        let act = unsafe { aq.add(b * QK_K) };
+        let da = unsafe { *ad.add(b) };
+        let (mut u1, mut u2) = (1u8, 2u8);
+        let mut acc = 0f32;
+
+        for j in 0..4 {
+            let codes = unsafe { _mm256_loadu_si256(qs.add(j * 32) as *const __m256i) };
+            let lo = _mm256_and_si256(codes, nib);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(codes, 4), nib);
+            let bits = unsafe { _mm256_loadu_si256(qh as *const __m256i) };
+
+            // 16 where the fifth bit is set, 0 where it is not.
+            let mask1 = _mm256_andnot_si256(
+                _mm256_cmpeq_epi8(_mm256_and_si256(bits, _mm256_set1_epi8(u1 as i8)), zero),
+                sixteen,
+            );
+            let mask2 = _mm256_andnot_si256(
+                _mm256_cmpeq_epi8(_mm256_and_si256(bits, _mm256_set1_epi8(u2 as i8)), zero),
+                sixteen,
+            );
+            let a1 = unsafe { _mm256_loadu_si256(act.add(j * 64) as *const __m256i) };
+            let a2 = unsafe { _mm256_loadu_si256(act.add(j * 64 + 32) as *const __m256i) };
+            let (q1, s1) = unsafe { group(_mm256_or_si256(lo, mask1), a1, ones, ones16) };
+            let (q2, s2) = unsafe { group(_mm256_or_si256(hi, mask2), a2, ones, ones16) };
+            acc += d * sc[j * 2] as f32 * q1 as f32 - dmin * mn[j * 2] as f32 * s1 as f32;
+            acc += d * sc[j * 2 + 1] as f32 * q2 as f32 - dmin * mn[j * 2 + 1] as f32 * s2 as f32;
             u1 <<= 2;
             u2 <<= 2;
         }
@@ -428,6 +527,47 @@ mod tests {
             let back = f16_to_f32(f32_to_f16(x));
             let rel = (back - x).abs() / x.abs().max(1e-6);
             assert!(rel < 1e-3, "x {x} back {back} rel {rel}");
+        }
+    }
+
+    /// The vector path is the one every Phi-2 token takes. It has to agree with the scalar
+    /// reference, which is the one the layout tests pin to `formats`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_vector_row_agrees_with_the_scalar_one() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let rows = 6usize;
+        let mut weights = Vec::new();
+        for r in 0..rows {
+            weights.extend(ramp(0.2 + r as f32 * 0.3, r as f32));
+        }
+        let w = pack_f32(&weights, rows, 256);
+        let act = crate::q4k_v2::quantize_k(&ramp(1.3, 0.4));
+        let bpr = w.blocks_per_row();
+        for r in 0..rows {
+            let slow = unsafe {
+                row_scalar(
+                    w.blocks.as_ptr().add(r * bpr * BLOCK_BYTES),
+                    act.q.as_ptr(),
+                    act.d.as_ptr(),
+                    bpr,
+                )
+            };
+            let fast = unsafe {
+                row_avx2(
+                    w.blocks.as_ptr().add(r * bpr * BLOCK_BYTES),
+                    act.q.as_ptr(),
+                    act.d.as_ptr(),
+                    bpr,
+                )
+            };
+            let tol = slow.abs().max(1.0) * 1e-5;
+            assert!(
+                (slow - fast).abs() <= tol,
+                "row {r}: scalar {slow}, vector {fast}"
+            );
         }
     }
 
