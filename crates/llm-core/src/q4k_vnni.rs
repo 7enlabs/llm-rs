@@ -273,7 +273,6 @@ mod tests {
         assert!(worst < 1e-3, "worst relative difference: {worst:e}");
     }
 
-    #[test]
     /// Pins the order of sub blocks inside one 256 byte super block of requantised activations.
     /// Readers and writers must agree on this and every other test goes through both of them, so
     /// a mismatch would show up as one big wrong number per row rather than a clean failure.
@@ -305,6 +304,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn requantize_keeps_block_sums() {
         let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.021).sin()).collect();
         let act = quantize(&x);
