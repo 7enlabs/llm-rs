@@ -31,7 +31,7 @@ pub fn rope_is_interleaved(arch: &str) -> bool {
 /// optional, and a wrong guess produces fluent text that is simply not the model. Refuse it by name
 /// instead; adding one entry is a one line change once it has been measured.
 pub fn supported_arch(arch: &str) -> bool {
-    matches!(arch, "qwen3" | "qwen2" | "llama" | "mistral")
+    matches!(arch, "qwen3" | "qwen2" | "llama" | "mistral" | "phi2")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +51,27 @@ pub struct Config {
     pub rope_interleaved: bool,
     pub vocab: usize,
     pub ctx: usize,
+}
+
+/// The parts of a Phi-2 block that the Llama block does not have: a bias on every normalisation
+/// and on every projection, and a sequential FFN that reads the same normalised tensor the
+/// attention saw. Kept beside [`Layer`] rather than inside it so the Llama/Qwen path keeps its
+/// shape and its tests.
+#[derive(Debug)]
+pub struct Phi2Layer {
+    pub attn_norm_b: Vec<f32>,
+    pub wo_bias: Vec<f32>,
+    pub up_bias: Vec<f32>,
+    pub down_bias: Vec<f32>,
+}
+
+#[derive(Debug)]
+pub struct Phi2Arch {
+    /// Phi-2 rotates only the first `n_rot` values of each head (32 of 80), the rest stay put.
+    pub n_rot: usize,
+    pub layers: Vec<Phi2Layer>,
+    pub out_norm_b: Vec<f32>,
+    pub out_bias: Option<Vec<f32>>,
 }
 
 /// Weight matrix in one of the two quantized layouts this crate implements.
@@ -576,6 +597,8 @@ pub struct Model {
     pub output: Option<Mat>,
     pub layers: Vec<Layer>,
     pub out_norm: Vec<f32>,
+    /// Present only for a Phi-2 file; its presence is also the forward dispatch.
+    pub phi2: Option<Phi2Arch>,
 }
 
 #[inline]
@@ -586,6 +609,37 @@ pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     }
     let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
     x.iter().zip(w).map(|(a, b)| a * scale * b).collect()
+}
+
+/// Phi-2's normalisation: mean and variance over the row, then a scale, a shift, and a bias.
+pub fn layernorm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let scale = 1.0 / (var + eps).sqrt();
+    x.iter()
+        .enumerate()
+        .map(|(i, v)| (v - mean) * scale * w[i] + b[i])
+        .collect()
+}
+
+/// The tanh form of GELU, which is the one ggml evaluates.
+pub fn gelu(x: f32) -> f32 {
+    let c = (2.0f32 / std::f32::consts::PI).sqrt();
+    0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+/// Rotate the first `n_rot` values of a head, leaving the rest untouched. Phi-2 sets `n_rot` to 32
+/// of its 80 per head values; a full-head rotation would turn the last 48 values into noise.
+pub fn rope_partial(v: &mut [f32], pos: usize, base: f32, n_rot: usize) {
+    let half = n_rot / 2;
+    for i in 0..half {
+        let theta = pos as f32 / base.powf(2.0 * i as f32 / n_rot as f32);
+        let (s, c) = theta.sin_cos();
+        let (a, b) = (v[i], v[i + half]);
+        v[i] = a * c - b * s;
+        v[i + half] = a * s + b * c;
+    }
 }
 
 /// Dot product of two f32 slices, vectorised. Attention spends most of its time here:
@@ -1490,6 +1544,65 @@ impl St {
     }
 }
 
+/// Build a [`Mat`] from the raw bytes of one tensor, choosing the same layout the loader would
+/// have chosen. Used for the rows of a fused matrix that has to be split before packing.
+fn mat_from_raw(
+    kind: &str,
+    raw: Vec<u8>,
+    rows: usize,
+    cols: usize,
+    force_raw: bool,
+) -> io::Result<Mat> {
+    Ok(match (kind, force_raw) {
+        ("Q4_K", false) if crate::config::get().q4k_v2 => {
+            Mat::Q4KV2(crate::q4k_v2::pack(&raw, rows, cols))
+        }
+        ("Q4_K", false) => Mat::Q4K(pack_q4_k(&raw, rows, cols)),
+        // Q5_K has no kernel here: the prototype in `q5k` stores 174 byte blocks without the
+        // second scale a `.gguf` carries, so its bytes cannot be taken across. The rows stay raw
+        // and are dequantised per pass, which is exact and about seven times slower than the
+        // Q4_K path. Phi-2 Q4_K_M puts its fused qkv in this format.
+        ("Q5_K", _) => {
+            let bs = crate::formats::block_size("Q5_K").expect("Q5_K has a block size");
+            let bv = crate::formats::block_values("Q5_K");
+            Mat::Raw {
+                raw,
+                kind: "Q5_K".to_string(),
+                rows,
+                cols,
+                row_bytes: (cols / bv) * bs,
+            }
+        }
+        ("Q6_K", false) => Mat::Q6K(pack_q6_k(&raw, rows, cols)),
+        ("Q8_0", false) => Mat::Q8(pack_q8_0(&raw, rows, cols)),
+        ("F32", _) | ("F16", _) => {
+            let v = crate::formats::dequant_by_name(kind, &raw)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad float tensor"))?;
+            Mat::F32 {
+                data: v,
+                rows,
+                cols,
+            }
+        }
+        (other, _) => {
+            let bs = crate::formats::block_size(other).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported type {other}"),
+                )
+            })?;
+            let bv = crate::formats::block_values(other);
+            Mat::Raw {
+                raw,
+                kind: other.to_string(),
+                rows,
+                cols,
+                row_bytes: (cols / bv) * bs,
+            }
+        }
+    })
+}
+
 impl Model {
     pub fn load(path: &str, force_raw: bool) -> io::Result<Model> {
         let g = Gguf::open(path)?;
@@ -1530,8 +1643,8 @@ impl Model {
                 io::ErrorKind::Unsupported,
                 format!(
                     "architecture {arch:?} is not supported: this engine has measured qwen3, \
-                     qwen2 and llama against llama.cpp, and guessing the rope layout for another \
-                     family would produce text that is not the model"
+                     qwen2, llama, mistral and phi2 against llama.cpp, and guessing the block of \
+                     another family would produce text that is not the model"
                 ),
             ));
         }
@@ -1565,12 +1678,18 @@ impl Model {
             ctx: get_u(&p("context_length")).unwrap_or(4096) as usize,
         };
 
+        let is_phi2 = arch == "phi2";
         let mut mats: HashMap<String, Mat> = HashMap::new();
         let mut f32s: HashMap<String, Vec<f32>> = HashMap::new();
         // `force_raw` is passed in, not read here: a process wide flag read at load
         // time pins the path for every later caller in the same process, which makes
         // the two paths untestable in one test binary.
         for t in &g.tensors {
+            // Phi-2 ships one fused `attn_qkv` matrix. It is split by rows further down, where
+            // each part can go straight through the same packer as any other matrix.
+            if is_phi2 && t.name.ends_with("attn_qkv.weight") {
+                continue;
+            }
             let rows = t.rows() as usize;
             let cols = t.cols() as usize;
             let is_matrix = t.dims.len() >= 2;
@@ -1715,7 +1834,108 @@ impl Model {
         let output = mats.remove("output.weight");
         let out_norm = take(&mut f32s, "output_norm.weight")?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut phi2 = None;
+        if is_phi2 {
+            let mut pls = Vec::with_capacity(cfg.n_layer);
+            for i in 0..cfg.n_layer {
+                let b = |s: &str| format!("blk.{i}.{s}");
+                let name = b("attn_qkv.weight");
+                let t = g.tensor(&name).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}"))
+                })?;
+                let raw = g.read_tensor(path, &name)?;
+                let cols = t.cols() as usize;
+                let rows_total = t.rows() as usize;
+                if !rows_total.is_multiple_of(3) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{name} has {rows_total} rows, not a multiple of the three projections"
+                        ),
+                    ));
+                }
+                let part = rows_total / 3;
+                let bs = crate::formats::block_size(t.kind).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name}: type {}", t.kind),
+                    )
+                })?;
+                let bv = crate::formats::block_values(t.kind);
+                let rb = (cols / bv) * bs;
+                let split = |k: usize| -> io::Result<Mat> {
+                    let from = k * part * rb;
+                    mat_from_raw(
+                        t.kind,
+                        raw[from..from + part * rb].to_vec(),
+                        part,
+                        cols,
+                        force_raw,
+                    )
+                };
+                let (wq, wk, wv) = (split(0)?, split(1)?, split(2)?);
+                let (qbias, kbias, vbias) = match f32s.remove(&b("attn_qkv.bias")) {
+                    Some(v) if v.len() == 3 * part => (
+                        Some(v[..part].to_vec()),
+                        Some(v[part..2 * part].to_vec()),
+                        Some(v[2 * part..].to_vec()),
+                    ),
+                    Some(v) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{} has {} values, the projection has {}",
+                                b("attn_qkv.bias"),
+                                v.len(),
+                                3 * part
+                            ),
+                        ))
+                    }
+                    None => (None, None, None),
+                };
+                let attn_norm_b = take(&mut f32s, &b("attn_norm.bias"))?;
+                layers.push(Layer {
+                    attn_norm: take(&mut f32s, &b("attn_norm.weight"))?,
+                    wq,
+                    q_norm: None,
+                    wk,
+                    k_norm: None,
+                    wv,
+                    qbias,
+                    kbias,
+                    vbias,
+                    wo: take(&mut mats, &b("attn_output.weight"))?,
+                    // Phi-2 normalises once per layer and the FFN reads that same tensor.
+                    ffn_norm: Vec::new(),
+                    gate: Mat::F32 {
+                        data: Vec::new(),
+                        rows: 0,
+                        cols: 0,
+                    },
+                    up: take(&mut mats, &b("ffn_up.weight"))?,
+                    down: take(&mut mats, &b("ffn_down.weight"))?,
+                });
+                pls.push(Phi2Layer {
+                    attn_norm_b,
+                    wo_bias: take(&mut f32s, &b("attn_output.bias"))?,
+                    up_bias: take(&mut f32s, &b("ffn_up.bias"))?,
+                    down_bias: take(&mut f32s, &b("ffn_down.bias"))?,
+                });
+            }
+            phi2 = Some(Phi2Arch {
+                n_rot: match g.kv.get("phi2.rope.dimension_count") {
+                    Some(Value::U(v)) => *v as usize,
+                    _ => cfg.head_dim,
+                },
+                layers: pls,
+                out_norm_b: take(&mut f32s, "output_norm.bias")?,
+                out_bias: f32s.remove("output.bias"),
+            });
+        }
         for i in 0..cfg.n_layer {
+            if is_phi2 {
+                break;
+            }
             let b = |s: &str| format!("blk.{i}.{s}");
             layers.push(Layer {
                 attn_norm: take(&mut f32s, &b("attn_norm.weight"))?,
@@ -1761,6 +1981,7 @@ impl Model {
             output,
             layers,
             out_norm,
+            phi2,
         })
     }
 
@@ -1777,6 +1998,9 @@ impl Model {
         kv: &mut KvCache,
         pool: Option<&Pool>,
     ) -> Vec<f32> {
+        if let Some(pa) = &self.phi2 {
+            return self.forward_phi2(token, pos, kv, pool, pa);
+        }
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
@@ -2139,6 +2363,137 @@ impl Model {
         Ok(())
     }
 
+    /// Phi-2's block: LayerNorm with a bias, a fused qkv split at load, GELU in a sequential FFN,
+    /// and the FFN reading the same normalised tensor the attention saw.
+    fn forward_phi2(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        pa: &Phi2Arch,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let mut x = self.tok_embd.row(token as usize);
+        let mut attn = vec![0f32; c.n_head * c.head_dim];
+        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
+        let mm = |m: &Mat, a: &ActQ8| {
+            let timed = phase::enabled();
+            let t0 = std::time::Instant::now();
+            let out = match pool {
+                Some(p) => p.gemv_mat(m, a),
+                None => m.gemv(a),
+            };
+            if timed {
+                let ns = t0.elapsed().as_nanos();
+                phase::add(&phase::MATMUL, ns);
+                phase::BYTES.fetch_add(m.read_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+                phase::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match m {
+                    Mat::Q4K(_) | Mat::Q4KV2(_) => phase::add(&phase::Q4, ns),
+                    Mat::Q6K(_) | Mat::Q6KV2(_) => phase::add(&phase::Q6, ns),
+                    _ => phase::add(&phase::OTH, ns),
+                }
+            }
+            out
+        };
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let pl = &pa.layers[li];
+            // One normalisation per layer, shared by attention and the FFN.
+            let xn = layernorm(&x, &layer.attn_norm, &pl.attn_norm_b, c.eps);
+            let ha = quantize(&xn);
+            let mut q = mm(&layer.wq, &ha);
+            let mut k = mm(&layer.wk, &ha);
+            let mut v = mm(&layer.wv, &ha);
+            add_bias(&mut q, &layer.qbias);
+            add_bias(&mut k, &layer.kbias);
+            add_bias(&mut v, &layer.vbias);
+            for hh in 0..c.n_head {
+                let s = hh * c.head_dim;
+                rope_partial(&mut q[s..s + c.head_dim], pos, c.rope_base, pa.n_rot);
+            }
+            for hh in 0..c.n_head_kv {
+                let s = hh * c.head_dim;
+                rope_partial(&mut k[s..s + c.head_dim], pos, c.rope_base, pa.n_rot);
+            }
+
+            let base = li * kv.ctx * kv_dim + pos * kv_dim;
+            store_f16(&mut kv.k[base..base + kv_dim], &k);
+            store_f16(&mut kv.v[base..base + kv_dim], &v);
+            if li + 1 == self.layers.len() {
+                kv.len = pos + 1;
+            }
+
+            let group = c.n_head / c.n_head_kv;
+            attn.iter_mut().for_each(|v| *v = 0.0);
+            if scores.len() < pos + 1 {
+                scores.resize(pos + 1, 0.0);
+            }
+            let inv = 1.0 / (c.head_dim as f32).sqrt();
+            let hd = c.head_dim;
+            for hh in 0..c.n_head {
+                let kvh = hh / group;
+                let qh = &q[hh * hd..(hh + 1) * hd];
+                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                let mut t = 0;
+                while t + 8 <= pos + 1 {
+                    let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
+                    scores[t..t + 8].copy_from_slice(&s);
+                    t += 8;
+                }
+                while t <= pos {
+                    let kb = layer_base + t * kv_dim;
+                    scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
+                    t += 1;
+                }
+                for v in scores[..pos + 1].iter_mut() {
+                    *v *= inv;
+                }
+                softmax_inplace(&mut scores[..pos + 1]);
+                let out = &mut attn[hh * hd..(hh + 1) * hd];
+                let mut t = 0;
+                while t + 8 <= pos + 1 {
+                    let mut w = [0f32; 8];
+                    for (k, wt) in w.iter_mut().enumerate() {
+                        *wt = scores[t + k];
+                    }
+                    axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                    t += 8;
+                }
+                while t <= pos {
+                    let vb = layer_base + t * kv_dim;
+                    axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
+                    t += 1;
+                }
+            }
+
+            let ao = mm(&layer.wo, &quantize(&attn));
+            for ((xi, a), b) in x.iter_mut().zip(&ao).zip(&pl.wo_bias) {
+                *xi += a + b;
+            }
+
+            let mut up = mm(&layer.up, &ha);
+            for (u, b) in up.iter_mut().zip(&pl.up_bias) {
+                *u = gelu(*u + b);
+            }
+            let down = mm(&layer.down, &quantize(&up));
+            for ((xi, d), b) in x.iter_mut().zip(&down).zip(&pl.down_bias) {
+                *xi += d + b;
+            }
+        }
+
+        let xf = layernorm(&x, &self.out_norm, &pa.out_norm_b, c.eps);
+        let mut logits = mm(self.lm(), &quantize(&xf));
+        if let Some(b) = &pa.out_bias {
+            for (l, b) in logits.iter_mut().zip(b) {
+                *l += b;
+            }
+        }
+        logits
+    }
+
     pub fn prefill(
         &self,
         tokens: &[u32],
@@ -2147,6 +2502,15 @@ impl Model {
         batch: usize,
     ) -> Result<Vec<f32>, String> {
         let t_all = std::time::Instant::now();
+        if self.phi2.is_some() {
+            // The batched prefill paths are written for the Llama block. Phi-2 runs the same
+            // single token step per position: correct, and slow only on long prompts.
+            let mut logits = Vec::new();
+            for (pos, &t) in tokens.iter().enumerate() {
+                logits = self.forward_pooled(t, pos, kv, pool);
+            }
+            return Ok(logits);
+        }
         let done = self.prefill_inner(tokens, kv, pool, batch);
         if phase::enabled() {
             phase::add(&phase::PREFILL, t_all.elapsed().as_nanos());
@@ -2794,7 +3158,9 @@ mod tests {
         assert!(!rope_is_interleaved("qwen2"));
         assert!(!rope_is_interleaved("qwen3"));
 
-        for arch in ["qwen3", "qwen2", "llama", "mistral"] {
+        assert!(!rope_is_interleaved("phi2"));
+
+        for arch in ["qwen3", "qwen2", "llama", "mistral", "phi2"] {
             assert!(super::supported_arch(arch), "{arch}");
         }
         for arch in ["gemma", "phi3", "deepseek2", ""] {
@@ -2904,6 +3270,35 @@ mod tests {
     fn silu_matches_formula() {
         assert!((silu(0.0) - 0.0).abs() < 1e-6);
         assert!((silu(1.0) - 0.7310586).abs() < 1e-4);
+    }
+
+    #[test]
+    fn layernorm_subtracts_the_mean_and_adds_the_bias() {
+        let out = layernorm(&[1.0, 2.0, 3.0], &[1.0, 1.0, 1.0], &[0.5, -0.5, 0.0], 0.0);
+        let s = (2.0f32 / 3.0).sqrt().recip();
+        assert!((out[0] - (0.5 - s)).abs() < 1e-6, "{out:?}");
+        assert!((out[1] + 0.5).abs() < 1e-6, "{out:?}");
+        assert!((out[2] - s).abs() < 1e-6, "{out:?}");
+    }
+
+    #[test]
+    fn gelu_matches_the_tanh_form() {
+        assert_eq!(gelu(0.0), 0.0);
+        assert!((gelu(1.0) - 0.841_191_9).abs() < 1e-5);
+        assert!((gelu(-1.0) + 0.158_808_0_f32).abs() < 1e-5);
+    }
+
+    #[test]
+    fn partial_rope_rotates_only_the_head_prefix() {
+        let before = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let mut v = before.clone();
+        rope_partial(&mut v, 3, 10_000.0, 4);
+        assert_eq!(&v[4..], &before[4..], "values past n_rot must not move");
+        let mut want = before[..4].to_vec();
+        rope_style(&mut want, 3, 10_000.0, false);
+        for (a, b) in v[..4].iter().zip(&want) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
     }
 }
 
