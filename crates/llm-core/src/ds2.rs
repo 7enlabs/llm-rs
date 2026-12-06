@@ -406,7 +406,7 @@ impl Ds2 {
             // 0.1 here as well made the term a hundred times too small: the attention came out
             // cooler and every logit sat about seven points below the reference.
             let mscale = if c.yarn.is_some() {
-                attn_scale * (1.0 + yarn_log_mul(c) * (1.0 / freq_scale).ln())
+                attn_scale * (1.0 + yarn_log_mul(c) * freq_scale.ln().abs())
             } else {
                 1.0
             };
@@ -726,7 +726,16 @@ fn rope_params(c: &Ds2Config) -> (f32, f32, f32, [f32; 2]) {
         Some(y) => {
             let freq_scale = 1.0 / y.factor;
             let ext = 1.0;
-            let attn = 1.0 + 0.1 * (1.0 / freq_scale).ln();
+            // llama.cpp builds the rope magnitude as mscale(1)/mscale(all_dims) and then divides
+            // out the factor the rope kernel applies itself (llama-context.cpp, the comment that
+            // cites discussion 7416). Without the second step the cos and sin come out 1.72 times
+            // too large here, which is the whole of the gap this block had against the reference.
+            let factor = 1.0 / freq_scale;
+            let one = 0.1 * factor.ln() + 1.0;
+            // The converter stores the multiplier ten times smaller, and llama.cpp divides by 0.1
+            // when it loads the key, so the value the formula wants is ten times the stored one.
+            let all = 0.1 * (y.log_mul * 10.0) * factor.ln() + 1.0;
+            let attn = (one / all) / one;
             let corr_dim = |n_rot: f32| -> f32 {
                 let d = c.rope_dim as f32;
                 d * (y.orig_ctx as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
