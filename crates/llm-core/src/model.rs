@@ -1695,7 +1695,11 @@ impl Model {
             let d = crate::ds2::Ds2::load(&g, path, force_raw)?;
             return Ok(Model {
                 cfg,
-                tok_embd: Mat::F32 { data: Vec::new(), rows: 0, cols: 0 },
+                tok_embd: Mat::F32 {
+                    data: Vec::new(),
+                    rows: 0,
+                    cols: 0,
+                },
                 output: None,
                 layers: Vec::new(),
                 out_norm: Vec::new(),
@@ -3398,7 +3402,14 @@ mod tests {
         assert!(!rope_is_interleaved("phi2"));
 
         for arch in [
-            "qwen3", "qwen2", "llama", "mistral", "phi2", "gemma", "gemma2", "deepseek2",
+            "qwen3",
+            "qwen2",
+            "llama",
+            "mistral",
+            "phi2",
+            "gemma",
+            "gemma2",
+            "deepseek2",
         ] {
             assert!(super::supported_arch(arch), "{arch}");
         }

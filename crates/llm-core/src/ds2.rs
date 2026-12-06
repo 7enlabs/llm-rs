@@ -128,16 +128,13 @@ impl Ds2 {
         let n_layer = u32kv(g, &p("block_count"), 0) as usize;
         let n_embd = u32kv(g, &p("embedding_length"), 0) as usize;
         let n_head = u32kv(g, &p("attention.head_count"), 0) as usize;
-        let rope = u32kv(g, &p("rope.key_length_mla"), 0) as usize;
-        let _ = rope;
-        let rope_dim = u32kv(g, &p("rope.dimension_length"), 0) as usize;
-        let rope_dim = if rope_dim == 0 {
-            u64::from(match g_kv_dim(g) {
-                Some(v) => v,
-                None => 0,
-            }) as usize
-        } else {
-            rope_dim
+        let rope_dim = {
+            let declared = u32kv(g, &p("rope.dimension_count"), 0) as usize;
+            if declared > 0 {
+                declared
+            } else {
+                g_kv_dim(g).unwrap_or(0) as usize
+            }
         };
         // The key width is `attention.key_length` in current files and `key_length_mla` in older
         // MLA-flagged ones; the rope width is the one the rope block declares.
@@ -201,13 +198,9 @@ impl Ds2 {
         }
 
         let get = |name: &str, rows: usize, cols: usize| -> io::Result<Mat> {
-            let info = g
-                .tensors
-                .iter()
-                .find(|t| t.name == name)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}"))
-                })?;
+            let info = g.tensors.iter().find(|t| t.name == name).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}"))
+            })?;
             let raw = g.read_tensor(path, name)?;
             mat_from_raw(info.kind, raw, rows, cols, force_raw)
         };
@@ -223,12 +216,16 @@ impl Ds2 {
             let raw = g.read_tensor(path, name)?;
             Ok(match info.kind {
                 "F32" => raw
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .collect(),
                 "F16" => raw
-                    .chunks_exact(2)
-                    .map(|b| crate::dequant::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| crate::dequant::f16_to_f32(u16::from_le_bytes(*b)))
                     .collect(),
                 other => {
                     return Err(io::Error::new(
@@ -263,7 +260,11 @@ impl Ds2 {
                 cfg.n_head * (cfg.nope() + cfg.value_len),
                 cfg.kv_lora,
             )?;
-            let wo = get(&b("attn_output.weight"), cfg.n_embd, cfg.n_head * cfg.value_len)?;
+            let wo = get(
+                &b("attn_output.weight"),
+                cfg.n_embd,
+                cfg.n_head * cfg.value_len,
+            )?;
             let ffn_norm = vec1(&b("ffn_norm.weight"))?;
             let (dense, moe, shexp) = if il < cfg.dense_lead {
                 (
@@ -277,13 +278,42 @@ impl Ds2 {
                 )
             } else {
                 let router = get(&b("ffn_gate_inp.weight"), cfg.n_expert, cfg.n_embd)?;
-                let gate = experts(g, path, &b("ffn_gate_exps.weight"), cfg.n_ff_exp, cfg.n_embd, cfg.n_expert, force_raw)?;
-                let up = experts(g, path, &b("ffn_up_exps.weight"), cfg.n_ff_exp, cfg.n_embd, cfg.n_expert, force_raw)?;
-                let down = experts(g, path, &b("ffn_down_exps.weight"), cfg.n_embd, cfg.n_ff_exp, cfg.n_expert, force_raw)?;
+                let gate = experts(
+                    g,
+                    path,
+                    &b("ffn_gate_exps.weight"),
+                    cfg.n_ff_exp,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    force_raw,
+                )?;
+                let up = experts(
+                    g,
+                    path,
+                    &b("ffn_up_exps.weight"),
+                    cfg.n_ff_exp,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    force_raw,
+                )?;
+                let down = experts(
+                    g,
+                    path,
+                    &b("ffn_down_exps.weight"),
+                    cfg.n_embd,
+                    cfg.n_ff_exp,
+                    cfg.n_expert,
+                    force_raw,
+                )?;
                 let sh = cfg.n_ff_exp * cfg.n_expert_shared;
                 (
                     None,
-                    Some(Moe { router, gate, up, down }),
+                    Some(Moe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                    }),
                     Some(Dense {
                         gate: get(&b("ffn_gate_shexp.weight"), sh, cfg.n_embd)?,
                         up: get(&b("ffn_up_shexp.weight"), sh, cfg.n_embd)?,
@@ -381,7 +411,15 @@ impl Ds2 {
             // `nope`, because the leading values carry no position information.
             for hh in 0..c.n_head {
                 let o = hh * c.key_len + nope;
-                rope_apply(&mut q[o..o + c.rope_dim], pos, c, freq_scale, ext, attn_scale, corr);
+                rope_apply(
+                    &mut q[o..o + c.rope_dim],
+                    pos,
+                    c,
+                    freq_scale,
+                    ext,
+                    attn_scale,
+                    corr,
+                );
             }
 
             let kv = mv(&layer.wkv_b, &kv_cmpr);
@@ -414,10 +452,13 @@ impl Ds2 {
                 for hh in 0..c.n_head {
                     let qo = hh * c.key_len;
                     let mut sum = 0f32;
-                    for j in 0..=pos {
+                    for (j, sc) in scores.iter_mut().enumerate().take(pos + 1) {
                         let ko = (j * c.n_head + hh) * c.key_len;
-                        let s = crate::model::dot_f32(&q[qo..qo + c.key_len], &keys[ko..ko + c.key_len]) * kq;
-                        scores[j] = s;
+                        let s = crate::model::dot_f32(
+                            &q[qo..qo + c.key_len],
+                            &keys[ko..ko + c.key_len],
+                        ) * kq;
+                        *sc = s;
                         if s > sum {
                             sum = s;
                         }
@@ -430,8 +471,8 @@ impl Ds2 {
                     }
                     let vo = hh * c.value_len;
                     attn[vo..vo + c.value_len].fill(0.0);
-                    for j in 0..=pos {
-                        let w = scores[j] / denom;
+                    for (j, &sj) in scores.iter().enumerate().take(pos + 1) {
+                        let w = sj / denom;
                         let vj = (j * c.n_head + hh) * c.value_len;
                         for d in 0..c.value_len {
                             attn[vo + d] += w * vals[vj + d];
@@ -443,19 +484,26 @@ impl Ds2 {
 
             let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
             let hn = rmsnorm(&ffn_inp, &layer.ffn_norm, c.eps);
-            
+
             let mut out = vec![0f32; c.n_embd];
             if let Some(d) = &layer.dense {
                 let g = mv(&d.gate, &hn);
                 let u = mv(&d.up, &hn);
-                let act: Vec<f32> = g.iter().zip(&u).map(|(a, b)| crate::model::silu(*a) * b).collect();
+                let act: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(a, b)| crate::model::silu(*a) * b)
+                    .collect();
                 let dn = mv(&d.down, &act);
                 out.copy_from_slice(&dn);
             }
             if let Some(m) = &layer.moe {
                 let logits = mv(&m.router, &hn);
                 let mut probs = if c.gating_sigmoid {
-                    logits.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect::<Vec<f32>>()
+                    logits
+                        .iter()
+                        .map(|v| 1.0 / (1.0 + (-v).exp()))
+                        .collect::<Vec<f32>>()
                 } else {
                     let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
                     let ex: Vec<f32> = logits.iter().map(|v| (v - mx).exp()).collect();
@@ -463,7 +511,11 @@ impl Ds2 {
                     ex.iter().map(|v| v / s).collect()
                 };
                 let mut idx: Vec<usize> = (0..c.n_expert).collect();
-                idx.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+                idx.sort_by(|&a, &b| {
+                    probs[b]
+                        .partial_cmp(&probs[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
                 idx.truncate(c.n_expert_used);
                 let mut w: Vec<f32> = idx.iter().map(|&i| probs[i]).collect();
                 if c.expert_norm {
@@ -485,7 +537,11 @@ impl Ds2 {
                     }
                     let g = mv(&m.gate[e], &hn);
                     let u = mv(&m.up[e], &hn);
-                    let act: Vec<f32> = g.iter().zip(&u).map(|(a, b)| crate::model::silu(*a) * b).collect();
+                    let act: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(a, b)| crate::model::silu(*a) * b)
+                        .collect();
                     let dn = mv(&m.down[e], &act);
                     for i in 0..c.n_embd {
                         out[i] += w[n] * dn[i];
@@ -496,7 +552,11 @@ impl Ds2 {
             if let Some(d) = &layer.shexp {
                 let g = mv(&d.gate, &hn);
                 let u = mv(&d.up, &hn);
-                let act: Vec<f32> = g.iter().zip(&u).map(|(a, b)| crate::model::silu(*a) * b).collect();
+                let act: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(a, b)| crate::model::silu(*a) * b)
+                    .collect();
                 let dn = mv(&d.down, &act);
                 for i in 0..c.n_embd {
                     out[i] += dn[i];
@@ -525,11 +585,10 @@ fn experts(
     n_expert: usize,
     force_raw: bool,
 ) -> io::Result<Vec<Mat>> {
-    let info = g
-        .tensors
-        .iter()
-        .find(|t| t.name == name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}")))?;
+    let info =
+        g.tensors.iter().find(|t| t.name == name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}"))
+        })?;
     if info.dims.len() < 3 || info.dims[2] as usize != n_expert {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -540,7 +599,10 @@ fn experts(
     if raw.len() % n_expert != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{name}: {} bytes do not split into {n_expert} experts", raw.len()),
+            format!(
+                "{name}: {} bytes do not split into {n_expert} experts",
+                raw.len()
+            ),
         ));
     }
     let per = raw.len() / n_expert;
@@ -678,14 +740,23 @@ mod tests {
     fn yarn_moves_the_angle_and_plain_rope_does_not() {
         let plain = cfg();
         let mut y = cfg();
-        y.yarn = Some(Yarn { factor: 40.0, orig_ctx: 4096, log_mul: 0.0707 });
+        y.yarn = Some(Yarn {
+            factor: 40.0,
+            orig_ctx: 4096,
+            log_mul: 0.0707,
+        });
         let (fs, ext, at, corr) = rope_params(&plain);
         let mut a = vec![1.0f32; 4];
         rope_apply(&mut a, 5, &plain, fs, ext, at, corr);
         let (fs, ext, at, corr) = rope_params(&y);
         let mut b = vec![1.0f32; 4];
         rope_apply(&mut b, 5, &y, fs, ext, at, corr);
-        assert!((a[0] - b[0]).abs() > 1e-4, "yarn must change the angle: {} vs {}", a[0], b[0]);
+        assert!(
+            (a[0] - b[0]).abs() > 1e-4,
+            "yarn must change the angle: {} vs {}",
+            a[0],
+            b[0]
+        );
     }
 
     #[test]
