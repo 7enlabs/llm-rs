@@ -27,7 +27,7 @@ fn pool_group_matches_single_thread() {
     let cols = 256;
     for rows in [200usize, 1024, 5000] {
         let ws: Vec<_> = (0..3)
-            .map(|k| {
+            .map(|_| {
                 let w = weights(rows, cols);
                 pack_q8_0(&w, rows, cols)
             })
@@ -56,9 +56,8 @@ fn pool_group_matches_single_thread() {
 }
 
 /// Q6_K through the pool at projection size, against the single threaded kernel. The real
-/// matrices are the size of a vocabulary, not of a unit test.
-// Q6_K has no portable path yet: the pool asserts "x86 only job on a portable build", so this
-// comparison cannot run on the macOS arm64 runner.
+/// matrices are the size of a vocabulary, not of a unit test. Runs on every target: the pool
+/// takes `row_best` off x86 and `row_ptrs` on it.
 #[test]
 fn pool_matches_single_thread_q6k_v2() {
     use crate::dequant::Q6_K_SIZE;
@@ -79,7 +78,7 @@ fn pool_matches_single_thread_q6k_v2() {
         let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.05).cos()).collect();
         let act = quantize(&x);
         let wide = act.wide();
-        let one = crate::q6k_v2::gemv(&p, &wide);
+        let one = crate::q6k_v2::gemv(&p, wide);
         let pool = Pool::new(2);
         let two = pool.gemv_mat(&Mat::Q6KV2(p), &act);
         assert_eq!(one.len(), two.len());
@@ -100,7 +99,6 @@ fn pool_matches_single_thread_q6k_v2() {
 #[test]
 fn gemm_batch_matches_four_gemv_calls() {
     use crate::dequant::Q6_K_SIZE;
-    let nact_marker = ();
     for (rows, cols, workers, nact) in [
         (3072usize, 1024usize, 2usize, 4usize),
         (3072, 256, 3, 4),
@@ -108,7 +106,6 @@ fn gemm_batch_matches_four_gemv_calls() {
         (8192, 1024, 3, 2),
         (151936, 256, 3, 3),
     ] {
-        let nact: usize = nact;
         let bpr = cols / 256;
         let mut raw = Vec::with_capacity(rows * bpr * Q6_K_SIZE);
         for i in 0..rows * bpr {
@@ -149,7 +146,6 @@ fn gemm_batch_matches_four_gemv_calls() {
 
 // The four-activation kernel against the scalar reference. This one guards the arithmetic and stays
 // green whether or not the pool dispatches to it.
-#[cfg(target_arch = "x86_64")]
 // The Q4_K four-activation path was never compared against four `gemv` calls; only Q6 was.
 #[cfg(target_arch = "x86_64")]
 #[test]
@@ -169,7 +165,7 @@ fn gemm_batch_q4_matches_four_gemv_calls() {
         .collect();
     let one: Vec<Vec<f32>> = wides
         .iter()
-        .map(|a| pool_gemv(&pack, a, &w, rows, cols))
+        .map(|a| crate::q4k_v2::gemv(&pack, a))
         .collect();
     let pool = Pool::new(workers);
     let four = pool
@@ -185,17 +181,6 @@ fn gemm_batch_q4_matches_four_gemv_calls() {
             );
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn pool_gemv(
-    p: &crate::q4k_v2::PackedQ4KV2,
-    a: &crate::q4k_v2::ActQ8K,
-    _w: &[f32],
-    _rows: usize,
-    _cols: usize,
-) -> Vec<f32> {
-    crate::q4k_v2::gemv(p, a)
 }
 
 // Does `requantize` (per-32 scales to per-256) change the dot product more than the quantisation
