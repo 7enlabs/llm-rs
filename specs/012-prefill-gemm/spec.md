@@ -337,3 +337,13 @@ Paired difference: median -20 ms, mean -30 ms, 22 of 40 pairs faster. `mm_batch`
 The generated 48 tokens on this prompt are identical old against new. The logits are not: at the last dumped step max |difference| is 0.66 on a 19.5 logit, mean 0.118. The kernel is accurate to 1e-8, so this is the Q8 activation quantization downstream: `ActQ8` scales by `maxabs / 127`, and a one-ulp change in `maxabs` re-rounds all 3072 values of the token. Worth knowing before reading a diff like this as a kernel bug.
 
 Next lever visible in the same phase line: `q6k` runs at 6.7 GB/s against 12.5 GB/s for `q4k`, and `kvstore` is 10.5 ms with `rope` at 10.0 ms.
+
+## Update 2026-12-06: kvstore on F16C, and the caller chain stops being the wall
+
+`store_f16` converted one f32 at a time although `dot_f16` next to it already required F16C. Eight halves an instruction now, with the same signature and the scalar loop kept for machines without F16C. `kvstore` phase 10.2 ms -> 3.4 ms. The hardware rounds to nearest even and the scalar loop rounds ties away from zero, so the two differ by one ulp on an exact tie and nowhere else: the new test asserts everything else is bit-identical and that ties are under one value in a thousand.
+
+The prefill did not move. Twenty paired runs at 144 tokens: median 0.430 -> 0.440 s, paired difference +10 ms, 8 of 20 faster. Twenty paired runs at 512 tokens, where the saving is four times larger: median 1.910 -> 1.890 s, paired difference -10 ms, 11 of 20. Both inside the noise of this box, where a single run ranges over 0.40-0.64 s. Generated tokens are identical.
+
+That makes three caller-side changes in a row that shrink a phase and leave the pass where it was: attention 49 -> 33 ms, silu 24 -> 8 ms, kvstore 10 -> 3 ms, and the prefill is still 420-440 ms. The phase line says why. `mm_batch` is 305-365 ms of that, `serial` is down to 70, `other` 26, `blocked` 70, and every millisecond taken off the caller chain reappears in `blocked`.
+
+So the wall is the matmul dispatch, and the shape of it is visible in `mm_batch_from_wide`: a chunk is dispatched **four rows at a time** (`i + 4`), which is 36 dispatches per matrix per layer, about 1044 a prefill, each reading the whole weight matrix again and taking a pool barrier. Two readings of the same evidence and they disagree, which is why this is written down rather than acted on: either the 36 re-reads are 12.9 GB of traffic at 40 GB/s, which is the box's bandwidth and worth removing, or the kernel is at 40 GFLOP/s per thread and a weight-stationary rewrite would land on the same 230 ms of worker time. One experiment decides it: dispatch one matrix with all its rows and thread over output tiles, then read `q4k` GB/s and `worker/thread` again.

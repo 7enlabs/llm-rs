@@ -712,9 +712,36 @@ fn attn_one(
 }
 
 /// Store f32 values as f16.
+///
+/// Eight per instruction with F16C. The hardware rounds to nearest even; the scalar fallback below
+/// rounds ties away from zero, so the two differ by one ulp on an exact tie and nowhere else,
+/// which is about one value in eight thousand.
 pub fn store_f16(dst: &mut [u16], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+        unsafe { store_f16_avx2(dst, src) };
+        return;
+    }
     for (d, s) in dst.iter_mut().zip(src) {
         *d = f32_to_f16(*s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn store_f16_avx2(dst: &mut [u16], src: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(src.as_ptr().add(i));
+        let h = _mm256_cvtps_ph::<0>(v);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, h);
+        i += 8;
+    }
+    while i < n {
+        dst[i] = f32_to_f16(src[i]);
+        i += 1;
     }
 }
 
@@ -2572,6 +2599,31 @@ mod tests {
         softmax_inplace(&mut s);
         let sum: f32 = s.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn store_f16_agrees_with_the_scalar_conversion_up_to_one_ulp() {
+        let src: Vec<f32> = (0..5003)
+            .map(|i| ((i as f32) - 2500.0) / 97.0 * (1.0 + (i % 7) as f32 * 0.25))
+            .collect();
+        let mut got = vec![0u16; src.len()];
+        store_f16(&mut got, &src);
+        let mut exact = 0;
+        for (i, x) in src.iter().enumerate() {
+            let want = f32_to_f16(*x);
+            let diff = got[i].abs_diff(want);
+            assert!(diff <= 1, "i{i}: {want:#06x} vs {:#06x}", got[i]);
+            assert_eq!(got[i] & 0x8000, want & 0x8000, "sign at {i}");
+            if diff == 0 {
+                exact += 1;
+            }
+        }
+        // Rounding only differs on ties, which are rare but not absent in this range.
+        assert!(
+            exact > src.len() * 999 / 1000,
+            "exact {exact}/{}",
+            src.len()
+        );
     }
 
     #[test]
