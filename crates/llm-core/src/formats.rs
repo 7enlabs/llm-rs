@@ -248,6 +248,7 @@ pub fn block_size(kind: &str) -> Option<usize> {
         "Q5_0" => Q5_0_SIZE,
         "Q5_1" => Q5_1_SIZE,
         "Q8_0" => Q8_0_SIZE,
+        "IQ4_NL" => crate::dequant::IQ4_NL_SIZE,
         "Q8_1" => Q8_1_SIZE,
         "Q2_K" => Q2_K_SIZE,
         "Q3_K" => Q3_K_SIZE,
@@ -283,6 +284,7 @@ pub fn decodable(kind: &str) -> bool {
             | "Q5_0"
             | "Q5_1"
             | "Q8_0"
+            | "IQ4_NL"
             | "Q8_1"
             | "Q2_K"
             | "Q3_K"
@@ -314,6 +316,7 @@ pub fn dequant_by_name(kind: &str, data: &[u8]) -> Option<Vec<f32>> {
         "Q5_0" => Some(dequant_q5_0(data)),
         "Q5_1" => Some(dequant_q5_1(data)),
         "Q8_0" => Some(crate::dequant::dequant_q8_0(data)),
+        "IQ4_NL" => Some(crate::dequant::dequant_iq4_nl(data)),
         "Q8_1" => Some(dequant_q8_1(data)),
         "Q2_K" => Some(dequant_q2_k(data)),
         "Q3_K" => Some(dequant_q3_k(data)),
