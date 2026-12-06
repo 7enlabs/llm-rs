@@ -616,7 +616,11 @@ impl Pool {
         if sent == 0 {
             return;
         }
-        self.wait_group(0);
+        // The jobs carry the group that was current when they were pushed, and no caller changes
+        // it between the dispatch and this wait. Waiting on group 0 here returned while the
+        // workers were still writing the output buffer: the caller drops that buffer on return,
+        // and the test below measured the result as SIGSEGV, not as wrong numbers.
+        self.wait_group(self.group.load(Ordering::Acquire));
     }
 
     /// Send the next dispatch to wait `g` instead of the default wait.
