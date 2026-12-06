@@ -505,6 +505,13 @@ impl Ds2 {
                         *s = e;
                         denom += e;
                     }
+                    if crate::config::get().attn_stats && li == 0 && hh == 0 && pos + 1 == 6 {
+                        // Saturation check: if these scores are tens apart the softmax has already
+                        // picked one key, and no weight side hypothesis can explain a logit gap.
+                        let lo = scores.iter().cloned().fold(f32::INFINITY, f32::min);
+                        let hi = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        eprintln!("attn pos={pos} scores lo={lo:.4} hi={hi:.4}");
+                    }
                     let vo = hh * c.value_len;
                     attn[vo..vo + c.value_len].fill(0.0);
                     for (j, &sj) in scores.iter().enumerate().take(pos + 1) {
