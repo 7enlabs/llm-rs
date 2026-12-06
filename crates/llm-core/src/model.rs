@@ -1654,9 +1654,14 @@ impl Model {
             _ => "qwen3".to_string(),
         };
         let p = |s: &str| format!("{arch}.{s}");
+        // StableLM declares `layer_norm_epsilon` (mean-subtracting LayerNorm), the RMS families
+        // declare `layer_norm_rms_epsilon`. Reading only the second left StableLM on a default.
         let eps = match g.kv.get(&p("attention.layer_norm_rms_epsilon")) {
             Some(Value::F(f)) => *f as f32,
-            _ => 1e-6,
+            _ => match g.kv.get(&p("attention.layer_norm_epsilon")) {
+                Some(Value::F(f)) => *f as f32,
+                _ => 1e-6,
+            },
         };
         let rope_base = match g.kv.get(&p("rope.freq_base")) {
             Some(Value::F(f)) => *f as f32,
