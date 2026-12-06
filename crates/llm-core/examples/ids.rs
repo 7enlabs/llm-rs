@@ -35,6 +35,13 @@ fn main() {
             .partial_cmp(&logits[*x])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    if top == 0 {
+        // Every logit, so two engines can be diffed entry by entry instead of by rank.
+        for (i, v) in logits.iter().enumerate() {
+            println!("{i} {v:.6}");
+        }
+        return;
+    }
     for &i in idx.iter().take(top) {
         println!("{i} {:.6}", logits[i]);
     }
