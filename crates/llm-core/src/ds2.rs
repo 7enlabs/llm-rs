@@ -601,9 +601,9 @@ fn experts(
         let base = g.data_start + info.offset;
         let per = info
             .checked_n_elements()
-            .map(|n| n / n_expert as u64)
+            .and_then(|n| n.checked_div(n_expert as u64))
             .unwrap_or(0);
-        let row_bytes = if rows == 0 { 0 } else { (per as usize) / rows };
+        let row_bytes = (per as usize).checked_div(rows).unwrap_or(0);
         if row_bytes == 0 || rows * row_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
