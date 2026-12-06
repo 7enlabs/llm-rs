@@ -382,8 +382,12 @@ impl Ds2 {
         };
         let (freq_scale, ext, attn_scale, corr) = rope_params(c);
         let kq = {
+            // The converter writes `yarn_log_multiplier` ten times smaller than the value the
+            // reference uses, and llama.cpp divides by 0.1 when it loads the key. Multiplying by
+            // 0.1 here as well made the term a hundred times too small: the attention came out
+            // cooler and every logit sat about seven points below the reference.
             let mscale = if c.yarn.is_some() {
-                attn_scale * (1.0 + 0.1 * yarn_log_mul(c) * (1.0 / freq_scale).ln())
+                attn_scale * (1.0 + yarn_log_mul(c) * (1.0 / freq_scale).ln())
             } else {
                 1.0
             };
