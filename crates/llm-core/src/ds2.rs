@@ -436,6 +436,9 @@ impl Ds2 {
         let mut attn = vec![0f32; c.n_head * c.value_len];
 
         for (li, layer) in self.layers.iter().enumerate() {
+            if trace {
+                eprintln!("trace x{li} {:.6}", norm2(&x));
+            }
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
 
             let qv = mv(&layer.wq, &h);
