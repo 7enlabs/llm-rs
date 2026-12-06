@@ -5,6 +5,11 @@ name: bench-platform
 on:
   workflow_dispatch:
 
+# Read is all this workflow does: it checks out, builds, downloads a model and measures. Code
+# scanning flagged it for leaving the token unbounded; nothing here writes to the repository.
+permissions:
+  contents: read
+
 jobs:
   bench:
     name: prefill on ${{ matrix.label }}
