@@ -6,6 +6,21 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Q5_K
+- Q5_K now has the layout a `.gguf` actually stores: 176 bytes per 256 values, two f16 terms
+  (`d` and `dmin`), twelve bytes of packed six bit scales and mins, 32 bytes of fifth bits, 128
+  bytes of nibbles, and `value = d * s * q - dmin * m`. The module used to hold a 174 byte private
+  layout with one scale and codes re-centred on 16; wiring it to a real file would have produced
+  weights that were not the model's. What said so was a byte count (4 505 600 against 4 454 400),
+  not a number from a model.
+- Files can now hand their Q5_K blocks straight to the packed type (`pack_raw` moves the bytes and
+  requantises nothing), the rows go through the pool like every other kernel, and the tests check
+  dequantise against `formats::dequant_q5_k` byte for byte, the round trip inside one code, the
+  twelve byte scale pack, and `gemv` against a dequantised dot.
+- Phi-2 on `phi-2.Q4_K_M` (its fused qkv is Q5_K): **1.1 -> 5.9 tok/s** on four cores. Logits move
+  closer to llama.cpp too, because a Q5_K row is now read with the same kind of quantised
+  activations the reference uses: `6342 18.68` against `6342 18.83` (0.8%, was 2.4%).
+
 ### Phi-2
 - `phi2` files load and answer. The block is not the Qwen block: LayerNorm with a bias on both
   ends and one per layer, a fused `attn_qkv` matrix (split by rows, each part packed by the same
