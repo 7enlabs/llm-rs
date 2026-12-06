@@ -813,7 +813,7 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 /// f32 to f16 and back, in software so the crate keeps zero dependencies. Used for the KV
 /// cache: one token reads about 44 MB of KV at 192 positions, twice the cost of storing it
 /// in half the bytes, and f16 is the normal precision for a cache like this.
-fn f32_to_f16(x: f32) -> u16 {
+pub(crate) fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -841,7 +841,7 @@ fn f32_to_f16(x: f32) -> u16 {
 }
 
 #[inline]
-fn f16_to_f32_scalar(h: u16) -> f32 {
+pub(crate) fn f16_to_f32_scalar(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;
     let exp = ((h >> 10) & 0x1f) as u32;
     let man = (h & 0x03ff) as u32;
