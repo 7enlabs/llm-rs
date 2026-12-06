@@ -2447,10 +2447,9 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    /// The eight-lane attention dot is the hottest thing in a prompt pass, so it has a vector
-    /// kernel per target. Each one has to answer exactly what the scalar loop answers, or the
-    /// speed shows up as a different model.
     /// A tiny deterministic source, so the two kernels see the same numbers without a crate.
+    /// Every caller is an aarch64 test, so on x86 it would be dead code.
+    #[cfg(target_arch = "aarch64")]
     fn lcg(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (*seed >> 8) as f32 / 16_777_216.0 - 0.5

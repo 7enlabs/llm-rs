@@ -21,8 +21,8 @@ fn main() {
     for (kind, _id) in types {
         let size = block_size(kind).unwrap();
         let mut b = vec![0u8; size];
-        for i in 0..size {
-            b[i] = (rnd() % 256) as u8;
+        for slot in b.iter_mut() {
+            *slot = (rnd() % 256) as u8;
         }
         // ghi d (va dmin/m) dung offset cua tung layout
         let (d_off, dm_off) = match kind {
