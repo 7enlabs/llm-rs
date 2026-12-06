@@ -1602,6 +1602,13 @@ pub struct KvCache {
 }
 
 impl KvCache {
+    /// Drop every position from `len` on. Speculative decoding accepts a prefix of the tokens it
+    /// drafted, so the cache has to end where the accepted prefix ends or the next token attends to
+    /// keys the model never produced.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = len.min(self.len);
+    }
+
     pub fn new(layers: usize, ctx: usize, kv_dim: usize) -> KvCache {
         KvCache {
             k: vec![0u16; layers * ctx * kv_dim],
@@ -4526,6 +4533,23 @@ unsafe fn axpy8_f16_avx512(
             out[i] += wt * f16_to_f32_scalar(v[(base + lane) * stride + i]);
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod kv_truncate_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_moves_the_end_back_and_never_forward() {
+        let mut c = KvCache::new(2, 16, 8);
+        c.len = 8;
+        c.truncate(4);
+        assert_eq!(c.len, 4);
+        c.truncate(9);
+        assert_eq!(c.len, 4);
+        c.truncate(0);
+        assert_eq!(c.len, 0);
     }
 }
 
