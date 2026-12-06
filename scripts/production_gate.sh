@@ -140,13 +140,24 @@ done
 
 # T3: kernel streaming bandwidth, measured on a matrix of a few hundred MB, not through cache
 if [ -x "$stream" ]; then
-  out=$("$stream" "$model" 1024 3 2>/dev/null)
+  t3err=$(mktemp)
+  out=$("$stream" "$model" 1024 3 2>"$t3err")
+  t3rc=$?
   q6=$(printf '%s\n' "$out" | grep -oE 'v2 +[0-9.]+ GB/s' | grep -oE '[0-9.]+' | sort -rn | head -1)
   # Q4_K: report both kernels, because the default is v2 and the old v1 is still one
   # env flag away. Both numbers count real traffic, so both are comparable with the
   # ceiling.
   q4=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v2 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
   q4v1=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v1 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
+  # No numbers at all is not a bandwidth of zero, it is the wrong model or a broken probe. The
+  # first attempt at this gate ran on an Q8_0 file and printed three `n/a GB/s  (target 26)`
+  # failures that named neither the model nor the reason. Quote the probe instead.
+  if [ -z "$q6$q4$q4v1" ]; then
+    why=$(head -1 "$t3err")
+    fail "T3 stream bandwidth" "no numbers from q4kstream (rc=$t3rc): ${why:-it printed nothing} - this gate needs a Q4_K model, got $model"
+    rm -f "$t3err"
+  else
+  rm -f "$t3err"
   # The threshold is a share of the ceiling measured moments ago, not a number from another
   # day: 60% of the machine's own single-thread stream rate. A fixed 26 GB/s failed on a slow
   # neighbour an hour after passing on the same binary.
@@ -169,6 +180,7 @@ if [ -x "$stream" ]; then
       fail "T3 stream bandwidth, $name" "${val:-n/a} GB/s (target $t3_target)"
     fi
   done
+  fi
 else
   fail "T3 stream bandwidth" "no q4kstream binary"
 fi

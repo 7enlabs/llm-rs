@@ -50,7 +50,13 @@ fn main() {
     let cols: usize = num(args.next(), 1024, "cols");
     let repeats: usize = num(args.next(), 3, "repeats");
 
-    let g = Gguf::open(&path).expect("open gguf");
+    let g = match Gguf::open(&path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            std::process::exit(2);
+        }
+    };
     let mut raw = Vec::new();
     let mut rows_total = 0usize;
     for t in &g.tensors {
@@ -58,11 +64,23 @@ fn main() {
             continue;
         }
         let rows = t.rows() as usize;
-        let bytes = g.read_tensor(&path, &t.name).expect("tensor");
+        let bytes = match g.read_tensor(&path, &t.name) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{}: {e}", t.name);
+                std::process::exit(2);
+            }
+        };
         raw.extend_from_slice(&bytes);
         rows_total += rows;
     }
-    assert!(rows_total > 0, "no Q4_K tensors with cols={cols}");
+    // A model with no four bit tensor is a wrong model for this probe, not a measurement of
+    // zero: say so and leave. This used to panic, which under `panic = "abort"` killed the
+    // process and left the gate printing `n/a GB/s` with no reason anywhere.
+    if rows_total == 0 {
+        eprintln!("no Q4_K tensors with cols={cols} in {path}: this probe needs a four bit model");
+        std::process::exit(2);
+    }
     let mb = raw.len() as f64 / 1e6;
     println!("stacked {rows_total} rows x {cols} cols = {mb:.1} MB of Q4_K");
 
