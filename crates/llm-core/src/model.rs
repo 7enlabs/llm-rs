@@ -84,7 +84,7 @@ pub enum Mat {
     Q4KV2(PackedQ4KV2),
     Q6KV2(PackedQ6KV2),
     Q6K(PackedQ6K),
-    /// Q5_K blocks, 174 bytes per 256 values, see [`crate::q5k`].
+    /// Q5_K blocks, 176 bytes per 256 values, the ggml layout, see [`crate::q5k`].
     Q5K(crate::q5k::PackedQ5K),
     /// Plain f32 weights, used for F16 tensors and small matrices.
     F32 {
@@ -1558,21 +1558,7 @@ fn mat_from_raw(
             Mat::Q4KV2(crate::q4k_v2::pack(&raw, rows, cols))
         }
         ("Q4_K", false) => Mat::Q4K(pack_q4_k(&raw, rows, cols)),
-        // Q5_K has no kernel here: the prototype in `q5k` stores 174 byte blocks without the
-        // second scale a `.gguf` carries, so its bytes cannot be taken across. The rows stay raw
-        // and are dequantised per pass, which is exact and about seven times slower than the
-        // Q4_K path. Phi-2 Q4_K_M puts its fused qkv in this format.
-        ("Q5_K", _) => {
-            let bs = crate::formats::block_size("Q5_K").expect("Q5_K has a block size");
-            let bv = crate::formats::block_values("Q5_K");
-            Mat::Raw {
-                raw,
-                kind: "Q5_K".to_string(),
-                rows,
-                cols,
-                row_bytes: (cols / bv) * bs,
-            }
-        }
+        ("Q5_K", false) => Mat::Q5K(crate::q5k::pack_raw(&raw, rows, cols)),
         ("Q6_K", false) => Mat::Q6K(pack_q6_k(&raw, rows, cols)),
         ("Q8_0", false) => Mat::Q8(pack_q8_0(&raw, rows, cols)),
         ("F32", _) | ("F16", _) => {
@@ -1733,6 +1719,13 @@ impl Model {
                         Mat::Q4K(pack_q4_k(&raw, rows, cols))
                     };
                     mats.insert(t.name.clone(), m);
+                }
+                "Q5_K" if !force_raw => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    mats.insert(
+                        t.name.clone(),
+                        Mat::Q5K(crate::q5k::pack_raw(&raw, rows, cols)),
+                    );
                 }
                 "Q6_K" if !force_raw => {
                     // The output matrix is the single biggest tensor and a third of the bytes

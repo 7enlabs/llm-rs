@@ -40,7 +40,7 @@ enum Kind {
         mn: *const f32,
         asum: *const i32,
     },
-    /// Q5_K blocks, 174 bytes per 256 values, one pointer and the block count in `bpr`.
+    /// Q5_K blocks, 176 bytes per 256 values, one pointer and the block count in `bpr`.
     ///
     /// Nothing submits this job yet: the model calls `q5k` directly, so the arm is here for the
     /// pool API to stay complete rather than because a caller exists.
@@ -236,7 +236,9 @@ unsafe fn row_of(
         Kind::Q8x4 { .. } | Kind::Q4KV2x4 { .. } | Kind::Q6KV2x4 { .. } => {
             unreachable!("handled by run_items")
         }
-        Kind::Q5K { w } => unsafe { crate::q5k::row_ptr(w.add(row * bpr * 174), aq, ad, bpr) },
+        Kind::Q5K { w } => unsafe {
+            crate::q5k::row_ptr(w.add(row * bpr * crate::q5k::BLOCK_BYTES), aq, ad, bpr)
+        },
         Kind::Q8 { w, scales } => {
             crate::packed::row_ptr(w.add(row * cols), scales.add(row * bpr), aq, ad, bpr)
         }
@@ -696,11 +698,6 @@ impl Pool {
 
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_mat(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
-        // Q5_K has no kernel yet, so it runs on the caller: slow, but it is the path that answers
-        // whether five bits is worth writing a kernel for at all.
-        if matches!(m, Mat::Q5K(_)) {
-            return m.gemv(act);
-        }
         let (out, sent) = self.dispatch_mat(m, act);
         self.finish(sent);
         out
@@ -999,6 +996,17 @@ impl Pool {
                 p.cols / 256,
                 act,
                 None,
+            ),
+            Mat::Q5K(p) => self.split_begin(
+                Kind::Q5K {
+                    w: p.blocks.as_ptr(),
+                },
+                p.rows,
+                1,
+                p.cols,
+                p.blocks_per_row(),
+                act,
+                Some(act.wide()),
             ),
             Mat::Q4KV2(p) => self.split_begin(
                 Kind::Q4KV2 {
