@@ -132,6 +132,12 @@ unsafe fn nounpack(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn unroll2(p: &PackedQ4KV2, r: usize, act: &ActQ8K, blk: usize) -> f32 {
+    // Two blocks per pass. An odd count would leave the last block out, and the timing would look
+    // good because the work was skipped: refuse instead, the same rule the argument parser follows.
+    assert!(
+        blk.is_multiple_of(2),
+        "unroll2 reads two blocks per pass, got {blk}"
+    );
     let m4 = _mm256_set1_epi8(0x0f);
     let mut acc0 = _mm256_setzero_ps();
     let mut acc1 = _mm256_setzero_ps();
