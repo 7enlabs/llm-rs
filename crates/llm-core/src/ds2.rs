@@ -406,6 +406,10 @@ impl Ds2 {
         };
 
         let mut x = self.tok_embd.row(token as usize);
+        let trace = crate::config::get().ds2_trace && pos + 1 == 6;
+        if trace && pos == 5 {
+            eprintln!("trace emb {:.6}", norm2(&x));
+        }
         let nope = c.nope();
         let mut q = vec![0f32; c.n_head * c.key_len];
         let mut scores = vec![0f32; pos + 1];
@@ -498,6 +502,9 @@ impl Ds2 {
             let attn_out = mv(&layer.wo, &attn);
 
             let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
+            if trace && li == 0 && pos == 5 {
+                eprintln!("trace attn {:.6}", norm2(&ffn_inp));
+            }
             let hn = rmsnorm(&ffn_inp, &layer.ffn_norm, c.eps);
 
             let mut out = vec![0f32; c.n_embd];
@@ -580,15 +587,25 @@ impl Ds2 {
             for i in 0..c.n_embd {
                 ffn_inp[i] += out[i];
             }
+            if trace && li == 0 && pos == 5 {
+                eprintln!("trace ffn {:.6}", norm2(&ffn_inp));
+            }
             x = ffn_inp;
         }
 
+        if trace && pos == 5 {
+            eprintln!("trace end {:.6}", norm2(&x));
+        }
         let xn = rmsnorm(&x, &self.out_norm, c.eps);
         let lm = self.output.as_ref().unwrap_or(&self.tok_embd);
         let mut logits = mv(lm, &xn);
         logits.truncate(self.cfg.n_vocab);
         logits
     }
+}
+
+fn norm2(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
 fn experts(
