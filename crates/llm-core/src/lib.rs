@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod dequant;
+pub mod ds2;
 pub mod formats;
 #[cfg(target_arch = "x86_64")]
 pub mod gemm_i8;

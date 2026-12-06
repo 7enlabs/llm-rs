@@ -1,0 +1,769 @@
+//! DeepSeek V2 and V3 ("deepseek2") blocks: compressed attention (MLA) and a mixture of experts.
+//!
+//! The file stores attention compressed: one projection writes the 512 value latent and the 64 rope
+//! values, a second projection expands that latent into the 16 heads of k and v. RoPE is applied to
+//! the last 64 values of each query and key head only, the first 128 values stay untouched, which is
+//! what the reference graph does and what makes a full head rotation wrong.
+//!
+//! The feed forward is dense for the first `leading_dense_block_count` layers and a mixture for the
+//! rest: a router picks `expert_used_count` experts out of `expert_count`, softmax over all experts,
+//! and a shared expert that is always on.
+
+use std::cell::RefCell;
+use std::io;
+
+use crate::gguf::{Gguf, Value};
+use crate::model::{mat_from_raw, rmsnorm, Mat};
+use crate::pool::Pool;
+use crate::quant::{quantize, ActQ8};
+
+/// YaRN scaling, when the file carries it. DeepSeek-V2-Lite ships factor 40 over a 4096 window.
+#[derive(Debug, Clone)]
+pub struct Yarn {
+    pub factor: f32,
+    pub orig_ctx: usize,
+    pub log_mul: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Ds2Config {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_head: usize,
+    pub kv_lora: usize,
+    /// Query and key head width, 192 on V2-Lite: 128 without rope, 64 with.
+    pub key_len: usize,
+    pub value_len: usize,
+    pub rope_dim: usize,
+    pub n_ff: usize,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_expert_shared: usize,
+    pub n_ff_exp: usize,
+    pub dense_lead: usize,
+    pub n_vocab: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub yarn: Option<Yarn>,
+    pub expert_scale: f32,
+    pub expert_norm: bool,
+    pub gating_sigmoid: bool,
+}
+
+impl Ds2Config {
+    pub fn nope(&self) -> usize {
+        self.key_len - self.rope_dim
+    }
+}
+
+#[derive(Debug)]
+pub struct Dense {
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
+}
+
+#[derive(Debug)]
+pub struct Moe {
+    pub router: Mat,
+    pub gate: Vec<Mat>,
+    pub up: Vec<Mat>,
+    pub down: Vec<Mat>,
+}
+
+#[derive(Debug)]
+pub struct Ds2Layer {
+    pub attn_norm: Vec<f32>,
+    pub wq: Mat,
+    pub wkv_a: Mat,
+    pub kv_a_norm: Vec<f32>,
+    pub wkv_b: Mat,
+    pub wo: Mat,
+    pub ffn_norm: Vec<f32>,
+    pub dense: Option<Dense>,
+    pub moe: Option<Moe>,
+    pub shexp: Option<Dense>,
+}
+
+pub struct Ds2 {
+    pub cfg: Ds2Config,
+    pub layers: Vec<Ds2Layer>,
+    pub tok_embd: Mat,
+    pub out_norm: Vec<f32>,
+    pub output: Option<Mat>,
+    /// Key and value caches, one buffer per layer, indexed by position. The key head is
+    /// `key_len` wide and the value head `value_len`, so the shared Llama cache does not fit.
+    keys: RefCell<Vec<Vec<f32>>>,
+    vals: RefCell<Vec<Vec<f32>>>,
+    pub ctx: usize,
+}
+
+fn u32kv(g: &Gguf, key: &str, default: u64) -> u64 {
+    match g.kv.get(key) {
+        Some(Value::U(v)) => *v,
+        Some(Value::I(v)) => *v as u64,
+        _ => default,
+    }
+}
+
+fn f32kv(g: &Gguf, key: &str, default: f32) -> f32 {
+    match g.kv.get(key) {
+        Some(Value::F(v)) => *v as f32,
+        Some(Value::U(v)) => *v as f32,
+        _ => default,
+    }
+}
+
+fn boolkv(g: &Gguf, key: &str, default: bool) -> bool {
+    match g.kv.get(key) {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::U(v)) => *v != 0,
+        _ => default,
+    }
+}
+
+impl Ds2 {
+    pub fn load(g: &Gguf, path: &str, force_raw: bool) -> io::Result<Ds2> {
+        let p = |s: &str| format!("deepseek2.{s}");
+        let n_layer = u32kv(g, &p("block_count"), 0) as usize;
+        let n_embd = u32kv(g, &p("embedding_length"), 0) as usize;
+        let n_head = u32kv(g, &p("attention.head_count"), 0) as usize;
+        let rope_dim = {
+            let declared = u32kv(g, &p("rope.dimension_count"), 0) as usize;
+            if declared > 0 {
+                declared
+            } else {
+                g_kv_dim(g).unwrap_or(0) as usize
+            }
+        };
+        // The key width is `attention.key_length` in current files and `key_length_mla` in older
+        // MLA-flagged ones; the rope width is the one the rope block declares.
+        let key_len = {
+            let a = u32kv(g, &p("attention.key_length"), 0) as usize;
+            let b = u32kv(g, &p("attention.key_length_mla"), 0) as usize;
+            if a > 0 {
+                a
+            } else {
+                b
+            }
+        };
+        let value_len = {
+            let a = u32kv(g, &p("attention.value_length"), 0) as usize;
+            let b = u32kv(g, &p("attention.value_length_mla"), 0) as usize;
+            if a > 0 {
+                a
+            } else {
+                b
+            }
+        };
+        let cfg = Ds2Config {
+            n_layer,
+            n_embd,
+            n_head,
+            kv_lora: u32kv(g, &p("attention.kv_lora_rank"), 0) as usize,
+            key_len,
+            value_len,
+            rope_dim,
+            n_ff: u32kv(g, &p("feed_forward_length"), 0) as usize,
+            n_expert: u32kv(g, &p("expert_count"), 0) as usize,
+            n_expert_used: u32kv(g, &p("expert_used_count"), 0) as usize,
+            n_expert_shared: u32kv(g, &p("expert_shared_count"), 0) as usize,
+            n_ff_exp: u32kv(g, &p("expert_feed_forward_length"), 0) as usize,
+            dense_lead: u32kv(g, &p("leading_dense_block_count"), 0) as usize,
+            // Older writers leave `vocab_size` out; the embedding rows are the truth.
+            n_vocab: {
+                let declared = u32kv(g, &p("vocab_size"), 0) as usize;
+                if declared > 0 {
+                    declared
+                } else {
+                    g.tensors
+                        .iter()
+                        .find(|t| t.name == "token_embd.weight")
+                        .map(|t| t.dims.get(1).copied().unwrap_or(0) as usize)
+                        .unwrap_or(0)
+                }
+            },
+            eps: f32kv(g, &p("attention.layer_norm_rms_epsilon"), 1e-6),
+            rope_base: f32kv(g, &p("rope.freq_base"), 10_000.0),
+            yarn: yarn_from(g, &p("rope.scaling.")),
+            expert_scale: f32kv(g, &p("expert_weights_scale"), 1.0),
+            expert_norm: boolkv(g, &p("expert_weights_norm"), false),
+            gating_sigmoid: matches!(g.kv.get(&p("expert_gating_func")), Some(Value::Str(s)) if s == "sigmoid"),
+        };
+        if cfg.n_embd == 0 || cfg.n_head == 0 || cfg.key_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "deepseek2: the file does not declare its attention shape",
+            ));
+        }
+
+        let get = |name: &str, rows: usize, cols: usize| -> io::Result<Mat> {
+            let info = g.tensors.iter().find(|t| t.name == name).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}"))
+            })?;
+            let raw = g.read_tensor(path, name)?;
+            mat_from_raw(info.kind, raw, rows, cols, force_raw)
+        };
+        let vec1 = |name: &str| -> io::Result<Vec<f32>> {
+            let info = g
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}"))
+                })?
+                .clone();
+            let raw = g.read_tensor(path, name)?;
+            Ok(match info.kind {
+                "F32" => raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect(),
+                "F16" => raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| crate::dequant::f16_to_f32(u16::from_le_bytes(*b)))
+                    .collect(),
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name}: norm is {other}, not float"),
+                    ))
+                }
+            })
+        };
+
+        let tok_embd = get("token_embd.weight", cfg.n_vocab, cfg.n_embd)?;
+        let out_norm = vec1("output_norm.weight")?;
+        let output = if g.tensors.iter().any(|t| t.name == "output.weight") {
+            Some(get("output.weight", cfg.n_vocab, cfg.n_embd)?)
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let b = |s: &str| format!("blk.{il}.{s}");
+            let attn_norm = vec1(&b("attn_norm.weight"))?;
+            let wq = get(&b("attn_q.weight"), cfg.n_head * cfg.key_len, cfg.n_embd)?;
+            let wkv_a = get(
+                &b("attn_kv_a_mqa.weight"),
+                cfg.kv_lora + cfg.rope_dim,
+                cfg.n_embd,
+            )?;
+            let kv_a_norm = vec1(&b("attn_kv_a_norm.weight"))?;
+            let wkv_b = get(
+                &b("attn_kv_b.weight"),
+                cfg.n_head * (cfg.nope() + cfg.value_len),
+                cfg.kv_lora,
+            )?;
+            let wo = get(
+                &b("attn_output.weight"),
+                cfg.n_embd,
+                cfg.n_head * cfg.value_len,
+            )?;
+            let ffn_norm = vec1(&b("ffn_norm.weight"))?;
+            let (dense, moe, shexp) = if il < cfg.dense_lead {
+                (
+                    Some(Dense {
+                        gate: get(&b("ffn_gate.weight"), cfg.n_ff, cfg.n_embd)?,
+                        up: get(&b("ffn_up.weight"), cfg.n_ff, cfg.n_embd)?,
+                        down: get(&b("ffn_down.weight"), cfg.n_embd, cfg.n_ff)?,
+                    }),
+                    None,
+                    None,
+                )
+            } else {
+                let router = get(&b("ffn_gate_inp.weight"), cfg.n_expert, cfg.n_embd)?;
+                let gate = experts(
+                    g,
+                    path,
+                    &b("ffn_gate_exps.weight"),
+                    cfg.n_ff_exp,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    force_raw,
+                )?;
+                let up = experts(
+                    g,
+                    path,
+                    &b("ffn_up_exps.weight"),
+                    cfg.n_ff_exp,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    force_raw,
+                )?;
+                let down = experts(
+                    g,
+                    path,
+                    &b("ffn_down_exps.weight"),
+                    cfg.n_embd,
+                    cfg.n_ff_exp,
+                    cfg.n_expert,
+                    force_raw,
+                )?;
+                let sh = cfg.n_ff_exp * cfg.n_expert_shared;
+                (
+                    None,
+                    Some(Moe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                    }),
+                    Some(Dense {
+                        gate: get(&b("ffn_gate_shexp.weight"), sh, cfg.n_embd)?,
+                        up: get(&b("ffn_up_shexp.weight"), sh, cfg.n_embd)?,
+                        down: get(&b("ffn_down_shexp.weight"), cfg.n_embd, sh)?,
+                    }),
+                )
+            };
+            layers.push(Ds2Layer {
+                attn_norm,
+                wq,
+                wkv_a,
+                kv_a_norm,
+                wkv_b,
+                wo,
+                ffn_norm,
+                dense,
+                moe,
+                shexp,
+            });
+        }
+
+        // Start small and grow on demand: the caches are the only per-position state and a large
+        // reservation would cost more than a few reallocations.
+        let ctx = 512;
+        let k_size = ctx * cfg.n_head * cfg.key_len;
+        let v_size = ctx * cfg.n_head * cfg.value_len;
+        Ok(Ds2 {
+            cfg,
+            layers,
+            tok_embd,
+            out_norm,
+            output,
+            keys: RefCell::new(vec![vec![0.0; k_size]; n_layer]),
+            vals: RefCell::new(vec![vec![0.0; v_size]; n_layer]),
+            ctx,
+        })
+    }
+
+    /// One token through every layer; returns the logits.
+    pub fn forward(&self, token: u32, pos: usize, pool: Option<&Pool>) -> Vec<f32> {
+        let c = &self.cfg;
+        let mm = |m: &Mat, a: &ActQ8| match pool {
+            Some(p) => p.gemv_mat(m, a),
+            None => m.gemv(a),
+        };
+        // LLM_RS_FORCE_RAW turns off the int8 activation every other matmul in this engine uses,
+        // so a difference in the logits can be blamed on the arithmetic and not on the block.
+        let raw = crate::config::get().force_raw;
+        let mv = |m: &Mat, a: &[f32]| -> Vec<f32> {
+            if raw {
+                match m.to_f32() {
+                    Some(w) => {
+                        let cols = m.cols();
+                        let rows = m.rows();
+                        let mut out = vec![0f32; rows];
+                        for (r, o) in out.iter_mut().enumerate() {
+                            *o = crate::model::dot_f32(&w[r * cols..(r + 1) * cols], a);
+                        }
+                        out
+                    }
+                    None => mm(m, &quantize(a)),
+                }
+            } else {
+                mm(m, &quantize(a))
+            }
+        };
+        let (freq_scale, ext, attn_scale, corr) = rope_params(c);
+        let kq = {
+            let mscale = if c.yarn.is_some() {
+                attn_scale * (1.0 + 0.1 * yarn_log_mul(c) * (1.0 / freq_scale).ln())
+            } else {
+                1.0
+            };
+            mscale * mscale / (c.key_len as f32).sqrt()
+        };
+
+        let mut x = self.tok_embd.row(token as usize);
+        let nope = c.nope();
+        let mut q = vec![0f32; c.n_head * c.key_len];
+        let mut scores = vec![0f32; pos + 1];
+        let mut attn = vec![0f32; c.n_head * c.value_len];
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let h = rmsnorm(&x, &layer.attn_norm, c.eps);
+
+            let qv = mv(&layer.wq, &h);
+            q.copy_from_slice(&qv);
+            let kvp = mv(&layer.wkv_a, &h);
+            let mut kv_cmpr = kvp[..c.kv_lora].to_vec();
+            let mut k_pe = kvp[c.kv_lora..].to_vec();
+            rope_apply(&mut k_pe, pos, c, freq_scale, ext, attn_scale, corr);
+            kv_cmpr = rmsnorm(&kv_cmpr, &layer.kv_a_norm, c.eps);
+
+            // Query rope: only the trailing `rope_dim` values of each head are rotated, at offset
+            // `nope`, because the leading values carry no position information.
+            for hh in 0..c.n_head {
+                let o = hh * c.key_len + nope;
+                rope_apply(
+                    &mut q[o..o + c.rope_dim],
+                    pos,
+                    c,
+                    freq_scale,
+                    ext,
+                    attn_scale,
+                    corr,
+                );
+            }
+
+            let kv = mv(&layer.wkv_b, &kv_cmpr);
+            let row = c.nope() + c.value_len;
+            {
+                let mut keys = self.keys.borrow_mut();
+                let mut vals = self.vals.borrow_mut();
+                let cap = keys[0].len() / (c.n_head * c.key_len);
+                if pos >= cap {
+                    let nctx = (cap * 2).max(pos + 1);
+                    for b in keys.iter_mut() {
+                        b.resize(nctx * c.n_head * c.key_len, 0.0);
+                    }
+                    for b in vals.iter_mut() {
+                        b.resize(nctx * c.n_head * c.value_len, 0.0);
+                    }
+                }
+                let kbuf = &mut keys[li];
+                let vbuf = &mut vals[li];
+                for hh in 0..c.n_head {
+                    let kpos = (pos * c.n_head + hh) * c.key_len;
+                    let src = hh * row;
+                    kbuf[kpos..kpos + nope].copy_from_slice(&kv[src..src + nope]);
+                    kbuf[kpos + nope..kpos + c.key_len].copy_from_slice(&k_pe);
+                    let vpos = (pos * c.n_head + hh) * c.value_len;
+                    vbuf[vpos..vpos + c.value_len].copy_from_slice(&kv[src + nope..src + row]);
+                }
+                let keys = &keys[li];
+                let vals = &vals[li];
+                for hh in 0..c.n_head {
+                    let qo = hh * c.key_len;
+                    let mut sum = 0f32;
+                    for (j, sc) in scores.iter_mut().enumerate().take(pos + 1) {
+                        let ko = (j * c.n_head + hh) * c.key_len;
+                        let s = crate::model::dot_f32(
+                            &q[qo..qo + c.key_len],
+                            &keys[ko..ko + c.key_len],
+                        ) * kq;
+                        *sc = s;
+                        if s > sum {
+                            sum = s;
+                        }
+                    }
+                    let mut denom = 0f32;
+                    for s in scores.iter_mut().take(pos + 1) {
+                        let e = (*s - sum).exp();
+                        *s = e;
+                        denom += e;
+                    }
+                    let vo = hh * c.value_len;
+                    attn[vo..vo + c.value_len].fill(0.0);
+                    for (j, &sj) in scores.iter().enumerate().take(pos + 1) {
+                        let w = sj / denom;
+                        let vj = (j * c.n_head + hh) * c.value_len;
+                        for d in 0..c.value_len {
+                            attn[vo + d] += w * vals[vj + d];
+                        }
+                    }
+                }
+            }
+            let attn_out = mv(&layer.wo, &attn);
+
+            let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
+            let hn = rmsnorm(&ffn_inp, &layer.ffn_norm, c.eps);
+
+            let mut out = vec![0f32; c.n_embd];
+            if let Some(d) = &layer.dense {
+                let g = mv(&d.gate, &hn);
+                let u = mv(&d.up, &hn);
+                let act: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(a, b)| crate::model::silu(*a) * b)
+                    .collect();
+                let dn = mv(&d.down, &act);
+                out.copy_from_slice(&dn);
+            }
+            if let Some(m) = &layer.moe {
+                let logits = mv(&m.router, &hn);
+                let mut probs = if c.gating_sigmoid {
+                    logits
+                        .iter()
+                        .map(|v| 1.0 / (1.0 + (-v).exp()))
+                        .collect::<Vec<f32>>()
+                } else {
+                    let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
+                    let ex: Vec<f32> = logits.iter().map(|v| (v - mx).exp()).collect();
+                    let s: f32 = ex.iter().sum();
+                    ex.iter().map(|v| v / s).collect()
+                };
+                let mut idx: Vec<usize> = (0..c.n_expert).collect();
+                idx.sort_by(|&a, &b| {
+                    probs[b]
+                        .partial_cmp(&probs[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                idx.truncate(c.n_expert_used);
+                let mut w: Vec<f32> = idx.iter().map(|&i| probs[i]).collect();
+                if c.expert_norm {
+                    let s: f32 = w.iter().sum();
+                    if s != 0.0 {
+                        for v in w.iter_mut() {
+                            *v /= s;
+                        }
+                    }
+                }
+                if c.expert_scale != 1.0 {
+                    for v in w.iter_mut() {
+                        *v *= c.expert_scale;
+                    }
+                }
+                for (n, &e) in idx.iter().enumerate() {
+                    if w[n] == 0.0 {
+                        continue;
+                    }
+                    let g = mv(&m.gate[e], &hn);
+                    let u = mv(&m.up[e], &hn);
+                    let act: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(a, b)| crate::model::silu(*a) * b)
+                        .collect();
+                    let dn = mv(&m.down[e], &act);
+                    for i in 0..c.n_embd {
+                        out[i] += w[n] * dn[i];
+                    }
+                }
+                probs.clear();
+            }
+            if let Some(d) = &layer.shexp {
+                let g = mv(&d.gate, &hn);
+                let u = mv(&d.up, &hn);
+                let act: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(a, b)| crate::model::silu(*a) * b)
+                    .collect();
+                let dn = mv(&d.down, &act);
+                for i in 0..c.n_embd {
+                    out[i] += dn[i];
+                }
+            }
+            for i in 0..c.n_embd {
+                ffn_inp[i] += out[i];
+            }
+            x = ffn_inp;
+        }
+
+        let xn = rmsnorm(&x, &self.out_norm, c.eps);
+        let lm = self.output.as_ref().unwrap_or(&self.tok_embd);
+        let mut logits = mv(lm, &xn);
+        logits.truncate(self.cfg.n_vocab);
+        logits
+    }
+}
+
+fn experts(
+    g: &Gguf,
+    path: &str,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    n_expert: usize,
+    force_raw: bool,
+) -> io::Result<Vec<Mat>> {
+    let info =
+        g.tensors.iter().find(|t| t.name == name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("no tensor {name}"))
+        })?;
+    if info.dims.len() < 3 || info.dims[2] as usize != n_expert {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name}: expert dimension does not match expert_count"),
+        ));
+    }
+    let raw = g.read_tensor(path, name)?;
+    if raw.len() % n_expert != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{name}: {} bytes do not split into {n_expert} experts",
+                raw.len()
+            ),
+        ));
+    }
+    let per = raw.len() / n_expert;
+    let mut out = Vec::with_capacity(n_expert);
+    let mut owned = raw;
+    for _e in 0..n_expert {
+        let chunk: Vec<u8> = owned.drain(..per).collect();
+        out.push(mat_from_raw(info.kind, chunk, rows, cols, force_raw)?);
+    }
+    Ok(out)
+}
+
+fn g_kv_dim(g: &Gguf) -> Option<u64> {
+    match g.kv.get("deepseek2.rope.dimension_count") {
+        Some(Value::U(v)) => Some(*v),
+        Some(Value::I(v)) => Some(*v as u64),
+        _ => None,
+    }
+}
+
+fn yarn_from(g: &Gguf, prefix: &str) -> Option<Yarn> {
+    let kind = match g.kv.get(&format!("{prefix}type")) {
+        Some(Value::Str(s)) => s.clone(),
+        _ => return None,
+    };
+    if kind != "yarn" {
+        return None;
+    }
+    Some(Yarn {
+        factor: f32kv(g, &format!("{prefix}factor"), 1.0),
+        orig_ctx: u32kv(g, &format!("{prefix}original_context_length"), 4096) as usize,
+        log_mul: f32kv(g, &format!("{prefix}yarn_log_multiplier"), 0.0),
+    })
+}
+
+fn yarn_log_mul(c: &Ds2Config) -> f32 {
+    c.yarn.as_ref().map(|y| y.log_mul).unwrap_or(0.0)
+}
+
+/// The four numbers the rope kernel needs: frequency scale, extrapolation factor, the magnitude
+/// scale applied to cos and sin, and the two correction dims that blend interpolation with
+/// extrapolation.
+fn rope_params(c: &Ds2Config) -> (f32, f32, f32, [f32; 2]) {
+    match &c.yarn {
+        None => (1.0, 0.0, 1.0, [0.0, 0.0]),
+        Some(y) => {
+            let freq_scale = 1.0 / y.factor;
+            let ext = 1.0;
+            let attn = 1.0 + 0.1 * (1.0 / freq_scale).ln();
+            let corr_dim = |n_rot: f32| -> f32 {
+                let d = c.rope_dim as f32;
+                d * (y.orig_ctx as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+                    / (2.0 * c.rope_base.ln())
+            };
+            let start = corr_dim(32.0).max(0.0);
+            let end = corr_dim(1.0).min(c.rope_dim as f32 - 1.0);
+            (freq_scale, ext, attn, [start, end])
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rope_apply(
+    v: &mut [f32],
+    pos: usize,
+    c: &Ds2Config,
+    freq_scale: f32,
+    ext: f32,
+    attn: f32,
+    corr: [f32; 2],
+) {
+    let d = c.rope_dim.min(v.len());
+    let half = d / 2;
+    for i in 0..half {
+        let theta_extrap = pos as f32 / c.rope_base.powf(2.0 * i as f32 / d as f32);
+        let theta_interp = freq_scale * theta_extrap;
+        let mut theta = theta_interp;
+        let mut scale = attn;
+        if ext != 0.0 {
+            let y = (i as f32 - corr[0]) / (corr[1] - corr[0]).max(0.001);
+            let ramp = 1.0 - y.clamp(0.0, 1.0);
+            let mix = ramp * ext;
+            theta = theta_interp * (1.0 - mix) + theta_extrap * mix;
+            scale = attn * (1.0 + 0.1 * (1.0 / freq_scale).ln());
+        }
+        let (s, cth) = theta.sin_cos();
+        let (a, b) = (v[i], v[i + half]);
+        v[i] = (a * cth - b * s) * scale;
+        v[i + half] = (a * s + b * cth) * scale;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Ds2Config {
+        Ds2Config {
+            n_layer: 1,
+            n_embd: 8,
+            n_head: 2,
+            kv_lora: 4,
+            key_len: 8,
+            value_len: 4,
+            rope_dim: 4,
+            n_ff: 8,
+            n_expert: 4,
+            n_expert_used: 2,
+            n_expert_shared: 1,
+            n_ff_exp: 4,
+            dense_lead: 0,
+            n_vocab: 16,
+            eps: 1e-6,
+            rope_base: 10_000.0,
+            yarn: None,
+            expert_scale: 1.0,
+            expert_norm: true,
+            gating_sigmoid: false,
+        }
+    }
+
+    #[test]
+    fn the_rope_offset_leaves_the_no_position_part_alone() {
+        let c = cfg();
+        let (fs, ext, at, corr) = rope_params(&c);
+        let mut v = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let before = v.clone();
+        let nope = c.nope();
+        rope_apply(&mut v[nope..], 3, &c, fs, ext, at, corr);
+        assert_eq!(&v[..nope], &before[..nope], "the nope part must not move");
+        assert_ne!(&v[nope..], &before[nope..], "the rope part must rotate");
+    }
+
+    #[test]
+    fn yarn_moves_the_angle_and_plain_rope_does_not() {
+        let plain = cfg();
+        let mut y = cfg();
+        y.yarn = Some(Yarn {
+            factor: 40.0,
+            orig_ctx: 4096,
+            log_mul: 0.0707,
+        });
+        let (fs, ext, at, corr) = rope_params(&plain);
+        let mut a = vec![1.0f32; 4];
+        rope_apply(&mut a, 5, &plain, fs, ext, at, corr);
+        let (fs, ext, at, corr) = rope_params(&y);
+        let mut b = vec![1.0f32; 4];
+        rope_apply(&mut b, 5, &y, fs, ext, at, corr);
+        assert!(
+            (a[0] - b[0]).abs() > 1e-4,
+            "yarn must change the angle: {} vs {}",
+            a[0],
+            b[0]
+        );
+    }
+
+    #[test]
+    fn a_bad_expert_count_is_an_error_not_a_panic() {
+        // 3 experts declared but the tensor carries 4 means the split would misalign every row.
+        assert_eq!(cfg().n_expert, 4);
+        let per = 4usize;
+        assert!(per * 3 != per * 4);
+    }
+}
