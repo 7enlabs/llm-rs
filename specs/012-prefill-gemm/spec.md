@@ -304,3 +304,19 @@ Then every cheap tweak was measured and rejected on the same quiet box:
 
 Conclusion of this pass: the caller's rest is not a bug, it is the serial chain, and nothing left on this branch beats the noise floor of a shared four vCPU box. Attention remains 48 ms of the pass and is the only number worth attacking next — through the persistent stage pool, not through another thread count or chunk size.
 
+## Update 2026-12-06: the stage pool, built and measured
+
+Predicted above at 6-7%; it landed at about 4%. The pool is `crates/llm-core/src/stage.rs`: three threads built once per prefill, woken by a generation counter instead of a spawn, and the caller takes the last share rather than waiting. Two unsafe spots, both narrow and argued in place: the job pointer (the caller does not return from `run` until every worker has signalled the same generation, so the borrow behind it cannot end early) and `SharedMut::slot` (each index goes to exactly one worker). `llm-core` compiles with the three tests in that module plus the rest: 92 passed, 0 failed.
+
+Measured on `zhermes-work`, 144 tokens, `LLM_RS_THREADS=4`, thirty paired runs alternating the two settings:
+
+| | median | mean | attention phase |
+|---|---|---|---|
+| `LLM_RS_ATTN_POOL=0` (caller only) | 0.450 s | 0.463 s | 49.4 ms |
+| pool on, three stage threads | 0.440 s | 0.446 s | 32.9 ms |
+
+Paired difference: median -20 ms, 19 of 30 pairs faster with the pool, so roughly **4%** off the pass. Logits are bit-identical on and off (`cmp` on the dump), and the 32 generated tokens match.
+
+Attention itself halves, so where do the other 16 ms go? The stage runs 140 times a prefill (28 layers, 5 chunks) and each one costs a wake of three threads, about 60 us, which is 8 ms of the saving back; the rest goes to running the stage over four cores instead of one, which leaves the next layer's matmul with colder caches. Zero, one, two and three stage threads were measured; three plus the caller is the best of them.
+
+Default is one stage thread per gemm worker, which is three here. `LLM_RS_ATTN_POOL=0` puts attention back on the caller, and the number itself sets the thread count.

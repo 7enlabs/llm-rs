@@ -2228,6 +2228,11 @@ impl Model {
         let inv = 1.0 / (hd as f32).sqrt();
         let start = kv.len;
         let batch = batch.max(1);
+        // One stage pool per prefill, not one per attention call: see `stage`.
+        let stage_threads = crate::config::get()
+            .attn_pool
+            .unwrap_or_else(|| pool.map(|p| p.size()).unwrap_or(0));
+        let stage = crate::stage::StagePool::new(stage_threads);
         // One table per position, shared by every head of every layer.
         let rope_tables: Vec<Vec<(f32, f32)>> = (0..tokens.len())
             .map(|i| rope_table(start + i, hd, c.rope_base))
@@ -2303,30 +2308,54 @@ impl Model {
                     }
                 }
                 // Once every row of the chunk is in the cache, a token's attention only reads
-                // rows at or before its own position, so the order no longer matters. Splitting
-                // this over threads was measured and loses, see spec 012: the chain is 0.34 ms a
-                // call and a spawn costs about that much.
+                // rows at or before its own position, so the order no longer matters. This goes
+                // through the stage pool: a spawn per stage was measured and loses, a wake wins,
+                // 49 ms to 33 ms of attention and 20 ms off the pass (spec 012).
                 let t_attn = phase::enabled().then(std::time::Instant::now);
                 let kc: &[u16] = &kv.k;
                 let vc: &[u16] = &kv.v;
                 let ctx = kv.ctx;
-                let mut scores = vec![0f32; ctx];
-                for (b, out) in attns.iter_mut().enumerate() {
-                    attn_one(
-                        c.n_head,
-                        group,
-                        hd,
-                        inv,
-                        ctx,
-                        kv_dim,
-                        li,
-                        start + cursor + b,
-                        kc,
-                        vc,
-                        &qs[b],
-                        &mut scores,
-                        out,
-                    );
+                if stage.workers() > 0 && n > 1 {
+                    let outs = crate::stage::SharedMut::new(&mut attns);
+                    let qs_ref = &qs;
+                    stage.run(n, &move |b| {
+                        let mut scores = vec![0f32; ctx];
+                        let out = unsafe { &mut *outs.slot(b) };
+                        attn_one(
+                            c.n_head,
+                            group,
+                            hd,
+                            inv,
+                            ctx,
+                            kv_dim,
+                            li,
+                            start + cursor + b,
+                            kc,
+                            vc,
+                            &qs_ref[b],
+                            &mut scores,
+                            out,
+                        );
+                    });
+                } else {
+                    let mut scores = vec![0f32; ctx];
+                    for (b, out) in attns.iter_mut().enumerate() {
+                        attn_one(
+                            c.n_head,
+                            group,
+                            hd,
+                            inv,
+                            ctx,
+                            kv_dim,
+                            li,
+                            start + cursor + b,
+                            kc,
+                            vc,
+                            &qs[b],
+                            &mut scores,
+                            out,
+                        );
+                    }
                 }
                 if let Some(tt) = t_attn {
                     phase::add(&phase::ATTN, tt.elapsed().as_nanos());

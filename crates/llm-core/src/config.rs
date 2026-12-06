@@ -57,6 +57,9 @@ pub struct Config {
     pub dump_logits: Option<&'static str>,
     /// `LLM_RS_KINDS_VERBOSE`: per tensor detail in the kinds report.
     pub kinds_verbose: bool,
+    /// `LLM_RS_ATTN_POOL`: threads that share one chunk's attention. Unset means one per gemm
+    /// worker, zero means the caller runs it alone.
+    pub attn_pool: Option<usize>,
     /// `LLM_RS_PREFILL_BATCH`: tokens pushed through one weight pass, 1 disables it.
     pub prefill_batch: usize,
 }
@@ -99,6 +102,9 @@ fn read() -> Config {
             .ok()
             .map(|s| &*Box::leak(s.into_boxed_str())),
         kinds_verbose: std::env::var("LLM_RS_KINDS_VERBOSE").is_ok(),
+        attn_pool: std::env::var("LLM_RS_ATTN_POOL")
+            .ok()
+            .and_then(|v| v.parse().ok()),
         prefill_batch: std::env::var("LLM_RS_PREFILL_BATCH")
             .ok()
             .and_then(|v| v.parse().ok())
