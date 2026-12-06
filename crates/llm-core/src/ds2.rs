@@ -193,12 +193,12 @@ impl Ds2 {
                 yarn_from(g, &p("rope.scaling."))
             },
             expert_scale: f32kv(g, &p("expert_weights_scale"), 1.0),
-            // DeepSeek-V2 normalises the top-k weights (norm_topk_prob in the reference config) and
-            // the file does not always carry the key; without it the mixture comes out small and
-            // every logit sits about a third below the reference.
+            // llama.cpp reads this key with a default of false, and this file does not carry it, so
+            // the reference sums unnormalised weights. Defaulting to true here matched two more of
+            // its top five by luck, not by arithmetic.
             expert_norm: crate::config::get()
                 .ds2_expert_norm
-                .unwrap_or_else(|| boolkv(g, &p("expert_weights_norm"), true)),
+                .unwrap_or_else(|| boolkv(g, &p("expert_weights_norm"), false)),
             gating_sigmoid: matches!(g.kv.get(&p("expert_gating_func")), Some(Value::Str(s)) if s == "sigmoid"),
         };
         if cfg.n_embd == 0 || cfg.n_head == 0 || cfg.key_len == 0 {
