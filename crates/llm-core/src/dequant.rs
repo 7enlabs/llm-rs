@@ -15,20 +15,21 @@ pub const Q6_K_SIZE: usize = 210;
 
 /// Bytes needed to store `n` elements of GGUF type `type_id`.
 ///
-/// `None` covers both a type this reader does not know and a byte count that does not fit in
-/// `u64`: `n * 4` for F32 wraps for a large enough `n`, and the caller would then read a short
-/// buffer while the model expects a full tensor.
+/// The table is not repeated here: the id becomes a name through `gguf::TYPES`, and the block
+/// layout comes from `formats`, which is the module that can actually dequantise it. Before this,
+/// only six ids were listed, so a Q5_K or Q2_K tensor failed in `read_tensor` before the loader's
+/// `Mat::Raw` branch, which handles every other type, could ever see it.
+///
+/// `None` covers a type nobody can decode, a placeholder id ("bo"), and a byte count that does not
+/// fit in `u64`.
 pub fn nbytes(type_id: u32, n: u64) -> Option<u64> {
-    let (block, size) = match type_id {
-        0 => return n.checked_mul(4),
-        1 => return n.checked_mul(2),
-        2 => (QK4_0 as u64, Q4_0_SIZE as u64),
-        8 => (QK8_0 as u64, Q8_0_SIZE as u64),
-        12 => (QK_K as u64, Q4_K_SIZE as u64),
-        14 => (QK_K as u64, Q6_K_SIZE as u64),
-        _ => return None,
-    };
-    n.div_ceil(block).checked_mul(size)
+    let name = crate::gguf::TYPES.get(type_id as usize)?;
+    if !crate::formats::decodable(name) {
+        return None;
+    }
+    let values = crate::formats::block_values(name) as u64;
+    let bytes = crate::formats::block_size(name)? as u64;
+    n.div_ceil(values).checked_mul(bytes)
 }
 
 /// IEEE 754 binary16 to f32, exact for every half value.
@@ -243,5 +244,27 @@ mod tests {
         // F32 of a count this large wraps `n * 4`; it has to come back as None, not as 0.
         assert_eq!(nbytes(0, u64::MAX), None);
         assert_eq!(nbytes(1, 1u64 << 63), None);
+    }
+
+    // The reader and the dequantiser have to agree on which types exist. They disagreed: `formats`
+    // could decode thirteen types while this table listed six, so a Q5_K_M file died in
+    // `read_tensor` instead of reaching the loader's raw branch.
+    #[test]
+    fn every_decodable_type_gets_a_byte_count() {
+        use crate::formats::{block_size, block_values, decodable};
+        let mut decodable_ids = 0;
+        for (id, name) in crate::gguf::TYPES.iter().enumerate() {
+            if !decodable(name) {
+                assert_eq!(nbytes(id as u32, 256), None, "{name} must be refused");
+                continue;
+            }
+            decodable_ids += 1;
+            let want = (256 / block_values(name) * block_size(name).expect(name)) as u64;
+            assert_eq!(nbytes(id as u32, 256), Some(want), "{name}");
+        }
+        assert_eq!(decodable_ids, 13, "the number of types formats can decode");
+        assert_eq!(nbytes(13, 256), Some(176), "Q5_K");
+        assert_eq!(nbytes(10, 256), Some(84), "Q2_K");
+        assert_eq!(nbytes(9, 256), Some(288), "Q8_1");
     }
 }

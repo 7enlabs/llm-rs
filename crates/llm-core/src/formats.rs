@@ -268,6 +268,30 @@ pub fn block_values(kind: &str) -> usize {
     }
 }
 
+/// Whether [`dequant_by_name`] can turn this type into f32 values.
+///
+/// The reader asks this before it spends bytes on a tensor: the loader's `Mat::Raw` branch keeps
+/// the block bytes and the row kernel dequantises by name, so a type this returns false for would
+/// load and then fail on the first token.
+pub fn decodable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "F32"
+            | "F16"
+            | "Q4_0"
+            | "Q4_1"
+            | "Q5_0"
+            | "Q5_1"
+            | "Q8_0"
+            | "Q8_1"
+            | "Q2_K"
+            | "Q3_K"
+            | "Q4_K"
+            | "Q5_K"
+            | "Q6_K"
+    )
+}
+
 /// Dequantize a whole buffer of the given type.
 pub fn dequant_by_name(kind: &str, data: &[u8]) -> Option<Vec<f32>> {
     match kind {
