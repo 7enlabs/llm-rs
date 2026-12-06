@@ -63,6 +63,9 @@ pub struct Config {
 #[derive(Debug)]
 pub struct Phi2Layer {
     pub attn_norm_b: Vec<f32>,
+    /// StableLM-3B normalises before its FFN; the 12B drops this tensor and runs the FFN on the
+    /// attention input instead (parallel residual). The file decides, not the architecture name.
+    pub ffn_norm: Option<(Vec<f32>, Vec<f32>)>,
     pub wo_bias: Vec<f32>,
     pub up_bias: Vec<f32>,
     pub down_bias: Vec<f32>,
@@ -71,7 +74,9 @@ pub struct Phi2Layer {
 #[derive(Debug)]
 pub struct Phi2Arch {
     /// Phi-2 rotates only the first `n_rot` values of each head (32 of 80), the rest stay put.
+    /// StableLM reads its own key, which keeps a quarter of each head still.
     pub n_rot: usize,
+
     pub layers: Vec<Phi2Layer>,
     pub out_norm_b: Vec<f32>,
     pub out_bias: Option<Vec<f32>>,
@@ -633,6 +638,17 @@ pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     }
     let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
     x.iter().zip(w).map(|(a, b)| a * scale * b).collect()
+}
+
+/// Add a bias when the file carries one: Phi-2 and StableLM differ in which projections have it,
+/// and a missing vector must leave the projection alone rather than drop it.
+#[inline]
+pub fn add_bias_opt(dst: &mut [f32], bias: &[f32]) {
+    if bias.len() == dst.len() {
+        for (d, b) in dst.iter_mut().zip(bias) {
+            *d += b;
+        }
+    }
 }
 
 /// Phi-2's normalisation: mean and variance over the row, then a scale, a shift, and a bias.
@@ -2004,15 +2020,27 @@ impl Model {
                     up: take(&mut mats, &b("ffn_up.weight"))?,
                     down: take(&mut mats, &b("ffn_down.weight"))?,
                 });
+                let ffn_norm = if arch == "stablelm" {
+                    match (
+                        f32s.remove(&b("ffn_norm.weight")),
+                        f32s.remove(&b("ffn_norm.bias")),
+                    ) {
+                        (Some(w), Some(bias)) => Some((w, bias)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 pls.push(Phi2Layer {
                     attn_norm_b,
+                    ffn_norm,
                     wo_bias: take(&mut f32s, &b("attn_output.bias"))?,
                     up_bias: take(&mut f32s, &b("ffn_up.bias"))?,
                     down_bias: take(&mut f32s, &b("ffn_down.bias"))?,
                 });
             }
             phi2 = Some(Phi2Arch {
-                n_rot: match g.kv.get("phi2.rope.dimension_count") {
+                n_rot: match g.kv.get(&format!("{arch}.rope.dimension_count")) {
                     Some(Value::U(v)) => *v as usize,
                     _ => cfg.head_dim,
                 },
@@ -2710,18 +2738,42 @@ impl Model {
 
             self.attend(li, &q, &k, &v, kv, &mut attn, &mut scores, pos, None, None);
 
-            let ao = mm(&layer.wo, &quantize(&attn));
-            for ((xi, a), b) in x.iter_mut().zip(&ao).zip(&pl.wo_bias) {
-                *xi += a + b;
+            let mut ao = mm(&layer.wo, &quantize(&attn));
+            add_bias_opt(&mut ao, &pl.wo_bias);
+            for (xi, a) in x.iter_mut().zip(&ao) {
+                *xi += a;
             }
 
-            let mut up = mm(&layer.up, &ha);
-            for (u, b) in up.iter_mut().zip(&pl.up_bias) {
-                *u = gelu(*u + b);
-            }
-            let down = mm(&layer.down, &quantize(&up));
-            for ((xi, d), b) in x.iter_mut().zip(&down).zip(&pl.down_bias) {
-                *xi += d + b;
+            // StableLM 3B normalises before the FFN; without that tensor the FFN reads the same
+            // normalised input the attention used, which is the parallel residual layout.
+            let ha2 = match &pl.ffn_norm {
+                Some((w, bias)) => quantize(&layernorm(&x, w, bias, c.eps)),
+                None => ha.clone(),
+            };
+            // StableLM keeps a gate and multiplies it with silu; Phi-2 has no gate and takes gelu on
+            // the single projection. The tensor decides which block this is.
+            let down = if layer.gate.rows() > 0 {
+                let g = mm(&layer.gate, &ha2);
+                let mut u = mm(&layer.up, &ha2);
+                add_bias_opt(&mut u, &pl.up_bias);
+                let act: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(a, b)| crate::model::silu(*a) * b)
+                    .collect();
+                mm(&layer.down, &quantize(&act))
+            } else {
+                let mut u = mm(&layer.up, &ha2);
+                add_bias_opt(&mut u, &pl.up_bias);
+                for v in u.iter_mut() {
+                    *v = gelu(*v);
+                }
+                mm(&layer.down, &quantize(&u))
+            };
+            let mut down = down;
+            add_bias_opt(&mut down, &pl.down_bias);
+            for (xi, d) in x.iter_mut().zip(&down) {
+                *xi += d;
             }
         }
 
