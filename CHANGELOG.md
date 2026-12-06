@@ -6,6 +6,16 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+- Mistral files run. The tokenizer had to learn the third vocabulary shape: SentencePiece without
+  merges, where the encoder starts from characters and merges the adjacent pair whose
+  concatenation is in the vocabulary, highest piece score first. Reading those scores as costs (a
+  max-sum segmentation) produced 13 pieces for "The capital of France is" where the reference
+  produces 6; the merge order is what they decide, not whether to merge. Verified against
+  llama.cpp on Mistral-7B-Instruct-v0.2 Q2_K: the ids match exactly (`1, 415, 5565, 302, 4843,
+  349`) and top-1 to top-3 logits agree (`5465 13.54 / 264 13.11 / 2651 12.42` against
+  `13.46 / 13.16 / 12.48`). The model answers "The capital of France is" with "Paris, a city".
+- The sequence decoder drops the leading space of a SentencePiece run, as the reference
+  detokeniser does; a completion now reads "Paris. The capital" instead of " Paris. The capital".
 - Qwen2 files run: the loader reads the q, k and v bias Qwen2 carries and adds it to each
   projection in all four passes (decode, chunked prefill, piped prefill, integer prefill). Verified
   against llama.cpp on Qwen2.5-1.5B-Instruct Q4_K_M and the same ids: top-1 to top-4 agree
