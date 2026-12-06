@@ -508,9 +508,27 @@ impl Ds2 {
                     if crate::config::get().attn_stats && li == 0 && hh == 0 && pos + 1 == 6 {
                         // Saturation check: if these scores are tens apart the softmax has already
                         // picked one key, and no weight side hypothesis can explain a logit gap.
-                        let lo = scores.iter().cloned().fold(f32::INFINITY, f32::min);
-                        let hi = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        eprintln!("attn pos={pos} scores lo={lo:.4} hi={hi:.4}");
+                        // Raw scores, recomputed: the softmax below overwrites `scores`, so reading
+                        // them here would print the exponentiated weights, not what came out of the
+                        // dot product.
+                        let mut lo = f32::INFINITY;
+                        let mut hi = f32::NEG_INFINITY;
+                        for j in 0..=pos {
+                            let ko = (j * c.n_head) * c.key_len;
+                            let s = crate::model::dot_f32(
+                                &q[qo..qo + c.key_len],
+                                &keys[ko..ko + c.key_len],
+                            ) * kq;
+                            lo = lo.min(s);
+                            hi = hi.max(s);
+                        }
+                        let w_hi = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let denom: f32 = scores.iter().take(pos + 1).sum();
+                        eprintln!(
+                            "attn pos={pos} raw lo={lo:.4} hi={hi:.4} w0={:.4} wlast={:.4}",
+                            scores[0] / denom,
+                            scores[pos] / denom
+                        );
                     }
                     let vo = hh * c.value_len;
                     attn[vo..vo + c.value_len].fill(0.0);
