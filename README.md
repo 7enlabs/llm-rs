@@ -13,7 +13,7 @@ This is a scaffold with measurements, not a production engine.
 | Tests | 97 passing (`cargo test`), 94 of them in the library |
 | Dependencies | none |
 | Kernels | Q4_0, Q8_0, Q4_K, Q6_K dequant; int8 GEMV for Q8_0, raw and packed; Q4_K v2 and Q6_K v2 row kernels |
-| Model | Qwen3, Qwen2, Llama, Mistral, Phi-2 and Gemma 2: GQA, RoPE, SwiGLU, optional head-norm and biases, Phi-2's own block (LayerNorm with bias, partial RoPE, fused QKV, GELU) and Gemma 2's (four norms per layer, scaled embedding, GeGLU, soft capped scores and logits, sliding window on even layers). Hidden size must be a multiple of 256 |
+| Model | Qwen3, Qwen2, Llama, Mistral, Phi-2, Gemma and Gemma 2: GQA, RoPE, SwiGLU, optional head-norm and biases, Phi-2's own block (LayerNorm with bias, partial RoPE, fused QKV, GELU) Gemma's (scaled embedding, GeGLU) and Gemma 2's (four norms per layer, soft capped scores and logits, sliding window on even layers). Hidden size must be a multiple of 256 |
 | Formats | every ggml block type: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
 | Tokenizer | byte level BPE, SentencePiece BPE and SentencePiece merge-by-score vocabularies from GGUF, the file's BOS and space prefix, round trip 5/5 on mixed English and Vietnamese |
 | Targets | x86-64 (AVX2, AVX-512 VNNI for Q4_K), aarch64 (NEON dot, run in CI), scalar fallback |

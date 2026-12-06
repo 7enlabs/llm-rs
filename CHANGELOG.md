@@ -6,6 +6,17 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Gemma 1
+- `gemma` files run on the same path as `gemma2`: the second adds two normalisations per layer, two
+  soft caps and a sliding window, all read from the file, so one loader covers both. Gemma 1 has
+  two norms per layer and adds the FFN and attention outputs to the residual plain.
+- Verified against llama.cpp on `gemma-2b.Q4_K_M` (MaziyarPanahi): ids identical
+  (`2 714 6037 576 6081 603`), the top five logits in the same order
+  (`7127, 476, 235248, 7023, 573`) with 0.4 absolute gap on values near -13. Text:
+  `The capital of France is` -> `Paris, and the currency is the Euro.` at 33 tok/s.
+- The two vocabularies are a good example of why `add_space_prefix` had to be read from the file:
+  this one keeps the marker (`▁The` = 714), the Gemma 2 file does not (`The` = 651).
+
 ### Gemma 2
 - `gemma2` files load and answer: four RMS normalisations per layer (one after attention, one after
   the feed forward, each on that block's output before the residual), the embedding scaled by the
