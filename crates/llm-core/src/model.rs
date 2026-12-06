@@ -97,7 +97,9 @@ pub struct Phi2Arch {
 /// reads, which costs one syscall more per row and keeps the same result.
 #[derive(Debug)]
 pub struct FileMat {
-    pub file: std::fs::File,
+    /// One handle per tensor, not per expert: a 64 expert layer would otherwise hold 64 handles and
+    /// the 16B file needs 4992 of them, past the default limit of 1024.
+    pub file: std::sync::Arc<std::fs::File>,
     pub offset: u64,
     pub row_bytes: usize,
     pub rows: usize,
@@ -117,7 +119,7 @@ impl FileMat {
         #[cfg(not(unix))]
         {
             use std::io::{Read, Seek, SeekFrom};
-            let mut f = self.file.try_clone()?;
+            let mut f = (*self.file).try_clone()?;
             f.seek(SeekFrom::Start(at))?;
             f.read_exact(buf)?;
         }
