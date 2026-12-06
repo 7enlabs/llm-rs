@@ -416,10 +416,11 @@ impl Ds2 {
             1.0
         };
         let kq = {
-            // The converter writes `yarn_log_multiplier` ten times smaller than the value the
-            // reference uses, and llama.cpp divides by 0.1 when it loads the key. Multiplying by
-            // 0.1 here as well made the term a hundred times too small: the attention came out
-            // cooler and every logit sat about seven points below the reference.
+            // The file writes `yarn_log_multiplier` ten times smaller than the HF value (measured:
+            // 0.0707 against mscale_all_dim 0.707), and llama.cpp reads the key raw, so this is one
+            // of the places the two engines part. Multiplying by 0.1 here as well made the term a
+            // hundred times too small: the attention came out cooler and every logit sat about seven
+            // points below the reference.
             let mscale = attn_scale * kernel * logmul;
             mscale * mscale / (c.key_len as f32).sqrt()
         };
@@ -771,14 +772,23 @@ fn rope_params(c: &Ds2Config) -> (f32, f32, f32, [f32; 2]) {
         Some(y) => {
             let freq_scale = 1.0 / y.factor;
             let ext = 1.0;
-            // llama.cpp builds the rope magnitude as mscale(1)/mscale(all_dims) and then divides
-            // out the factor the rope kernel applies itself (llama-context.cpp, the comment that
-            // cites discussion 7416). Without the second step the cos and sin come out 1.72 times
-            // too large here, which is the whole of the gap this block had against the reference.
+            // Where this number comes from, in llama.cpp at `master` (read 06/12/2026):
+            //   `llama-model.cpp::get_yarn_attn_factor` returns mscale(1)/mscale(log_mul), with
+            //   mscale(x) = 0.1*x*ln(factor)+1 and mscale(1) assumed because the file carries no
+            //   mscale key; `llama-context.cpp` then divides by (1+0.1*ln(factor)), and ggml's
+            //   `rope_yarn` multiplies it back when ext_factor != 0, so the net factor on cos and sin
+            //   is mscale(1)/mscale(log_mul), which is one/all here.
+            //
+            // At factor 40 with this file's stored log_mul the net is 1.0857. HF's
+            // `_compute_yarn_parameters` gives mscale(0.707)/mscale(0.707) = 1.0 for the same file,
+            // because its config sets mscale = mscale_all_dim = 0.707. The two references disagree
+            // and this block matches neither exactly; #79 carries the comparison and the A/B numbers
+            // rather than a claim that it reproduces one of them.
             let factor = 1.0 / freq_scale;
             let one = 0.1 * factor.ln() + 1.0;
-            // The converter stores the multiplier ten times smaller, and llama.cpp divides by 0.1
-            // when it loads the key, so the value the formula wants is ten times the stored one.
+            // The file stores 0.0707 where the HF config says mscale_all_dim = 0.707: read from the
+            // Q2_K file's header (`deepseek2.rope.scaling.yarn_log_multiplier`), not assumed. The
+            // factor of ten is restored here, so `all` is mscale(0.707) = 1.2608, not 1.0261.
             let all = 0.1 * (y.log_mul * 10.0) * factor.ln() + 1.0;
             let attn = (one / all) / one;
             let corr_dim = |n_rot: f32| -> f32 {
