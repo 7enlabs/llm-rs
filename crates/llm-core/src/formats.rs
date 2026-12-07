@@ -33,6 +33,54 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+/// Dot product of one Q2_K row with `x`, block by block, without materialising the row as f32.
+///
+/// The row path dequantises 256 values into a `Vec` and then multiplies them, which writes 8 KB to
+/// memory and allocates, once per row. An expert is 1408 rows, a token touches 6 experts in each of 27
+/// layers, and the phase dump on DeepSeek-V2-Lite Q2_K measured this arm at 14.4 s of a 16 s run while
+/// reading 5.5 GB: it is worth fusing.
+///
+/// The arithmetic is the same expression in the same order as `dequant_q2_k` followed by a sum, so the
+/// result is bit identical and the existing logits dumps stay valid.
+pub fn dot_q2_k_row(blocks: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0f32;
+    let mut y = 0usize;
+    for b in 0..blocks.len() / Q2_K_SIZE {
+        let blk = &blocks[b * Q2_K_SIZE..(b + 1) * Q2_K_SIZE];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16(blk, 80);
+        let dmin = f16(blk, 82);
+        let mut is = 0usize;
+        for n in 0..2 {
+            let q = &qs[n * 32..n * 32 + 32];
+            let mut shift = 0;
+            for _ in 0..4 {
+                let s = scales[is];
+                is += 1;
+                let dl = d * (s & 0x0f) as f32;
+                let ml = dmin * (s >> 4) as f32;
+                for l in 0..16 {
+                    let w = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                    sum += w * x[y + l];
+                }
+                y += 16;
+                let s = scales[is];
+                is += 1;
+                let dl = d * (s & 0x0f) as f32;
+                let ml = dmin * (s >> 4) as f32;
+                for l in 0..16 {
+                    let w = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                    sum += w * x[y + l];
+                }
+                y += 16;
+                shift += 2;
+            }
+        }
+    }
+    sum
+}
+
 pub fn dequant_q2_k(blocks: &[u8]) -> Vec<f32> {
     let nb = blocks.len() / Q2_K_SIZE;
     let mut out = vec![0f32; nb * QK_K];
@@ -381,5 +429,44 @@ mod tests {
         for (kind, size, _) in sizes() {
             assert_eq!(block_size(kind), Some(size), "{kind} size");
         }
+    }
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::*;
+
+    /// The fused dot has to land on the same bits as dequantise-then-multiply, or the logits dumps
+    /// that gate every other change stop being comparable.
+    #[test]
+    fn fused_dot_matches_dequantise_then_multiply() {
+        let mut b = [0u8; Q2_K_SIZE];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        for (i, byte) in b.iter_mut().enumerate() {
+            // Leave the two half floats at the end as sane values: random bits there can encode NaN,
+            // and a NaN payload compares by bits in a way that says nothing about the arithmetic.
+            if i >= 80 {
+                *byte = if i < 82 { 0x00 } else { 0x00 };
+                continue;
+            }
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (seed >> 33) as u8;
+        }
+        // d = 1.0 (0x3C00) and dmin = 0.25 (0x3400), little endian.
+        b[80] = 0x00;
+        b[81] = 0x3C;
+        b[82] = 0x00;
+        b[83] = 0x34;
+
+        let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.011).sin()).collect();
+        let w = dequant_q2_k(&b);
+        let mut want = 0f32;
+        for i in 0..QK_K {
+            want += w[i] * x[i];
+        }
+        let got = dot_q2_k_row(&b, &x);
+        assert_eq!(got.to_bits(), want.to_bits(), "fused {got} vs row {want}");
     }
 }
