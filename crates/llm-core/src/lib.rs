@@ -31,6 +31,7 @@ pub mod quality;
 pub mod quant;
 pub mod stage;
 pub mod state;
+pub mod tensor_map;
 pub mod tokenizer;
 pub mod train;
 
