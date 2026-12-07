@@ -552,6 +552,6 @@ mod attn;
 mod expert;
 mod moe;
 
-pub use attn::{attention_backward, rope_backward};
+pub use attn::{attention_backward, rope_backward, AttnBlock, AttnCache};
 pub use expert::{expert_backward, silu_grad};
 pub use moe::moe_backward;

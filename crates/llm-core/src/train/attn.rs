@@ -220,3 +220,304 @@ mod attention_tests {
         }
     }
 }
+
+/// Rotate one head's vector at one position, neighbouring pairs, `dim = v.len()`.
+fn rope_head(v: &mut [f32], pos: usize, base: f32) {
+    let d = v.len();
+    for i in 0..d / 2 {
+        let theta = pos as f32 / base.powf(2.0 * i as f32 / d as f32);
+        let (s, c) = theta.sin_cos();
+        let (a, b) = (v[2 * i], v[2 * i + 1]);
+        v[2 * i] = a * c - b * s;
+        v[2 * i + 1] = a * s + b * c;
+    }
+}
+
+fn mat_vec(w: &[f32], x: &[f32], d: usize) -> Vec<f32> {
+    let mut out = vec![0f32; d];
+    for o in 0..d {
+        let mut acc = 0f32;
+        for c in 0..d {
+            acc += w[o * d + c] * x[c];
+        }
+        out[o] = acc;
+    }
+    out
+}
+
+/// One attention block over a short sequence: project to q, k, v, rotate per head at its own position,
+/// score with a causal mask, softmax, mix values, project out.
+///
+/// Each piece was verified alone (#104); what is new here is the composition: the mask, the per-head
+/// split, and the fact that the rotation sits between the projection and the score.
+#[derive(Clone)]
+pub struct AttnBlock {
+    pub d: usize,
+    pub n_head: usize,
+    pub wq: Vec<f32>,
+    pub wk: Vec<f32>,
+    pub wv: Vec<f32>,
+    pub wo: Vec<f32>,
+    pub rope_base: f32,
+}
+
+/// What a backward pass needs to hand back to the caller.
+pub struct AttnGrads {
+    pub dxs: Vec<Vec<f32>>,
+    pub dwq: Vec<f32>,
+    pub dwk: Vec<f32>,
+    pub dwv: Vec<f32>,
+    pub dwo: Vec<f32>,
+}
+
+pub struct AttnCache {
+    pub xs: Vec<Vec<f32>>,
+    /// The concatenated head outputs, before `wo`. Needed for `d_wo`.
+    pub att: Vec<Vec<f32>>,
+    pub q: Vec<Vec<f32>>,
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+    pub out: Vec<Vec<f32>>,
+}
+
+impl AttnBlock {
+    pub fn head_dim(&self) -> usize {
+        self.d / self.n_head
+    }
+
+    /// `xs[i]` is the input at position `i`; position `i` may attend to every `j <= i`.
+    pub fn forward(&self, xs: &[Vec<f32>]) -> AttnCache {
+        let t = xs.len();
+        let hd = self.head_dim();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut q = Vec::with_capacity(t);
+        let mut k = Vec::with_capacity(t);
+        let mut v = Vec::with_capacity(t);
+        for (pos, x) in xs.iter().enumerate() {
+            let mut qh = mat_vec(&self.wq, x, self.d);
+            let mut kh = mat_vec(&self.wk, x, self.d);
+            let vh = mat_vec(&self.wv, x, self.d);
+            for h in 0..self.n_head {
+                rope_head(&mut qh[h * hd..(h + 1) * hd], pos, self.rope_base);
+                rope_head(&mut kh[h * hd..(h + 1) * hd], pos, self.rope_base);
+            }
+            q.push(qh);
+            k.push(kh);
+            v.push(vh);
+        }
+
+        let mut att = vec![vec![0f32; self.d]; t];
+        for i in 0..t {
+            for h in 0..self.n_head {
+                let qi = &q[i][h * hd..(h + 1) * hd];
+                let mut s = Vec::with_capacity(i + 1);
+                for kj_full in k.iter().take(i + 1) {
+                    let kj = &kj_full[h * hd..(h + 1) * hd];
+                    let mut acc = 0f32;
+                    for c in 0..hd {
+                        acc += qi[c] * kj[c];
+                    }
+                    s.push(scale * acc);
+                }
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut e: Vec<f32> = s.iter().map(|z| (z - mx).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                for z in e.iter_mut() {
+                    *z /= sum;
+                }
+                for (j, pj) in e.iter().enumerate() {
+                    for c in 0..hd {
+                        att[i][h * hd + c] += pj * v[j][h * hd + c];
+                    }
+                }
+            }
+        }
+        let out: Vec<Vec<f32>> = att.iter().map(|a| mat_vec(&self.wo, a, self.d)).collect();
+        AttnCache {
+            xs: xs.to_vec(),
+            att,
+            q,
+            k,
+            v,
+            out,
+        }
+    }
+
+    /// Gradients for `L = sum_i dout[i] . out[i]`.
+    pub fn backward(&self, cache: &AttnCache, dout: &[Vec<f32>]) -> AttnGrads {
+        let t = cache.out.len();
+        let hd = self.head_dim();
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        let mut d_att = vec![vec![0f32; self.d]; t];
+        let mut dwo = vec![0f32; self.d * self.d];
+        for i in 0..t {
+            for o in 0..self.d {
+                let g = dout[i][o];
+                if g == 0.0 {
+                    continue;
+                }
+                for c in 0..self.d {
+                    dwo[o * self.d + c] += g * cache.att[i][c];
+                    d_att[i][c] += self.wo[o * self.d + c] * g;
+                }
+            }
+        }
+
+        let mut dq = vec![vec![0f32; self.d]; t];
+        let mut dk = vec![vec![0f32; self.d]; t];
+        let mut dv = vec![vec![0f32; self.d]; t];
+
+        for i in 0..t {
+            for h in 0..self.n_head {
+                let keys: Vec<Vec<f32>> = (0..=i)
+                    .map(|j| cache.k[j][h * hd..(h + 1) * hd].to_vec())
+                    .collect();
+                let values: Vec<Vec<f32>> = (0..=i)
+                    .map(|j| cache.v[j][h * hd..(h + 1) * hd].to_vec())
+                    .collect();
+                let qi = cache.q[i][h * hd..(h + 1) * hd].to_vec();
+                let douti = d_att[i][h * hd..(h + 1) * hd].to_vec();
+                let (dqi, dkj, dvj) = attention_backward(&qi, &keys, &values, scale, &douti);
+                for c in 0..hd {
+                    dq[i][h * hd + c] += dqi[c];
+                }
+                for (slot, j) in (0..=i).enumerate() {
+                    for c in 0..hd {
+                        dk[j][h * hd + c] += dkj[slot][c];
+                        dv[j][h * hd + c] += dvj[slot][c];
+                    }
+                }
+            }
+        }
+
+        for i in 0..t {
+            for h in 0..self.n_head {
+                rope_backward(&mut dq[i][h * hd..(h + 1) * hd], i, self.rope_base, hd);
+                rope_backward(&mut dk[i][h * hd..(h + 1) * hd], i, self.rope_base, hd);
+            }
+        }
+
+        let mut dwq = vec![0f32; self.d * self.d];
+        let mut dwk = vec![0f32; self.d * self.d];
+        let mut dwv = vec![0f32; self.d * self.d];
+        let mut dxs = vec![vec![0f32; self.d]; t];
+        for i in 0..t {
+            let x = &cache.xs[i];
+            for o in 0..self.d {
+                for c in 0..self.d {
+                    dwq[o * self.d + c] += dq[i][o] * x[c];
+                    dwk[o * self.d + c] += dk[i][o] * x[c];
+                    dwv[o * self.d + c] += dv[i][o] * x[c];
+                    dxs[i][c] += self.wq[o * self.d + c] * dq[i][o]
+                        + self.wk[o * self.d + c] * dk[i][o]
+                        + self.wv[o * self.d + c] * dv[i][o];
+                }
+            }
+        }
+        AttnGrads {
+            dxs,
+            dwq,
+            dwk,
+            dwv,
+            dwo,
+        }
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+    use crate::train::support::vals;
+
+    fn block(d: usize, n_head: usize) -> AttnBlock {
+        AttnBlock {
+            d,
+            n_head,
+            wq: vals(d * d, 200, -0.5, 0.5),
+            wk: vals(d * d, 201, -0.5, 0.5),
+            wv: vals(d * d, 202, -0.5, 0.5),
+            wo: vals(d * d, 203, -0.5, 0.5),
+            rope_base: 10_000.0,
+        }
+    }
+
+    /// The whole block, every parameter, against a central difference. The mask, the head split and the
+    /// rotation all sit inside this one comparison, so a wrong mask or an un-rotated gradient shows up.
+    #[test]
+    fn block_gradients_match_finite_differences() {
+        let (d, n_head, t) = (4usize, 2usize, 3usize);
+        let b = block(d, n_head);
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 210 + i as u64, -2.5, 2.5)).collect();
+        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 220 + i as u64, -2.5, 2.5)).collect();
+        // h = 5e-3 balances truncation against f32 roundoff for a central difference here;
+        // at 1e-3 the roundoff alone was about 1% on the smaller gradients.
+        let h = 5e-3f32;
+
+        let loss = |b: &AttnBlock, xs: &[Vec<f32>]| -> f32 {
+            let c = b.forward(xs);
+            c.out
+                .iter()
+                .zip(&ws)
+                .map(|(o, w)| o.iter().zip(w).map(|(a, x)| a * x).sum::<f32>())
+                .sum()
+        };
+
+        let c = b.forward(&xs);
+        let g = b.backward(&c, &ws);
+
+        // Collected, then compared: the floor has to scale with the gradients in this run, because some
+        // of them are 1e-5 and an absolute floor at 0.02 (the first version) let a broken piece pass.
+        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
+        let mut check = |name: String, got: f32, num: f32| {
+            pairs.push((name, got, num));
+        };
+
+        for i in 0..t {
+            for c2 in 0..d {
+                let mut xp = xs.clone();
+                xp[i][c2] += h;
+                let mut xm = xs.clone();
+                xm[i][c2] -= h;
+                let num = (loss(&b, &xp) - loss(&b, &xm)) / (2.0 * h);
+                check(format!("dx[{i}][{c2}]"), g.dxs[i][c2], num);
+            }
+        }
+        for k in 0..d * d {
+            for which in 0..4 {
+                let mut bp = b.clone();
+                let mut bm = b.clone();
+                {
+                    let m = match which {
+                        0 => (&mut bp.wq, &mut bm.wq),
+                        1 => (&mut bp.wk, &mut bm.wk),
+                        2 => (&mut bp.wv, &mut bm.wv),
+                        _ => (&mut bp.wo, &mut bm.wo),
+                    };
+                    m.0[k] += h;
+                    m.1[k] -= h;
+                }
+                let num = (loss(&bp, &xs) - loss(&bm, &xs)) / (2.0 * h);
+                let got = match which {
+                    0 => g.dwq[k],
+                    1 => g.dwk[k],
+                    2 => g.dwv[k],
+                    _ => g.dwo[k],
+                };
+                check(format!("d{which}[{k}]"), got, num);
+            }
+        }
+
+        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
+        assert!(
+            scale > 1e-3,
+            "the loss is too flat to test anything: {scale}"
+        );
+        for (name, got, num) in &pairs {
+            assert!(
+                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
+                "{name}: {got} vs {num}"
+            );
+        }
+    }
+}
