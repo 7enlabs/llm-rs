@@ -439,6 +439,10 @@ impl Ds2 {
             if trace {
                 eprintln!("trace x{li} {:.6}", norm2(&x));
             }
+            if li == 0 && pos == 5 && crate::config::get().ds2_dump_vec {
+                dump_f32("llmrs_x0.bin", &x);
+            }
+
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
 
             let qv = mv(&layer.wq, &h);
@@ -560,6 +564,9 @@ impl Ds2 {
             if trace {
                 eprintln!("trace a{li} {:.6}", norm2(&attn_out));
             }
+            if li == 0 && pos == 5 && crate::config::get().ds2_dump_vec {
+                dump_f32("llmrs_a0.bin", &attn_out);
+            }
 
             let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
             if trace && li == 0 && pos == 5 {
@@ -665,6 +672,9 @@ impl Ds2 {
                 eprintln!("trace f{li} {:.6}", norm2(&out));
             }
             x = ffn_inp;
+            if li == 0 && pos == 5 && crate::config::get().ds2_dump_vec {
+                dump_f32("llmrs_x1.bin", &x);
+            }
         }
 
         if trace && pos == 5 {
@@ -697,6 +707,17 @@ impl Ds2 {
 
 fn norm2(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// Write a vector as raw little-endian f32, for comparing against another engine's tensor dump.
+fn dump_f32(name: &str, v: &[f32]) {
+    let dir = std::path::Path::new("/tmp/llmrs-dump");
+    let _ = std::fs::create_dir_all(dir);
+    let mut b = Vec::with_capacity(v.len() * 4);
+    for x in v {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+    let _ = std::fs::write(dir.join(name), b);
 }
 
 fn experts(
