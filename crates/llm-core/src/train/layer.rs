@@ -1,0 +1,414 @@
+//! One transformer layer with a mixture of experts, and its backward.
+//!
+//! Every part was verified alone: attention (#108), routing and expert mixing (#105), the expert MLP
+//! (#106), rmsnorm (#102). This module is the composition, and the two norm placements are where a
+//! pre-norm layer is easiest to get wrong: the residual is added *outside* the norm, so the gradient
+//! reaches the residual twice, once through the block and once straight through.
+
+use super::attn::{AttnBlock, AttnCache, AttnGrads};
+use super::expert::expert_backward;
+use super::moe::moe_backward;
+use super::rmsnorm_backward;
+use crate::model::rmsnorm;
+
+pub struct Expert {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+pub struct Layer {
+    pub d: usize,
+    pub d_hid: usize,
+    pub eps: f32,
+    pub attn: AttnBlock,
+    /// Weight of the norm before attention.
+    pub norm1: Vec<f32>,
+    /// Weight of the norm before the experts.
+    pub norm2: Vec<f32>,
+    pub router: Vec<Vec<f32>>,
+    pub experts: Vec<Expert>,
+    pub top_k: usize,
+}
+
+pub struct LayerCache {
+    pub xs: Vec<Vec<f32>>,
+    pub hn1: Vec<Vec<f32>>,
+    pub x1: Vec<Vec<f32>>,
+    pub hn2: Vec<Vec<f32>>,
+    pub attn: AttnCache,
+    pub selected: Vec<Vec<usize>>,
+    pub expert_out: Vec<Vec<Vec<f32>>>,
+    pub out: Vec<Vec<f32>>,
+}
+
+/// The gradient of a layer, one field per parameter, in the same shape the forward consumed.
+pub struct LayerGrads {
+    pub dxs: Vec<Vec<f32>>,
+    pub d_norm1: Vec<f32>,
+    pub d_norm2: Vec<f32>,
+    pub d_attn: AttnGrads,
+    pub d_router: Vec<Vec<f32>>,
+    pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+}
+
+impl Layer {
+    fn select(&self, hn: &[f32]) -> Vec<usize> {
+        let mut scored: Vec<(usize, f32)> = self
+            .router
+            .iter()
+            .enumerate()
+            .map(|(e, row)| {
+                let mut acc = 0f32;
+                for (i, w) in row.iter().enumerate() {
+                    acc += w * hn[i];
+                }
+                (e, acc)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored
+            .into_iter()
+            .take(self.top_k)
+            .map(|(e, _)| e)
+            .collect()
+    }
+
+    pub fn forward(&self, xs: &[Vec<f32>]) -> LayerCache {
+        let t = xs.len();
+        let hn1: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| rmsnorm(x, &self.norm1, self.eps))
+            .collect();
+        let attn = self.attn.forward(&hn1);
+        let x1: Vec<Vec<f32>> = (0..t)
+            .map(|i| xs[i].iter().zip(&attn.out[i]).map(|(a, b)| a + b).collect())
+            .collect();
+        let hn2: Vec<Vec<f32>> = x1
+            .iter()
+            .map(|x| rmsnorm(x, &self.norm2, self.eps))
+            .collect();
+
+        let mut selected = Vec::with_capacity(t);
+        let mut expert_out = Vec::with_capacity(t);
+        let mut out = Vec::with_capacity(t);
+        for i in 0..t {
+            let picked = self.select(&hn2[i]);
+            let outs: Vec<Vec<f32>> = picked
+                .iter()
+                .map(|&e| {
+                    let ex = &self.experts[e];
+                    expert_forward(&hn2[i], ex, self.d, self.d_hid)
+                })
+                .collect();
+            // The mix, with the same probabilities the gate produced.
+            let p = gate_probs(&self.router, &hn2[i]);
+            let mut mixed = vec![0f32; self.d];
+            for (slot, &e) in picked.iter().enumerate() {
+                for c in 0..self.d {
+                    mixed[c] += p[e] * outs[slot][c];
+                }
+            }
+            let row: Vec<f32> = (0..self.d).map(|c| x1[i][c] + mixed[c]).collect();
+            selected.push(picked);
+            expert_out.push(outs);
+            out.push(row);
+        }
+        LayerCache {
+            xs: xs.to_vec(),
+            hn1,
+            x1,
+            hn2,
+            attn,
+            selected,
+            expert_out,
+            out,
+        }
+    }
+
+    pub fn backward(&self, cache: &LayerCache, dout: &[Vec<f32>]) -> LayerGrads {
+        let t = dout.len();
+        let mut d_x1: Vec<Vec<f32>> = dout.to_vec();
+        let mut d_router = vec![vec![0f32; self.d]; self.router.len()];
+        let mut d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = self
+            .experts
+            .iter()
+            .map(|e| {
+                (
+                    vec![0f32; e.gate.len()],
+                    vec![0f32; e.up.len()],
+                    vec![0f32; e.down.len()],
+                )
+            })
+            .collect();
+        let mut d_hn2 = vec![vec![0f32; self.d]; t];
+
+        for i in 0..t {
+            let (dr, d_exp_out, d_hn_route) = moe_backward(
+                &self.router,
+                &cache.hn2[i],
+                &cache.selected[i],
+                &cache.expert_out[i],
+                dout[i].as_slice(),
+            );
+            for (e, row) in dr.iter().enumerate() {
+                for c in 0..self.d {
+                    d_router[e][c] += row[c];
+                }
+            }
+            for c in 0..self.d {
+                d_hn2[i][c] += d_hn_route[c];
+            }
+            for (slot, &e) in cache.selected[i].iter().enumerate() {
+                let ex = &self.experts[e];
+                let (dx, dg, du, dd) = expert_backward(
+                    &cache.hn2[i],
+                    &ex.gate,
+                    &ex.up,
+                    &ex.down,
+                    self.d,
+                    self.d_hid,
+                    &d_exp_out[slot],
+                );
+                for c in 0..self.d {
+                    d_hn2[i][c] += dx[c];
+                }
+                let acc = &mut d_experts[e];
+                for (a, b) in acc.0.iter_mut().zip(dg) {
+                    *a += b;
+                }
+                for (a, b) in acc.1.iter_mut().zip(du) {
+                    *a += b;
+                }
+                for (a, b) in acc.2.iter_mut().zip(dd) {
+                    *a += b;
+                }
+            }
+        }
+
+        let mut d_norm2 = vec![0f32; self.d];
+        for i in 0..t {
+            let (dx, dw) = rmsnorm_backward(&cache.x1[i], &self.norm2, self.eps, &d_hn2[i]);
+            for c in 0..self.d {
+                d_x1[i][c] += dx[c];
+                d_norm2[c] += dw[c];
+            }
+        }
+
+        // Attention branch: the same residual gradient also flows into the block.
+        let g = self.attn.backward(&cache.attn, &d_x1);
+        let mut d_norm1 = vec![0f32; self.d];
+        let mut dxs = d_x1.clone();
+        for (i, row) in dxs.iter_mut().enumerate() {
+            let (dx, dw) = rmsnorm_backward(&cache.xs[i], &self.norm1, self.eps, &g.dxs[i]);
+            for (c, v) in row.iter_mut().enumerate() {
+                *v += dx[c];
+                d_norm1[c] += dw[c];
+            }
+        }
+        LayerGrads {
+            dxs,
+            d_norm1,
+            d_norm2,
+            d_attn: g,
+            d_router,
+            d_experts,
+        }
+    }
+}
+
+fn gate_probs(router: &[Vec<f32>], hn: &[f32]) -> Vec<f32> {
+    let mut logits: Vec<f32> = router
+        .iter()
+        .map(|row| row.iter().zip(hn).map(|(w, x)| w * x).sum())
+        .collect();
+    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    for v in logits.iter_mut() {
+        *v = (*v - mx).exp();
+    }
+    let sum: f32 = logits.iter().sum();
+    for v in logits.iter_mut() {
+        *v /= sum;
+    }
+    logits
+}
+
+fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
+    let mut act = vec![0f32; d_hid];
+    for (h, slot) in act.iter_mut().enumerate() {
+        let grow = &ex.gate[h * d..(h + 1) * d];
+        let urow = &ex.up[h * d..(h + 1) * d];
+        let mut g = 0f32;
+        let mut u = 0f32;
+        for ((gw, xv), (uw, _)) in grow.iter().zip(x).zip(urow.iter().zip(x)) {
+            g += gw * xv;
+            u += uw * xv;
+        }
+        *slot = crate::model::silu(g) * u;
+    }
+    let mut out = vec![0f32; d];
+    for (o, slot) in out.iter_mut().enumerate() {
+        let row = &ex.down[o * d_hid..(o + 1) * d_hid];
+        *slot = row.iter().zip(&act).map(|(w, a)| w * a).sum();
+    }
+    out
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::super::support::vals;
+    use super::*;
+
+    fn build() -> Layer {
+        let (d, n_head, d_hid, n_expert) = (4usize, 2usize, 3usize, 3usize);
+        Layer {
+            d,
+            d_hid,
+            eps: 1e-6,
+            attn: AttnBlock {
+                d,
+                n_head,
+                wq: vals(d * d, 400, -0.5, 0.5),
+                wk: vals(d * d, 401, -0.5, 0.5),
+                wv: vals(d * d, 402, -0.5, 0.5),
+                wo: vals(d * d, 403, -0.5, 0.5),
+                rope_base: 10_000.0,
+            },
+            norm1: vals(d, 404, 1.0, 1.6),
+            norm2: vals(d, 405, 1.0, 1.6),
+            router: (0..n_expert)
+                .map(|e| vals(d, 410 + e as u64, -0.5, 0.5))
+                .collect(),
+            experts: (0..n_expert)
+                .map(|e| Expert {
+                    gate: vals(d_hid * d, 420 + e as u64, -0.5, 0.5),
+                    up: vals(d_hid * d, 430 + e as u64, -0.5, 0.5),
+                    down: vals(d * d_hid, 440 + e as u64, -0.5, 0.5),
+                })
+                .collect(),
+            top_k: 2,
+        }
+    }
+
+    /// Every parameter of a whole layer against a central difference: two norms, the routing, the experts,
+    /// and the four attention projections. The residuals are included by construction, because dropping
+    /// one changes `dxs` and every norm gradient.
+    #[test]
+    fn layer_gradients_match_finite_differences() {
+        let l = build();
+        let t = 2usize;
+        let d = l.d;
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 450 + i as u64, -2.0, 2.0)).collect();
+        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 460 + i as u64, -2.0, 2.0)).collect();
+        let h = 5e-3f32;
+
+        let loss = |l: &Layer, xs: &[Vec<f32>]| -> f32 {
+            let c = l.forward(xs);
+            c.out
+                .iter()
+                .zip(&ws)
+                .map(|(o, w)| o.iter().zip(w).map(|(a, x)| a * x).sum::<f32>())
+                .sum()
+        };
+
+        let c = l.forward(&xs);
+        let g = l.backward(&c, &ws);
+        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
+
+        for i in 0..t {
+            for k in 0..d {
+                let mut xp = xs.clone();
+                xp[i][k] += h;
+                let mut xm = xs.clone();
+                xm[i][k] -= h;
+                let num = (loss(&l, &xp) - loss(&l, &xm)) / (2.0 * h);
+                pairs.push((format!("dx[{i}][{k}]"), g.dxs[i][k], num));
+            }
+        }
+        for k in 0..d {
+            let mut lp = build();
+            let mut lm = build();
+            lp.norm1[k] += h;
+            lm.norm1[k] -= h;
+            let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+            pairs.push((format!("dnorm1[{k}]"), g.d_norm1[k], num));
+
+            let mut lp = build();
+            let mut lm = build();
+            lp.norm2[k] += h;
+            lm.norm2[k] -= h;
+            let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+            pairs.push((format!("dnorm2[{k}]"), g.d_norm2[k], num));
+        }
+        for e in 0..l.router.len() {
+            for k in 0..d {
+                let mut lp = build();
+                let mut lm = build();
+                lp.router[e][k] += h;
+                lm.router[e][k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("drouter[{e}][{k}]"), g.d_router[e][k], num));
+            }
+        }
+        for e in 0..l.experts.len() {
+            for k in 0..l.experts[e].gate.len() {
+                let (mut lp, mut lm) = (build(), build());
+                lp.experts[e].gate[k] += h;
+                lm.experts[e].gate[k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("dgate[{e}][{k}]"), g.d_experts[e].0[k], num));
+
+                let (mut lp, mut lm) = (build(), build());
+                lp.experts[e].up[k] += h;
+                lm.experts[e].up[k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("dup[{e}][{k}]"), g.d_experts[e].1[k], num));
+            }
+            for k in 0..l.experts[e].down.len() {
+                let (mut lp, mut lm) = (build(), build());
+                lp.experts[e].down[k] += h;
+                lm.experts[e].down[k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("ddown[{e}][{k}]"), g.d_experts[e].2[k], num));
+            }
+        }
+        // All four attention projections, not only `wq`: the wiring here hands `AttnBlock` its upstream
+        // gradient, and a mistake in that hand-off can leave `dwk` or `dwo` wrong while `dwq` looks fine.
+        for which in 0..4usize {
+            let n = l.attn.wq.len();
+            for k in 0..n {
+                let (mut lp, mut lm) = (build(), build());
+                {
+                    let (a, b) = match which {
+                        0 => (&mut lp.attn.wq, &mut lm.attn.wq),
+                        1 => (&mut lp.attn.wk, &mut lm.attn.wk),
+                        2 => (&mut lp.attn.wv, &mut lm.attn.wv),
+                        _ => (&mut lp.attn.wo, &mut lm.attn.wo),
+                    };
+                    a[k] += h;
+                    b[k] -= h;
+                }
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                let got = match which {
+                    0 => g.d_attn.dwq[k],
+                    1 => g.d_attn.dwk[k],
+                    2 => g.d_attn.dwv[k],
+                    _ => g.d_attn.dwo[k],
+                };
+                pairs.push((format!("dattn{which}[{k}]"), got, num));
+            }
+        }
+
+        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
+        assert!(
+            scale > 1e-2,
+            "the loss is too flat to test anything: {scale}"
+        );
+        for (name, got, num) in &pairs {
+            assert!(
+                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
+                "{name}: {got} vs {num}"
+            );
+        }
+    }
+}
