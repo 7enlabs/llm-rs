@@ -402,6 +402,12 @@ impl Ds2 {
             }
         };
         let (freq_scale, ext, attn_scale, corr) = rope_params(c);
+        if crate::config::get().ds2_trace && pos + 1 == 6 {
+            eprintln!(
+                "trace rope base={} dim={} freq_scale={} ext={} attn={:.6} corr={:.4},{:.4}",
+                c.rope_base, c.rope_dim, freq_scale, ext, attn_scale, corr[0], corr[1]
+            );
+        }
         // The two multipliers llama.cpp folds into the score scale: the one the kernel applies to
         // cos and sin, and the one that comes from the log multiplier.
         let factor = 1.0 / freq_scale;
@@ -450,6 +456,11 @@ impl Ds2 {
             let kvp = mv(&layer.wkv_a, &h);
             let mut kv_cmpr = kvp[..c.kv_lora].to_vec();
             let mut k_pe = kvp[c.kv_lora..].to_vec();
+            let dump = li == 0 && pos == 5 && crate::config::get().ds2_dump_vec;
+            if dump {
+                dump_f32("llmrs_q_pre.bin", &q);
+                dump_f32("llmrs_kpe_pre.bin", &k_pe);
+            }
             rope_apply(&mut k_pe, pos, c, freq_scale, ext, attn_scale, corr);
             kv_cmpr = rmsnorm(&kv_cmpr, &layer.kv_a_norm, c.eps);
 
@@ -467,8 +478,15 @@ impl Ds2 {
                     corr,
                 );
             }
+            if dump {
+                dump_f32("llmrs_q_post.bin", &q);
+                dump_f32("llmrs_kpe_post.bin", &k_pe);
+            }
 
             let kv = mv(&layer.wkv_b, &kv_cmpr);
+            if dump {
+                dump_f32("llmrs_kv.bin", &kv);
+            }
             let row = c.nope() + c.value_len;
             {
                 let mut keys = self.keys.borrow_mut();
@@ -882,9 +900,9 @@ fn rope_apply(
             scale = attn * (1.0 + 0.1 * (1.0 / freq_scale).ln());
         }
         let (s, cth) = theta.sin_cos();
-        let (a, b) = (v[i], v[i + half]);
-        v[i] = (a * cth - b * s) * scale;
-        v[i + half] = (a * s + b * cth) * scale;
+        let (a, b) = (v[2 * i], v[2 * i + 1]);
+        v[2 * i] = (a * cth - b * s) * scale;
+        v[2 * i + 1] = (a * s + b * cth) * scale;
     }
 }
 
@@ -931,10 +949,10 @@ mod tests {
 
     #[test]
     fn yarn_moves_the_angle_and_plain_rope_does_not() {
-        // rope_apply rotates the pair (v[i], v[i + half]), so with a 4 dim head i = 0 lives at
-        // indices 0 and 2, and i = 1 at 1 and 3. The ramp only mixes interpolation into the dims
+        // rope_apply rotates neighbouring pairs (2i, 2i + 1), so with a 4 dim head i = 0 lives at
+        // indices 0 and 1, and i = 1 at 2 and 3. The ramp only mixes interpolation into the dims
         // above corr[0] (0.654 for this head), so i = 0 is pure extrapolation and its angle equals
-        // plain rope's: comparing it compares magnitudes. i = 1 falls inside the ramp, so index 1 is
+        // plain rope's: comparing it compares magnitudes. i = 1 falls inside the ramp, so index 2 is
         // where yarn actually moves the angle.
         let plain = cfg();
         let mut y = cfg();
@@ -950,10 +968,32 @@ mod tests {
         let mut b = vec![1.0f32; 4];
         rope_apply(&mut b, 5, &y, fs, ext, at, corr);
         assert!(
-            (a[1] - b[1]).abs() > 1e-4,
+            (a[2] - b[2]).abs() > 1e-4,
             "yarn must change the angle: {} vs {}",
-            a[1],
-            b[1]
+            a[2],
+            b[2]
+        );
+    }
+
+    /// The file is written in the layout llama.cpp's converter produces: neighbouring pairs, so the
+    /// rotation mixes index 2i with 2i + 1. Rotating halves instead (`v[i]` with `v[i + half]`) is
+    /// the HF safetensors layout, and on a GGUF it turns the attention output 33 degrees: cosine
+    /// 0.8358 against llama.cpp on layer 0, which is what #88 measured.
+    #[test]
+    fn rope_rotates_neighbouring_pairs() {
+        let c = cfg();
+        let (fs, ext, at, corr) = rope_params(&c);
+        let mut v = vec![0f32; c.rope_dim];
+        v[0] = 1.0;
+        rope_apply(&mut v, 1, &c, fs, ext, at, corr);
+        // pos 1, no yarn: the angle of pair 0 is pos / base^0 = 1 radian.
+        assert!((v[0] - 1.0f32.cos()).abs() < 1e-5, "v[0] = {}", v[0]);
+        assert!((v[1] - 1.0f32.sin()).abs() < 1e-5, "v[1] = {}", v[1]);
+        let half = c.rope_dim / 2;
+        assert!(
+            v[half].abs() < 1e-6,
+            "the half split partner must stay zero, got {}",
+            v[half]
         );
     }
 
