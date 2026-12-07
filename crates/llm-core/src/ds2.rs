@@ -455,7 +455,7 @@ impl Ds2 {
             if trace {
                 eprintln!("trace x{li} {:.6}", norm2(&x));
             }
-            if li == 0
+            if li == crate::config::get().ds2_dump_layer
                 && pos == crate::config::get().ds2_dump_pos
                 && crate::config::get().ds2_dump_vec
             {
@@ -609,7 +609,7 @@ impl Ds2 {
             if trace {
                 eprintln!("trace a{li} {:.6}", norm2(&attn_out));
             }
-            if li == 0
+            if li == crate::config::get().ds2_dump_layer
                 && pos == crate::config::get().ds2_dump_pos
                 && crate::config::get().ds2_dump_vec
             {
@@ -617,7 +617,10 @@ impl Ds2 {
             }
 
             let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
-            if trace && li == 0 && pos == crate::config::get().ds2_dump_pos {
+            if trace
+                && li == crate::config::get().ds2_dump_layer
+                && pos == crate::config::get().ds2_dump_pos
+            {
                 eprintln!("trace attn {:.6}", norm2(&ffn_inp));
             }
             let hn = rmsnorm(&ffn_inp, &layer.ffn_norm, c.eps);
@@ -713,14 +716,17 @@ impl Ds2 {
             for i in 0..c.n_embd {
                 ffn_inp[i] += out[i];
             }
-            if trace && li == 0 && pos == crate::config::get().ds2_dump_pos {
+            if trace
+                && li == crate::config::get().ds2_dump_layer
+                && pos == crate::config::get().ds2_dump_pos
+            {
                 eprintln!("trace ffn {:.6}", norm2(&ffn_inp));
             }
             if trace {
                 eprintln!("trace f{li} {:.6}", norm2(&out));
             }
             x = ffn_inp;
-            if li == 0
+            if li == crate::config::get().ds2_dump_layer
                 && pos == crate::config::get().ds2_dump_pos
                 && crate::config::get().ds2_dump_vec
             {

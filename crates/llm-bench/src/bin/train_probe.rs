@@ -24,6 +24,116 @@ fn f32kv(g: &Gguf, key: &str, dflt: f32) -> f32 {
     }
 }
 
+/// Compare one layer's output against the engine's own dump for the same layer and position.
+/// The dimensions and mixture settings one layer needs, read from the gguf metadata.
+fn layer_dims(g: &Gguf) -> (MlaDims, usize, usize, usize, usize, f32) {
+    let d = u32kv(g, "deepseek2.embedding_length", 0) as usize;
+    let key_len = u32kv(g, "deepseek2.attention.key_length", 0) as usize;
+    let rope_dim = u32kv(g, "deepseek2.rope.dimension_count", 0) as usize;
+    let dims = MlaDims {
+        d,
+        n_head: u32kv(g, "deepseek2.attention.head_count", 0) as usize,
+        nope: key_len.saturating_sub(rope_dim),
+        rope_dim,
+        value_len: u32kv(g, "deepseek2.attention.value_length", 0) as usize,
+        kv_lora: u32kv(g, "deepseek2.attention.kv_lora_rank", 0) as usize,
+        eps: f32kv(g, "deepseek2.attention.layer_norm_rms_epsilon", 1e-6),
+        rope_base: f32kv(g, "deepseek2.rope.freq_base", 10_000.0),
+    };
+    (
+        dims,
+        u32kv(g, "deepseek2.expert_feed_forward_length", 0) as usize,
+        u32kv(g, "deepseek2.expert_count", 0) as usize,
+        u32kv(g, "deepseek2.expert_used_count", 0) as usize,
+        u32kv(g, "deepseek2.expert_shared_count", 0) as usize,
+        f32kv(g, "deepseek2.expert_weights_scale", 1.0),
+    )
+}
+
+fn compare_layer(g: &Gguf, path: &str, il: usize, x0: &str, x1: &str) {
+    use llm_core::train::GgufLayer;
+    let (dims, d_hid, n_expert, top_k, n_shared, scale) = layer_dims(g);
+    let d = dims.d;
+    println!("layer {il}: d={d} experts={n_expert} top_k={top_k} d_hid={d_hid} shared={n_shared} scale={scale}");
+    let t = std::time::Instant::now();
+    let l = GgufLayer::from_gguf(
+        g,
+        path,
+        il,
+        dims,
+        d_hid,
+        d_hid * n_shared,
+        n_expert,
+        top_k,
+        scale,
+        false,
+    )
+    .expect("load layer");
+    println!("loaded in {:.2} s", t.elapsed().as_secs_f64());
+
+    let x = read_f32(x0);
+    let want = read_f32(x1);
+    let t2 = std::time::Instant::now();
+    let got = l.forward_pos0(&x);
+    println!(
+        "forward (attention + moe) in {:.2} s",
+        t2.elapsed().as_secs_f64()
+    );
+
+    let n = got.len().min(want.len());
+    let mean = (0..n).map(|i| (got[i] - want[i]).abs()).sum::<f32>() / n as f32;
+    let max = (0..n)
+        .map(|i| (got[i] - want[i]).abs())
+        .fold(0f32, f32::max);
+    let sx = (0..n).map(|i| want[i] * want[i]).sum::<f32>().sqrt();
+    let sy = (0..n).map(|i| got[i] * got[i]).sum::<f32>().sqrt();
+    let dot = (0..n).map(|i| want[i] * got[i]).sum::<f32>();
+    println!(
+        "layer {il} output: n={n} mean|d|={mean:.6} max|d|={max:.6} |engine|={sx:.4} |mine|={sy:.4} cos={:.6} ratio={:.6}",
+        dot / (sx * sy),
+        sy / sx
+    );
+}
+
+fn read_f32(p: &str) -> Vec<f32> {
+    let raw = std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// If the arguments ask for a layer comparison, run it and say so.
+fn compare_mode(args: &[String], g: &Gguf, path: &str) -> bool {
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .map(|i| args[i + 1].clone())
+    };
+    match (
+        flag("--layer").and_then(|v| v.parse::<usize>().ok()),
+        flag("--x0"),
+        flag("--x1"),
+    ) {
+        (Some(li), Some(x0), Some(x1)) => {
+            compare_layer(g, path, li, &x0, &x1);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn write_dumps(dir: &str, cache: &llm_core::train::MlaCache, pos: usize) {
+    write_f32(&format!("{dir}/train_q.bin"), &cache.q);
+    write_f32(&format!("{dir}/train_kv.bin"), &cache.kv);
+    println!(
+        "dumped q ({} values) and kv ({} values) to {dir} at pos {pos}",
+        cache.q.len(),
+        cache.kv.len()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -38,6 +148,10 @@ fn main() {
         .map(|i| args[i + 1].clone());
 
     let g = Gguf::open(path).expect("open gguf");
+
+    if compare_mode(&args, &g, path) {
+        return;
+    }
     let d = u32kv(&g, "deepseek2.embedding_length", 0).max(u32kv(&g, "llama.embedding_length", 0))
         as usize;
     let n_layer =
@@ -110,18 +224,10 @@ fn main() {
     println!("forward one position: {:.4} s", t1.elapsed().as_secs_f64());
 
     if let Some(dir) = &dump {
-        // Same two vectors the engine dumps: q after rope, and the raw `wkv_b` output.
-        write_f32(&format!("{dir}/train_q.bin"), &cache.q);
-        write_f32(&format!("{dir}/train_kv.bin"), &cache.kv);
-        println!(
-            "dumped q ({} values) and kv ({} values) to {dir} at pos {pos}",
-            cache.q.len(),
-            cache.kv.len()
-        );
+        write_dumps(dir, &cache, pos);
     }
 
     let vocab = vocab_of(&g, d);
-
     if args.iter().any(|a| a == "--train") {
         let attn_norm_v = vec_from(&g, path, &b("attn_norm.weight"));
         let out_norm_v = vec_from(&g, path, "output_norm.weight");
