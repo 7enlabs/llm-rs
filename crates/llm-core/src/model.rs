@@ -571,6 +571,28 @@ impl Mat {
         }
     }
 
+    /// `W^T y`: the gradient of `y = W x` with respect to `x`.
+    ///
+    /// This exists for the backward pass (#99). It walks rows rather than columns because every layout
+    /// in this engine stores a row contiguously, so a column walk would touch memory once per row
+    /// anyway; the cost is the same as `mv`, and the correctness is easier to keep.
+    pub fn mv_t(&self, y: &[f32]) -> Vec<f32> {
+        let rows = self.rows();
+        let cols = self.cols();
+        debug_assert_eq!(y.len(), rows, "mv_t needs one value per row");
+        let mut out = vec![0f32; cols];
+        for (r, g) in y.iter().enumerate().take(rows) {
+            if *g == 0.0 {
+                continue;
+            }
+            let w = self.row(r);
+            for i in 0..cols {
+                out[i] += g * w[i];
+            }
+        }
+        out
+    }
+
     /// Dequantize a single row to f32. Only the embedding table needs this.
     pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
@@ -4698,5 +4720,87 @@ mod f16_tests {
         }
         assert_eq!(f16_to_f32_scalar(0x0001), 5.9604645e-8);
         assert!((f16_to_f32_scalar(0x00fc) - 1.5e-5).abs() < 1e-7);
+    }
+}
+
+#[cfg(test)]
+mod mv_t_tests {
+    use super::*;
+
+    /// Deterministic values, so a failure is reproducible.
+    fn vals(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = (seed << 1) | 1;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as f32) / ((1u64 << 31) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    fn f32_mat(rows: usize, cols: usize, seed: u64) -> Mat {
+        Mat::F32 {
+            data: vals(rows * cols, seed),
+            rows,
+            cols,
+        }
+    }
+
+    /// The definition, written out independently of the implementation.
+    #[test]
+    fn mv_t_is_the_transpose_product() {
+        let (rows, cols) = (5usize, 3usize);
+        let m = f32_mat(rows, cols, 7);
+        let data = match &m {
+            Mat::F32 { data, .. } => data.clone(),
+            _ => unreachable!(),
+        };
+        let y = vals(rows, 9);
+        let got = m.mv_t(&y);
+        for i in 0..cols {
+            let mut want = 0f32;
+            for r in 0..rows {
+                want += data[r * cols + i] * y[r];
+            }
+            assert!(
+                (got[i] - want).abs() < 1e-6,
+                "col {i}: {} vs {want}",
+                got[i]
+            );
+        }
+    }
+
+    /// The adjoint identity, `<W^T y, x> = <y, W x>`, which has to hold whatever the layout is. This is
+    /// the property a backward pass relies on, and it fails if a row is dropped or an index is off.
+    #[test]
+    fn mv_t_is_the_adjoint_of_mv() {
+        let (rows, cols) = (4usize, 6usize);
+        let m = f32_mat(rows, cols, 11);
+        let x = vals(cols, 13);
+        let y = vals(rows, 17);
+        let mut inner_lhs = 0f32;
+        for (a, b) in m.mv_t(&y).iter().zip(&x) {
+            inner_lhs += a * b;
+        }
+        // The exact f32 product, not `gemv`: that one quantises the activation to int8, and the
+        // adjoint identity only holds for the exact product.
+        let data = match &m {
+            Mat::F32 { data, .. } => data.clone(),
+            _ => unreachable!(),
+        };
+        let mut inner_rhs = 0f32;
+        for r in 0..rows {
+            let mut acc = 0f32;
+            for i in 0..cols {
+                acc += data[r * cols + i] * x[i];
+            }
+            inner_rhs += acc * y[r];
+        }
+        assert!(
+            (inner_lhs - inner_rhs).abs() < 1e-5,
+            "adjoint broken: {inner_lhs} vs {inner_rhs}"
+        );
     }
 }
