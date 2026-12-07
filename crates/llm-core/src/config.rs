@@ -35,6 +35,10 @@ pub struct Config {
     /// into `$TMPDIR/llmrs-dump`, so a reference engine's vectors can be compared against them rather
     /// than only their norms.
     pub ds2_dump_vec: bool,
+    /// `LLM_RS_DUMP_POS=<n>`: which position the dumps and the layer traces are taken at. Default 5,
+    /// which only exists during decoding unless the prompt is longer, so a prefill-only run could not be
+    /// compared at all.
+    pub ds2_dump_pos: usize,
     /// `LLM_RS_EXPERT_STREAM=0` disables reading the mixture of experts from the file on demand.
     ///
     /// The 16B DeepSeek file keeps about 5 GB of experts; holding them in memory needs more RAM
@@ -111,6 +115,10 @@ fn read() -> Config {
             _ => None,
         },
         ds2_dump_vec: std::env::var("LLM_RS_DUMP_VEC").ok().as_deref() == Some("1"),
+        ds2_dump_pos: std::env::var("LLM_RS_DUMP_POS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5),
         lora: std::env::var("LLM_RS_LORA")
             .ok()
             .map(|s| &*Box::leak(s.into_boxed_str())),
