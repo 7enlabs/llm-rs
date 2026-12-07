@@ -439,3 +439,115 @@ fn select(router: &[Vec<f32>], hn: &[f32], top_k: usize) -> Vec<usize> {
     idx.truncate(top_k);
     idx
 }
+
+/// What the stack needs from a layer, so `Model` can hold a plain layer or a latent one without caring
+/// which. `flatten` and `unflatten` are part of the contract because the optimiser works on one flat
+/// vector, and the order has to match between layers of the same type.
+pub trait LayerLike {
+    type Cache;
+    type Grads: GradsLike;
+
+    fn forward_seq(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Self::Cache);
+    fn backward_seq(&self, cache: &Self::Cache, dout: &[Vec<f32>]) -> (Vec<Vec<f32>>, Self::Grads);
+    fn n_params(&self) -> usize;
+    fn flatten(&self) -> Vec<f32>;
+    fn unflatten(&mut self, flat: &[f32]);
+}
+
+pub trait GradsLike {
+    fn flatten(&self) -> Vec<f32>;
+}
+
+impl LayerLike for Layer {
+    type Cache = LayerCache;
+    type Grads = LayerGrads;
+
+    fn forward_seq(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, LayerCache) {
+        let c = self.forward(xs);
+        (c.out.clone(), c)
+    }
+
+    fn backward_seq(&self, cache: &LayerCache, dout: &[Vec<f32>]) -> (Vec<Vec<f32>>, LayerGrads) {
+        let g = self.backward(cache, dout);
+        (g.dxs.clone(), g)
+    }
+
+    fn n_params(&self) -> usize {
+        self.attn.wq.len()
+            + self.attn.wk.len()
+            + self.attn.wv.len()
+            + self.attn.wo.len()
+            + self.norm1.len()
+            + self.norm2.len()
+            + self.router.iter().map(|r| r.len()).sum::<usize>()
+            + self
+                .experts
+                .iter()
+                .map(|e| e.gate.len() + e.up.len() + e.down.len())
+                .sum::<usize>()
+    }
+
+    fn flatten(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.n_params());
+        out.extend_from_slice(&self.attn.wq);
+        out.extend_from_slice(&self.attn.wk);
+        out.extend_from_slice(&self.attn.wv);
+        out.extend_from_slice(&self.attn.wo);
+        out.extend_from_slice(&self.norm1);
+        out.extend_from_slice(&self.norm2);
+        for r in &self.router {
+            out.extend_from_slice(r);
+        }
+        for e in &self.experts {
+            out.extend_from_slice(&e.gate);
+            out.extend_from_slice(&e.up);
+            out.extend_from_slice(&e.down);
+        }
+        out
+    }
+
+    fn unflatten(&mut self, flat: &[f32]) {
+        debug_assert_eq!(flat.len(), self.n_params());
+        let mut i = 0usize;
+        let put = |dst: &mut [f32], i: &mut usize| {
+            let n = dst.len();
+            dst.copy_from_slice(&flat[*i..*i + n]);
+            *i += n;
+        };
+        put(&mut self.attn.wq, &mut i);
+        put(&mut self.attn.wk, &mut i);
+        put(&mut self.attn.wv, &mut i);
+        put(&mut self.attn.wo, &mut i);
+        put(&mut self.norm1, &mut i);
+        put(&mut self.norm2, &mut i);
+        for r in self.router.iter_mut() {
+            put(r, &mut i);
+        }
+        for e in self.experts.iter_mut() {
+            put(&mut e.gate, &mut i);
+            put(&mut e.up, &mut i);
+            put(&mut e.down, &mut i);
+        }
+    }
+}
+
+impl GradsLike for LayerGrads {
+    fn flatten(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.d_attn.dwq);
+        out.extend_from_slice(&self.d_attn.dwk);
+        out.extend_from_slice(&self.d_attn.dwv);
+        out.extend_from_slice(&self.d_attn.dwo);
+        out.extend_from_slice(&self.d_norm1);
+        out.extend_from_slice(&self.d_norm2);
+        for r in &self.d_router {
+            out.extend_from_slice(r);
+        }
+        for (dg, du, dd) in &self.d_experts {
+            out.extend_from_slice(dg);
+            out.extend_from_slice(du);
+            out.extend_from_slice(dd);
+        }
+        out
+    }
+}
