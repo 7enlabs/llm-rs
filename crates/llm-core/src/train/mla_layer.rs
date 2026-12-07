@@ -4,7 +4,7 @@
 //! the mask and the residual stream, and reuses the same mixture code as the plain layer.
 
 use super::attn::attention_backward;
-use super::layer::{route_and_mix, route_and_mix_backward, Expert};
+use super::layer::{route_and_mix, route_and_mix_backward, Expert, GradsLike, LayerLike};
 use super::mla::{Mla, MlaCache, MlaGrads};
 use super::rmsnorm_backward;
 use crate::model::rmsnorm;
@@ -268,6 +268,127 @@ impl MlaLayer {
             d_router,
             d_experts,
         }
+    }
+}
+
+impl LayerLike for MlaLayer {
+    type Cache = MlaLayerCache;
+    type Grads = MlaLayerGrads;
+
+    fn forward_seq(&self, xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, MlaLayerCache) {
+        let c = self.forward(xs);
+        (c.out.clone(), c)
+    }
+
+    fn backward_seq(
+        &self,
+        cache: &MlaLayerCache,
+        dout: &[Vec<f32>],
+    ) -> (Vec<Vec<f32>>, MlaLayerGrads) {
+        let g = self.backward(cache, dout);
+        (g.dxs.clone(), g)
+    }
+
+    fn n_params(&self) -> usize {
+        self.mla.wq.len()
+            + self.mla.wkv_a.len()
+            + self.mla.wkv_b.len()
+            + self.mla.kv_a_norm.len()
+            + self.wo.len()
+            + self.norm1.len()
+            + self.norm2.len()
+            + self.router.iter().map(|r| r.len()).sum::<usize>()
+            + self
+                .experts
+                .iter()
+                .map(|e| e.gate.len() + e.up.len() + e.down.len())
+                .sum::<usize>()
+    }
+
+    fn flatten(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.n_params());
+        out.extend_from_slice(&self.mla.wq);
+        out.extend_from_slice(&self.mla.wkv_a);
+        out.extend_from_slice(&self.mla.wkv_b);
+        out.extend_from_slice(&self.mla.kv_a_norm);
+        out.extend_from_slice(&self.wo);
+        out.extend_from_slice(&self.norm1);
+        out.extend_from_slice(&self.norm2);
+        for r in &self.router {
+            out.extend_from_slice(r);
+        }
+        for e in &self.experts {
+            out.extend_from_slice(&e.gate);
+            out.extend_from_slice(&e.up);
+            out.extend_from_slice(&e.down);
+        }
+        out
+    }
+
+    fn unflatten(&mut self, flat: &[f32]) {
+        debug_assert_eq!(flat.len(), self.n_params());
+        let mut i = 0usize;
+        let put = |dst: &mut [f32], i: &mut usize| {
+            let n = dst.len();
+            dst.copy_from_slice(&flat[*i..*i + n]);
+            *i += n;
+        };
+        put(&mut self.mla.wq, &mut i);
+        put(&mut self.mla.wkv_a, &mut i);
+        put(&mut self.mla.wkv_b, &mut i);
+        put(&mut self.mla.kv_a_norm, &mut i);
+        put(&mut self.wo, &mut i);
+        put(&mut self.norm1, &mut i);
+        put(&mut self.norm2, &mut i);
+        for r in self.router.iter_mut() {
+            put(r, &mut i);
+        }
+        for e in self.experts.iter_mut() {
+            put(&mut e.gate, &mut i);
+            put(&mut e.up, &mut i);
+            put(&mut e.down, &mut i);
+        }
+    }
+}
+
+impl GradsLike for MlaLayerGrads {
+    fn flatten(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        // The MLA block holds one gradient set per position; the parameters are shared, so they sum.
+        let mut wq = vec![0f32; self.d_mla[0].dwq.len()];
+        let mut wa = vec![0f32; self.d_mla[0].dwkv_a.len()];
+        let mut wb = vec![0f32; self.d_mla[0].dwkv_b.len()];
+        let mut nm = vec![0f32; self.d_mla[0].d_norm.len()];
+        for g in &self.d_mla {
+            for (a, b) in wq.iter_mut().zip(&g.dwq) {
+                *a += b;
+            }
+            for (a, b) in wa.iter_mut().zip(&g.dwkv_a) {
+                *a += b;
+            }
+            for (a, b) in wb.iter_mut().zip(&g.dwkv_b) {
+                *a += b;
+            }
+            for (a, b) in nm.iter_mut().zip(&g.d_norm) {
+                *a += b;
+            }
+        }
+        out.extend_from_slice(&wq);
+        out.extend_from_slice(&wa);
+        out.extend_from_slice(&wb);
+        out.extend_from_slice(&nm);
+        out.extend_from_slice(&self.d_wo);
+        out.extend_from_slice(&self.d_norm1);
+        out.extend_from_slice(&self.d_norm2);
+        for r in &self.d_router {
+            out.extend_from_slice(r);
+        }
+        for (dg, du, dd) in &self.d_experts {
+            out.extend_from_slice(dg);
+            out.extend_from_slice(du);
+            out.extend_from_slice(dd);
+        }
+        out
     }
 }
 
