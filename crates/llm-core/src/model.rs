@@ -493,6 +493,10 @@ impl Mat {
                 out
             }
             Mat::File(f) => {
+                // The file path was invisible in the phase dump: it reported 38 ms of a 2.4 s token,
+                // because nothing counted this arm. Time it here, so the next optimisation is chosen
+                // by a measurement instead of by the size of the code.
+                let t0 = std::time::Instant::now();
                 let x = crate::quant::dequantize(act);
                 let mut out = vec![0f32; f.rows];
                 // One read for the whole matrix. An expert is 1408 rows of 672 bytes in Q2_K, and the
@@ -500,8 +504,15 @@ impl Mat {
                 // megabyte. The bytes are the same bytes, so the result is bit identical and only the
                 // number of system calls changes. oMLX's expert offload uses the same idea.
                 if let Some(slab) = f.read_slab() {
+                    // Fuse dequantise and dot for the type the experts are stored in: the row path
+                    // below writes an 8 KB Vec per row, 1408 times per expert.
+                    let q2k = f.kind == "Q2_K" && f.cols % crate::dequant::QK_K == 0;
                     for (r, o) in out.iter_mut().enumerate() {
                         let bytes = &slab[r * f.row_bytes..(r + 1) * f.row_bytes];
+                        if q2k {
+                            *o = crate::formats::dot_q2_k_row(bytes, &x);
+                            continue;
+                        }
                         let w = crate::formats::dequant_by_name(&f.kind, bytes)
                             .unwrap_or_else(|| vec![0f32; f.cols]);
                         let mut sum = 0f32;
@@ -510,6 +521,11 @@ impl Mat {
                         }
                         *o = sum;
                     }
+                    phase::BYTES.fetch_add(slab.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    phase::OTH.fetch_add(
+                        t0.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     return out;
                 }
                 let mut buf = Vec::new();
@@ -525,6 +541,10 @@ impl Mat {
                     }
                     *o = sum;
                 }
+                phase::OTH.fetch_add(
+                    t0.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 out
             }
             Mat::Raw {
