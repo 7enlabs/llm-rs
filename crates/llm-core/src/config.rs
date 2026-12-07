@@ -29,6 +29,8 @@ pub struct Config {
     /// `LLM_RS_EXPERT_NORM=0|1` forces the expert weight normalisation on or off. `None` lets the
     /// file decide, which is the normal case.
     pub ds2_expert_norm: Option<bool>,
+    /// `LLM_RS_LORA=<file>`: adapter applied to the attention projections at inference.
+    pub lora: Option<&'static str>,
     /// `LLM_RS_DUMP_VEC=1`: write the layer 0 residual, attention output and layer output as raw f32
     /// into `$TMPDIR/llmrs-dump`, so a reference engine's vectors can be compared against them rather
     /// than only their norms.
@@ -109,6 +111,9 @@ fn read() -> Config {
             _ => None,
         },
         ds2_dump_vec: std::env::var("LLM_RS_DUMP_VEC").ok().as_deref() == Some("1"),
+        lora: std::env::var("LLM_RS_LORA")
+            .ok()
+            .map(|s| &*Box::leak(s.into_boxed_str())),
         expert_stream: std::env::var("LLM_RS_EXPERT_STREAM").ok().as_deref() != Some("0"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
         pin: std::env::var("LLM_RS_NO_PIN").is_err(),

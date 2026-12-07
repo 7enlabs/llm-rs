@@ -91,6 +91,8 @@ pub struct Ds2 {
     pub tok_embd: Mat,
     pub out_norm: Vec<f32>,
     pub output: Option<Mat>,
+    /// Adapter applied to the projections, or none. Loaded from `LLM_RS_LORA`.
+    pub lora: Option<crate::lora::Lora>,
     /// Key and value caches, one buffer per layer, indexed by position. The key head is
     /// `key_len` wide and the value head `value_len`, so the shared Llama cache does not fit.
     // Half precision, like the cache in `model.rs`: a block reads its whole cache once per token,
@@ -361,7 +363,15 @@ impl Ds2 {
         let ctx = 512;
         let k_size = ctx * cfg.n_head * cfg.key_len;
         let v_size = ctx * cfg.n_head * cfg.value_len;
+        let lora = match crate::config::get().lora {
+            None => None,
+            Some(p) => Some(
+                crate::lora::Lora::load(p)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            ),
+        };
         Ok(Ds2 {
+            lora,
             cfg,
             layers,
             tok_embd,
@@ -451,9 +461,15 @@ impl Ds2 {
 
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
 
-            let qv = mv(&layer.wq, &h);
+            let mut qv = mv(&layer.wq, &h);
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_q", &h, &mut qv);
+            }
             q.copy_from_slice(&qv);
-            let kvp = mv(&layer.wkv_a, &h);
+            let mut kvp = mv(&layer.wkv_a, &h);
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_kv_a", &h, &mut kvp);
+            }
             let mut kv_cmpr = kvp[..c.kv_lora].to_vec();
             let mut k_pe = kvp[c.kv_lora..].to_vec();
             let dump = li == 0 && pos == 5 && crate::config::get().ds2_dump_vec;
@@ -483,7 +499,10 @@ impl Ds2 {
                 dump_f32("llmrs_kpe_post.bin", &k_pe);
             }
 
-            let kv = mv(&layer.wkv_b, &kv_cmpr);
+            let mut kv = mv(&layer.wkv_b, &kv_cmpr);
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_kv_b", &kv_cmpr, &mut kv);
+            }
             if dump {
                 dump_f32("llmrs_kv.bin", &kv);
             }
@@ -578,7 +597,10 @@ impl Ds2 {
                     }
                 }
             }
-            let attn_out = mv(&layer.wo, &attn);
+            let mut attn_out = mv(&layer.wo, &attn);
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_output", &attn, &mut attn_out);
+            }
             if trace {
                 eprintln!("trace a{li} {:.6}", norm2(&attn_out));
             }
