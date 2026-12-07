@@ -550,10 +550,12 @@ mod step_tests {
 
 mod attn;
 mod expert;
+mod layer;
 mod moe;
 mod optim;
 
 pub use attn::{attention_backward, rope_backward, AttnBlock, AttnCache};
 pub use expert::{expert_backward, silu_grad};
+pub use layer::{Expert, Layer, LayerCache, LayerGrads};
 pub use moe::moe_backward;
 pub use optim::{clip_global_norm, lr_at, masked_loss, AdamW};
