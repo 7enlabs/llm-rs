@@ -29,11 +29,13 @@ pub fn attention_backward(
         *v /= sum;
     }
 
-    // dp_j = dout . v_j, and the softmax pulls out the weighted mean of dp.
+    // The values need not be as wide as the queries: latent attention projects a compressed key of
+    // `key_len` and a shorter value, so the value width comes from `dout`, not from `q`.
+    let dv_dim = dout.len();
     let mut dp = Vec::with_capacity(n);
     for v in values {
         let mut acc = 0f32;
-        for i in 0..d {
+        for i in 0..dv_dim {
             acc += dout[i] * v[i];
         }
         dp.push(acc);
@@ -45,9 +47,9 @@ pub fn attention_backward(
         ds.push(p[j] * (dp[j] - mean));
     }
 
-    let mut dv = vec![vec![0f32; d]; n];
+    let mut dv = vec![vec![0f32; dv_dim]; n];
     for j in 0..n {
-        for i in 0..d {
+        for i in 0..dv_dim {
             dv[j][i] = p[j] * dout[i];
         }
     }

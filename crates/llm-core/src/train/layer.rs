@@ -53,27 +53,6 @@ pub struct LayerGrads {
 }
 
 impl Layer {
-    fn select(&self, hn: &[f32]) -> Vec<usize> {
-        let mut scored: Vec<(usize, f32)> = self
-            .router
-            .iter()
-            .enumerate()
-            .map(|(e, row)| {
-                let mut acc = 0f32;
-                for (i, w) in row.iter().enumerate() {
-                    acc += w * hn[i];
-                }
-                (e, acc)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored
-            .into_iter()
-            .take(self.top_k)
-            .map(|(e, _)| e)
-            .collect()
-    }
-
     pub fn forward(&self, xs: &[Vec<f32>]) -> LayerCache {
         let t = xs.len();
         let hn1: Vec<Vec<f32>> = xs
@@ -93,26 +72,17 @@ impl Layer {
         let mut expert_out = Vec::with_capacity(t);
         let mut out = Vec::with_capacity(t);
         for i in 0..t {
-            let picked = self.select(&hn2[i]);
-            let outs: Vec<Vec<f32>> = picked
-                .iter()
-                .map(|&e| {
-                    let ex = &self.experts[e];
-                    expert_forward(&hn2[i], ex, self.d, self.d_hid)
-                })
-                .collect();
-            // The mix, with the same probabilities the gate produced.
-            let p = gate_probs(&self.router, &hn2[i]);
-            let mut mixed = vec![0f32; self.d];
-            for (slot, &e) in picked.iter().enumerate() {
-                for c in 0..self.d {
-                    mixed[c] += p[e] * outs[slot][c];
-                }
-            }
-            let row: Vec<f32> = (0..self.d).map(|c| x1[i][c] + mixed[c]).collect();
+            let (picked, outs, mixed) = route_and_mix(
+                &self.router,
+                &self.experts,
+                &hn2[i],
+                self.d,
+                self.d_hid,
+                self.top_k,
+            );
+            out.push((0..self.d).map(|c| x1[i][c] + mixed[c]).collect());
             selected.push(picked);
             expert_out.push(outs);
-            out.push(row);
         }
         LayerCache {
             xs: xs.to_vec(),
@@ -144,45 +114,20 @@ impl Layer {
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
 
         for i in 0..t {
-            let (dr, d_exp_out, d_hn_route) = moe_backward(
+            let d_hn = route_and_mix_backward(
                 &self.router,
+                &self.experts,
                 &cache.hn2[i],
                 &cache.selected[i],
                 &cache.expert_out[i],
-                dout[i].as_slice(),
+                &dout[i],
+                self.d,
+                self.d_hid,
+                &mut d_router,
+                &mut d_experts,
             );
-            for (e, row) in dr.iter().enumerate() {
-                for c in 0..self.d {
-                    d_router[e][c] += row[c];
-                }
-            }
-            for c in 0..self.d {
-                d_hn2[i][c] += d_hn_route[c];
-            }
-            for (slot, &e) in cache.selected[i].iter().enumerate() {
-                let ex = &self.experts[e];
-                let (dx, dg, du, dd) = expert_backward(
-                    &cache.hn2[i],
-                    &ex.gate,
-                    &ex.up,
-                    &ex.down,
-                    self.d,
-                    self.d_hid,
-                    &d_exp_out[slot],
-                );
-                for c in 0..self.d {
-                    d_hn2[i][c] += dx[c];
-                }
-                let acc = &mut d_experts[e];
-                for (a, b) in acc.0.iter_mut().zip(dg) {
-                    *a += b;
-                }
-                for (a, b) in acc.1.iter_mut().zip(du) {
-                    *a += b;
-                }
-                for (a, b) in acc.2.iter_mut().zip(dd) {
-                    *a += b;
-                }
+            for (c, v) in d_hn.iter().enumerate() {
+                d_hn2[i][c] += v;
             }
         }
 
@@ -411,4 +356,86 @@ mod layer_tests {
             );
         }
     }
+}
+
+/// Route one token, run the selected experts, and mix their outputs.
+///
+/// Shared by the plain-attention layer and the latent one: the mixture does not care which attention
+/// block fed it, and duplicating this code would let the two drift apart.
+pub(crate) fn route_and_mix(
+    router: &[Vec<f32>],
+    experts: &[Expert],
+    hn: &[f32],
+    d: usize,
+    d_hid: usize,
+    top_k: usize,
+) -> (Vec<usize>, Vec<Vec<f32>>, Vec<f32>) {
+    let p = gate_probs(router, hn);
+    let picked = select(router, hn, top_k);
+    let outs: Vec<Vec<f32>> = picked
+        .iter()
+        .map(|&e| expert_forward(hn, &experts[e], d, d_hid))
+        .collect();
+    let mut mixed = vec![0f32; d];
+    for (slot, &e) in picked.iter().enumerate() {
+        for (c, m) in mixed.iter_mut().enumerate() {
+            *m += p[e] * outs[slot][c];
+        }
+    }
+    (picked, outs, mixed)
+}
+
+/// The backward of `route_and_mix`. The gradient of the gate's input comes from two places: the router's
+/// Jacobian, and each selected expert's own `dx`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_and_mix_backward(
+    router: &[Vec<f32>],
+    experts: &[Expert],
+    hn: &[f32],
+    selected: &[usize],
+    expert_out: &[Vec<f32>],
+    dout: &[f32],
+    d: usize,
+    d_hid: usize,
+    d_router: &mut [Vec<f32>],
+    d_experts: &mut [(Vec<f32>, Vec<f32>, Vec<f32>)],
+) -> Vec<f32> {
+    let (dr, d_exp_out, mut d_hn) = moe_backward(router, hn, selected, expert_out, dout);
+    for (e, row) in dr.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            d_router[e][c] += v;
+        }
+    }
+    for (slot, &e) in selected.iter().enumerate() {
+        let ex = &experts[e];
+        let (dx, dg, du, dd) =
+            expert_backward(hn, &ex.gate, &ex.up, &ex.down, d, d_hid, &d_exp_out[slot]);
+        for (c, v) in dx.iter().enumerate() {
+            d_hn[c] += v;
+        }
+        let acc = &mut d_experts[e];
+        for (a, b) in acc.0.iter_mut().zip(dg) {
+            *a += b;
+        }
+        for (a, b) in acc.1.iter_mut().zip(du) {
+            *a += b;
+        }
+        for (a, b) in acc.2.iter_mut().zip(dd) {
+            *a += b;
+        }
+    }
+    d_hn
+}
+
+/// Rank the experts for one token and keep the top `k`.
+fn select(router: &[Vec<f32>], hn: &[f32], top_k: usize) -> Vec<usize> {
+    let p = gate_probs(router, hn);
+    let mut idx: Vec<usize> = (0..router.len()).collect();
+    idx.sort_by(|a, b| {
+        p[*b]
+            .partial_cmp(&p[*a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    idx.truncate(top_k);
+    idx
 }
