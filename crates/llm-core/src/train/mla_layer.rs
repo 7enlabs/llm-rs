@@ -1,0 +1,533 @@
+//! A layer whose attention is the latent one (`Mla`), over a short sequence with a causal mask.
+//!
+//! This is what a DeepSeek-V2 layer needs: `Mla` handles one position, `MlaLayer` gives it the sequence,
+//! the mask and the residual stream, and reuses the same mixture code as the plain layer.
+
+use super::attn::attention_backward;
+use super::layer::{route_and_mix, route_and_mix_backward, Expert};
+use super::mla::{Mla, MlaCache, MlaGrads};
+use super::rmsnorm_backward;
+use crate::model::rmsnorm;
+
+pub struct MlaLayer {
+    pub d: usize,
+    pub d_hid: usize,
+    pub eps: f32,
+    pub mla: Mla,
+    /// Output projection: `n_head * value_len` back to `d`.
+    pub wo: Vec<f32>,
+    pub norm1: Vec<f32>,
+    pub norm2: Vec<f32>,
+    pub router: Vec<Vec<f32>>,
+    pub experts: Vec<Expert>,
+    pub top_k: usize,
+}
+
+pub struct MlaLayerCache {
+    pub xs: Vec<Vec<f32>>,
+    pub hn1: Vec<Vec<f32>>,
+    pub mla: Vec<MlaCache>,
+    pub q: Vec<Vec<f32>>,
+    pub keys: Vec<Vec<Vec<f32>>>,
+    pub vals: Vec<Vec<Vec<f32>>>,
+    /// Concatenated head outputs, before `wo`.
+    pub att: Vec<Vec<f32>>,
+    pub x1: Vec<Vec<f32>>,
+    pub hn2: Vec<Vec<f32>>,
+    pub selected: Vec<Vec<usize>>,
+    pub expert_out: Vec<Vec<Vec<f32>>>,
+    pub out: Vec<Vec<f32>>,
+}
+
+pub struct MlaLayerGrads {
+    pub dxs: Vec<Vec<f32>>,
+    pub d_norm1: Vec<f32>,
+    pub d_norm2: Vec<f32>,
+    pub d_mla: Vec<MlaGrads>,
+    pub d_wo: Vec<f32>,
+    pub d_router: Vec<Vec<f32>>,
+    pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+}
+
+impl MlaLayer {
+    pub fn att_width(&self) -> usize {
+        self.mla.n_head * self.mla.value_len
+    }
+
+    pub fn forward(&self, xs: &[Vec<f32>]) -> MlaLayerCache {
+        let t = xs.len();
+        let hn1: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| rmsnorm(x, &self.norm1, self.eps))
+            .collect();
+        let scale = 1.0 / (self.mla.key_len() as f32).sqrt();
+
+        let mut mla = Vec::with_capacity(t);
+        let mut q = Vec::with_capacity(t);
+        let mut keys = Vec::with_capacity(t);
+        let mut vals = Vec::with_capacity(t);
+        for (i, hrow) in hn1.iter().enumerate() {
+            let (o, c) = self.mla.forward(hrow, i);
+            q.push(o.q);
+            keys.push(o.keys);
+            vals.push(o.vals);
+            mla.push(c);
+        }
+
+        let w = self.att_width();
+        let mut att = vec![vec![0f32; w]; t];
+        for i in 0..t {
+            for h in 0..self.mla.n_head {
+                let qi = &q[i][h * self.mla.key_len()..(h + 1) * self.mla.key_len()];
+                let mut s = Vec::with_capacity(i + 1);
+                for kjrow in keys.iter().take(i + 1) {
+                    let kj = &kjrow[h];
+                    let mut acc = 0f32;
+                    for c in 0..kj.len() {
+                        acc += qi[c] * kj[c];
+                    }
+                    s.push(scale * acc);
+                }
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut e: Vec<f32> = s.iter().map(|z| (z - mx).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                for z in e.iter_mut() {
+                    *z /= sum;
+                }
+                for (j, pj) in e.iter().enumerate() {
+                    for c in 0..self.mla.value_len {
+                        att[i][h * self.mla.value_len + c] += pj * vals[j][h][c];
+                    }
+                }
+            }
+        }
+
+        let mut o = Vec::with_capacity(t);
+        for a in att.iter() {
+            let mut row = vec![0f32; self.d];
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = self.wo[c * w..(c + 1) * w]
+                    .iter()
+                    .zip(a)
+                    .map(|(wv, av)| wv * av)
+                    .sum();
+            }
+            o.push(row);
+        }
+        let x1: Vec<Vec<f32>> = (0..t)
+            .map(|i| xs[i].iter().zip(&o[i]).map(|(a, b)| a + b).collect())
+            .collect();
+        let hn2: Vec<Vec<f32>> = x1
+            .iter()
+            .map(|x| rmsnorm(x, &self.norm2, self.eps))
+            .collect();
+
+        let mut selected = Vec::with_capacity(t);
+        let mut expert_out = Vec::with_capacity(t);
+        let mut out = Vec::with_capacity(t);
+        for i in 0..t {
+            let (picked, outs, mixed) = route_and_mix(
+                &self.router,
+                &self.experts,
+                &hn2[i],
+                self.d,
+                self.d_hid,
+                self.top_k,
+            );
+            out.push((0..self.d).map(|c| x1[i][c] + mixed[c]).collect());
+            selected.push(picked);
+            expert_out.push(outs);
+        }
+
+        MlaLayerCache {
+            xs: xs.to_vec(),
+            hn1,
+            mla,
+            q,
+            keys,
+            vals,
+            att,
+            x1,
+            hn2,
+            selected,
+            expert_out,
+            out,
+        }
+    }
+
+    pub fn backward(&self, cache: &MlaLayerCache, dout: &[Vec<f32>]) -> MlaLayerGrads {
+        let t = dout.len();
+        let w = self.att_width();
+        let scale = 1.0 / (self.mla.key_len() as f32).sqrt();
+
+        // Experts and their residual.
+        let mut d_x1 = dout.to_vec();
+        let mut d_router = vec![vec![0f32; self.d]; self.router.len()];
+        let mut d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = self
+            .experts
+            .iter()
+            .map(|e| {
+                (
+                    vec![0f32; e.gate.len()],
+                    vec![0f32; e.up.len()],
+                    vec![0f32; e.down.len()],
+                )
+            })
+            .collect();
+        let mut d_hn2 = vec![vec![0f32; self.d]; t];
+        for i in 0..t {
+            let d_hn = route_and_mix_backward(
+                &self.router,
+                &self.experts,
+                &cache.hn2[i],
+                &cache.selected[i],
+                &cache.expert_out[i],
+                &dout[i],
+                self.d,
+                self.d_hid,
+                &mut d_router,
+                &mut d_experts,
+            );
+            for (c, v) in d_hn.iter().enumerate() {
+                d_hn2[i][c] += v;
+            }
+        }
+        let mut d_norm2 = vec![0f32; self.d];
+        for i in 0..t {
+            let (dx, dw) = rmsnorm_backward(&cache.x1[i], &self.norm2, self.eps, &d_hn2[i]);
+            for (c, v) in dx.iter().enumerate() {
+                d_x1[i][c] += v;
+                d_norm2[c] += dw[c];
+            }
+        }
+
+        // Output projection.
+        let mut d_att = vec![vec![0f32; w]; t];
+        let mut d_wo = vec![0f32; self.d * w];
+        for i in 0..t {
+            for c in 0..self.d {
+                let g = d_x1[i][c];
+                if g == 0.0 {
+                    continue;
+                }
+                for k in 0..w {
+                    d_wo[c * w + k] += g * cache.att[i][k];
+                    d_att[i][k] += self.wo[c * w + k] * g;
+                }
+            }
+        }
+
+        // Attention over the sequence, head by head, with the same causal prefix as the forward.
+        let kl = self.mla.key_len();
+        let mut dq = vec![vec![0f32; self.mla.n_head * kl]; t];
+        let mut dk = vec![vec![vec![0f32; kl]; self.mla.n_head]; t];
+        let mut dv = vec![vec![vec![0f32; self.mla.value_len]; self.mla.n_head]; t];
+        for i in 0..t {
+            for h in 0..self.mla.n_head {
+                let qi = cache.q[i][h * kl..(h + 1) * kl].to_vec();
+                let ks: Vec<Vec<f32>> = (0..=i).map(|j| cache.keys[j][h].clone()).collect();
+                let vs: Vec<Vec<f32>> = (0..=i).map(|j| cache.vals[j][h].clone()).collect();
+                let douti: Vec<f32> = (0..self.mla.value_len)
+                    .map(|c| d_att[i][h * self.mla.value_len + c])
+                    .collect();
+                let (dqi, dkj, dvj) = attention_backward(&qi, &ks, &vs, scale, &douti);
+                for (c, v) in dqi.iter().enumerate() {
+                    dq[i][h * kl + c] += v;
+                }
+                for (slot, j) in (0..=i).enumerate() {
+                    for (c, v) in dkj[slot].iter().enumerate() {
+                        dk[j][h][c] += v;
+                    }
+                    for (c, v) in dvj[slot].iter().enumerate() {
+                        dv[j][h][c] += v;
+                    }
+                }
+            }
+        }
+
+        // Back into the latent block, per position, then through the first norm.
+        let mut d_mla = Vec::with_capacity(t);
+        let mut d_norm1 = vec![0f32; self.d];
+        let mut dxs = d_x1.clone();
+        for i in 0..t {
+            let g = self.mla.backward(&cache.mla[i], &dq[i], &dk[i], &dv[i]);
+            let (dx, dw) = rmsnorm_backward(&cache.xs[i], &self.norm1, self.eps, &g.dx);
+            for (c, v) in dx.iter().enumerate() {
+                dxs[i][c] += v;
+                d_norm1[c] += dw[c];
+            }
+            d_mla.push(g);
+        }
+
+        MlaLayerGrads {
+            dxs,
+            d_norm1,
+            d_norm2,
+            d_mla,
+            d_wo,
+            d_router,
+            d_experts,
+        }
+    }
+}
+
+#[cfg(test)]
+mod mla_layer_tests {
+    use super::super::support::vals;
+    use super::*;
+
+    fn build() -> MlaLayer {
+        let (d, d_hid, n_head, nope, rope_dim, value_len, kv_lora, n_expert) = (
+            4usize, 3usize, 2usize, 2usize, 2usize, 2usize, 3usize, 3usize,
+        );
+        MlaLayer {
+            d,
+            d_hid,
+            eps: 1e-6,
+            mla: Mla {
+                d,
+                n_head,
+                nope,
+                rope_dim,
+                value_len,
+                kv_lora,
+                eps: 1e-6,
+                rope_base: 10_000.0,
+                wq: vals(n_head * (nope + rope_dim) * d, 800, -0.5, 0.5),
+                wkv_a: vals((kv_lora + rope_dim) * d, 801, -0.5, 0.5),
+                wkv_b: vals(n_head * (nope + value_len) * kv_lora, 802, -0.5, 0.5),
+                kv_a_norm: vals(kv_lora, 803, 1.0, 1.5),
+            },
+            wo: vals(d * n_head * value_len, 804, -0.5, 0.5),
+            norm1: vals(d, 805, 1.0, 1.5),
+            norm2: vals(d, 806, 1.0, 1.5),
+            router: (0..n_expert)
+                .map(|e| vals(d, 810 + e as u64, -0.5, 0.5))
+                .collect(),
+            experts: (0..n_expert)
+                .map(|e| Expert {
+                    gate: vals(d_hid * d, 820 + e as u64, -0.5, 0.5),
+                    up: vals(d_hid * d, 830 + e as u64, -0.5, 0.5),
+                    down: vals(d * d_hid, 840 + e as u64, -0.5, 0.5),
+                })
+                .collect(),
+            top_k: 2,
+        }
+    }
+
+    fn loss_of(l: &MlaLayer, xs: &[Vec<f32>], ws: &[Vec<f32>]) -> f32 {
+        let c = l.forward(xs);
+        c.out
+            .iter()
+            .zip(ws)
+            .map(|(o, w)| o.iter().zip(w).map(|(a, b)| a * b).sum::<f32>())
+            .sum()
+    }
+
+    fn probe(
+        pairs: &mut Vec<(String, f32, f32)>,
+        name: String,
+        set: &dyn Fn(&mut MlaLayer, f32),
+        got: f32,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
+        let h = 5e-3f32;
+        let mut lp = build();
+        let mut lm = build();
+        set(&mut lp, h);
+        set(&mut lm, -h);
+        let num = (loss_of(&lp, xs, ws) - loss_of(&lm, xs, ws)) / (2.0 * h);
+        pairs.push((name, got, num));
+    }
+
+    fn probe_inputs(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
+        let h = 5e-3f32;
+        for i in 0..xs.len() {
+            for k in 0..l.d {
+                let mut xp = xs.to_vec();
+                xp[i][k] += h;
+                let mut xm = xs.to_vec();
+                xm[i][k] -= h;
+                let num = (loss_of(l, &xp, ws) - loss_of(l, &xm, ws)) / (2.0 * h);
+                pairs.push((format!("dx[{i}][{k}]"), g.dxs[i][k], num));
+            }
+        }
+    }
+
+    fn probe_norms_and_projection(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
+        for k in 0..l.d {
+            probe(
+                pairs,
+                format!("dnorm1[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.norm1[k] += s,
+                g.d_norm1[k],
+                xs,
+                ws,
+            );
+            probe(
+                pairs,
+                format!("dnorm2[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.norm2[k] += s,
+                g.d_norm2[k],
+                xs,
+                ws,
+            );
+        }
+        for k in 0..l.wo.len() {
+            probe(
+                pairs,
+                format!("dwo[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.wo[k] += s,
+                g.d_wo[k],
+                xs,
+                ws,
+            );
+        }
+    }
+
+    fn probe_mla_tensors(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
+        for k in 0..l.mla.wq.len() {
+            let got = g.d_mla[0].dwq[k] + g.d_mla[1].dwq[k];
+            probe(
+                pairs,
+                format!("dwq[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.mla.wq[k] += s,
+                got,
+                xs,
+                ws,
+            );
+        }
+        for k in 0..l.mla.wkv_a.len() {
+            let got = g.d_mla[0].dwkv_a[k] + g.d_mla[1].dwkv_a[k];
+            probe(
+                pairs,
+                format!("dwkv_a[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.mla.wkv_a[k] += s,
+                got,
+                xs,
+                ws,
+            );
+        }
+        for k in 0..l.mla.wkv_b.len() {
+            let got = g.d_mla[0].dwkv_b[k] + g.d_mla[1].dwkv_b[k];
+            probe(
+                pairs,
+                format!("dwkv_b[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.mla.wkv_b[k] += s,
+                got,
+                xs,
+                ws,
+            );
+        }
+        for k in 0..l.mla.kv_a_norm.len() {
+            let got = g.d_mla[0].d_norm[k] + g.d_mla[1].d_norm[k];
+            probe(
+                pairs,
+                format!("dkv_norm[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.mla.kv_a_norm[k] += s,
+                got,
+                xs,
+                ws,
+            );
+        }
+    }
+
+    fn probe_mixture(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
+        for e in 0..l.router.len() {
+            for k in 0..l.d {
+                probe(
+                    pairs,
+                    format!("drouter[{e}][{k}]"),
+                    &|m: &mut MlaLayer, s: f32| m.router[e][k] += s,
+                    g.d_router[e][k],
+                    xs,
+                    ws,
+                );
+            }
+        }
+        for e in 0..l.experts.len() {
+            for k in 0..l.experts[e].gate.len() {
+                probe(
+                    pairs,
+                    format!("dgate[{e}][{k}]"),
+                    &|m: &mut MlaLayer, s: f32| m.experts[e].gate[k] += s,
+                    g.d_experts[e].0[k],
+                    xs,
+                    ws,
+                );
+                probe(
+                    pairs,
+                    format!("dup[{e}][{k}]"),
+                    &|m: &mut MlaLayer, s: f32| m.experts[e].up[k] += s,
+                    g.d_experts[e].1[k],
+                    xs,
+                    ws,
+                );
+            }
+            for k in 0..l.experts[e].down.len() {
+                probe(
+                    pairs,
+                    format!("ddown[{e}][{k}]"),
+                    &|m: &mut MlaLayer, s: f32| m.experts[e].down[k] += s,
+                    g.d_experts[e].2[k],
+                    xs,
+                    ws,
+                );
+            }
+        }
+    }
+
+    /// Every parameter of a latent-attention layer against a central difference. Split into helpers
+    /// because one function doing all of it passed the length limit by a hair.
+    #[test]
+    fn mla_layer_gradients_match_finite_differences() {
+        let l = build();
+        let (t, d) = (2usize, l.d);
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 850 + i as u64, -2.0, 2.0)).collect();
+        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 860 + i as u64, -2.0, 2.0)).collect();
+
+        let c = l.forward(&xs);
+        let g = l.backward(&c, &ws);
+        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
+
+        probe_inputs(&mut pairs, &l, &g, &xs, &ws);
+        probe_norms_and_projection(&mut pairs, &l, &g, &xs, &ws);
+        probe_mla_tensors(&mut pairs, &l, &g, &xs, &ws);
+        probe_mixture(&mut pairs, &l, &g, &xs, &ws);
+
+        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
+        assert!(scale > 1e-2, "loss too flat: {scale}");
+        for (name, got, num) in &pairs {
+            assert!(
+                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
+                "{name}: {got} vs {num}"
+            );
+        }
+        assert!(pairs.len() > 200, "only {} comparisons", pairs.len());
+    }
+}
