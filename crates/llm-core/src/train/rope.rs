@@ -63,6 +63,23 @@ pub fn rotate(v: &mut [f32], pos: usize, cfg: &RopeCfg) {
     }
 }
 
+/// The adjoint of [`rotate`], for a gradient rather than a vector.
+///
+/// The forward is `post = scale * R(theta) * pre`, so the gradient flows back as
+/// `d_pre = scale * R(-theta) * d_post`: the scale **multiplies** here, while the vector inverse divides by
+/// it. With plain rope `scale = 1` and the two are the same, which is why this only shows up under yarn.
+pub fn rotate_grad(v: &mut [f32], pos: usize, cfg: &RopeCfg) {
+    let d = v.len();
+    let half = d / 2;
+    for i in 0..half {
+        let (theta, scale) = cfg.angle(pos, i, half);
+        let (s, c) = (-theta).sin_cos();
+        let (a, b) = (v[2 * i], v[2 * i + 1]);
+        v[2 * i] = (a * c - b * s) * scale;
+        v[2 * i + 1] = (a * s + b * c) * scale;
+    }
+}
+
 /// The exact inverse of [`rotate`]: rotate by minus theta, then divide by the scale it multiplied by.
 pub fn rotate_inv(v: &mut [f32], pos: usize, cfg: &RopeCfg) {
     let d = v.len();
@@ -112,6 +129,29 @@ mod rope_tests {
                         cfg.ext
                     );
                 }
+            }
+        }
+    }
+
+    /// The gradient form must be the adjoint: `<rotate(v), w> == <v, rotate_grad(w)>`, which is the identity
+    /// a backward pass relies on. It fails if the scale multiplies on the wrong side.
+    #[test]
+    fn the_gradient_form_is_the_adjoint() {
+        let dim = 8usize;
+        for cfg in [RopeCfg::default(), yarn()] {
+            for pos in [1usize, 17] {
+                let v = vals(dim, 1400, -2.0, 2.0);
+                let w = vals(dim, 1401, -2.0, 2.0);
+                let mut rv = v.clone();
+                rotate(&mut rv, pos, &cfg);
+                let lhs: f32 = rv.iter().zip(&w).map(|(a, b)| a * b).sum();
+                let mut gw = w.clone();
+                rotate_grad(&mut gw, pos, &cfg);
+                let rhs: f32 = v.iter().zip(&gw).map(|(a, b)| a * b).sum();
+                assert!(
+                    (lhs - rhs).abs() <= 1e-4 * lhs.abs().max(1.0),
+                    "adjoint broken at pos {pos}: {lhs} vs {rhs}"
+                );
             }
         }
     }

@@ -139,7 +139,7 @@ impl Mla {
         let mut dq_full = dq.to_vec();
         for h in 0..self.n_head {
             let o = h * kl + self.nope;
-            super::rope::rotate_inv(&mut dq_full[o..o + self.rope_dim], cache.pos, &self.rope);
+            super::rope::rotate_grad(&mut dq_full[o..o + self.rope_dim], cache.pos, &self.rope);
         }
 
         // keys: the rope tail is shared, so it accumulates over heads; the nope part is per head.
@@ -156,7 +156,7 @@ impl Mla {
                 d_kv[h * (self.nope + self.value_len) + self.nope + i] += dvals[h][i];
             }
         }
-        super::rope::rotate_inv(&mut d_k_pe, cache.pos, &self.rope);
+        super::rope::rotate_grad(&mut d_k_pe, cache.pos, &self.rope);
 
         // Wb: d_kv against the normed latent, and the latent's own gradient.
         let cols = self.kv_lora;
@@ -451,13 +451,10 @@ mod mla_tests {
 
     /// The same gradient check with yarn active.
     ///
-    /// **Known broken, ignored on purpose.** The gradient does not match the finite difference under yarn:
-    /// `dwkv_a[12]` comes out `-0.47346827` against a numerical `-0.85852146`, a factor of 1.81 which is the
-    /// yarn attention scale squared. Something in the chain applies that scale once too often; the rotation
-    /// itself inverts exactly (see `train::rope`), so the mistake is in how this block composes it. The test
-    /// stays here rather than deleted, because deleting it would hide the number that shows the bug.
+    /// This is the test that caught a real mistake: the vector inverse of the rotation divides by the yarn
+    /// attention scale, but a gradient needs the **adjoint**, which multiplies by it. With plain rope the
+    /// scale is 1 and both are identical, so nothing before this test could tell them apart.
     #[test]
-    #[ignore = "gradient under yarn is off by the attention scale squared, see the doc comment"]
     fn mla_gradients_match_finite_differences_under_yarn() {
         let mk = || {
             let mut m = build();
