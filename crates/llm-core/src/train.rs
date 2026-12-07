@@ -101,19 +101,7 @@ pub fn lora_backward(
 mod tests {
     use super::*;
 
-    /// Deterministic pseudo random numbers, so a failure is reproducible.
-    fn vals(n: usize, seed: u64, lo: f32, hi: f32) -> Vec<f32> {
-        let mut s = seed | 1;
-        (0..n)
-            .map(|_| {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let u = ((s >> 33) as f32) / ((1u64 << 31) as f32);
-                lo + (hi - lo) * u
-            })
-            .collect()
-    }
+    use super::support::vals;
 
     /// A scalar loss that is linear in the projection output, so `dy` is known exactly:
     /// `L = sum(want * y)`, with `y = W x + delta`.
@@ -248,5 +236,157 @@ mod tests {
                 want[i]
             );
         }
+    }
+}
+
+// The two pieces between the logits and the first projection: the loss, and the final norm.
+
+/// Cross entropy against a single target token, and `dL/dlogits` (softmax minus one hot).
+///
+/// Computed with the max subtracted before `exp`, so a logit of 1000 is a number and not an infinity.
+/// The gradient of cross entropy is the reason this is short: `dL/dz_i = p_i - y_i`.
+pub fn cross_entropy(logits: &[f32], target: usize) -> (f32, Vec<f32>) {
+    assert!(
+        target < logits.len(),
+        "target {target} outside {} logits",
+        logits.len()
+    );
+    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut p = Vec::with_capacity(logits.len());
+    let mut sum = 0f32;
+    for z in logits {
+        let e = (z - mx).exp();
+        p.push(e);
+        sum += e;
+    }
+    for v in p.iter_mut() {
+        *v /= sum;
+    }
+    let lse = mx + sum.ln();
+    let loss = lse - logits[target];
+    p[target] -= 1.0;
+    (loss, p)
+}
+
+/// Backward for `y = w * x / rms(x)`: returns `(dx, dw)`.
+pub fn rmsnorm_backward(x: &[f32], w: &[f32], eps: f32, dy: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let n = x.len();
+    debug_assert_eq!(w.len(), n);
+    debug_assert_eq!(dy.len(), n);
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / n as f32 + eps;
+    let s = ms.sqrt();
+    let mut dot = 0f32; // sum_i dy_i w_i x_i
+    for i in 0..n {
+        dot += dy[i] * w[i] * x[i];
+    }
+    let mut dx = vec![0f32; n];
+    let mut dw = vec![0f32; n];
+    for i in 0..n {
+        dx[i] = w[i] * dy[i] / s - x[i] * dot / (n as f32 * s * s * s);
+        dw[i] = dy[i] * x[i] / s;
+    }
+    (dx, dw)
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::support::vals;
+    use super::*;
+
+    fn softmax_grad_check(logits: Vec<f32>, target: usize) {
+        let n = logits.len();
+        let (loss, g) = cross_entropy(&logits, target);
+        let h = 1e-3f32;
+        for i in 0..n {
+            let mut plus = logits.clone();
+            plus[i] += h;
+            let mut minus = logits.clone();
+            minus[i] -= h;
+            let (lp, _) = cross_entropy(&plus, target);
+            let (lm, _) = cross_entropy(&minus, target);
+            let num = (lp - lm) / (2.0 * h);
+            assert!(
+                (g[i] - num).abs() <= 1e-3 * num.abs().max(1.0),
+                "dL/dz[{i}]: analytic {} vs numeric {num}",
+                g[i]
+            );
+        }
+        assert!(loss.is_finite());
+    }
+
+    #[test]
+    fn cross_entropy_gradient_matches_finite_differences() {
+        softmax_grad_check(vals(7, 41, -3.0, 3.0), 3);
+        softmax_grad_check(vals(5, 42, -1.0, 1.0), 0);
+    }
+
+    /// Large logits are the case that overflows a naive implementation: `exp(1000)` is infinity, the
+    /// loss becomes NaN, and every gradient after it is NaN too.
+    #[test]
+    fn a_huge_logit_stays_finite() {
+        let (loss, g) = cross_entropy(&[1000.0, 0.0, -1000.0], 1);
+        assert!(loss.is_finite(), "loss {loss}");
+        assert!(g.iter().all(|v| v.is_finite()), "gradient {g:?}");
+        assert!(
+            (g.iter().sum::<f32>() - 0.0).abs() < 1e-6,
+            "softmax minus one hot sums to zero"
+        );
+    }
+
+    #[test]
+    fn rmsnorm_gradient_matches_finite_differences() {
+        let n = 6usize;
+        let x = vals(n, 51, -2.0, 2.0);
+        let w = vals(n, 52, 0.5, 1.5);
+        let dy = vals(n, 53, -1.0, 1.0);
+
+        let loss = |x: &[f32], w: &[f32]| -> f32 {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / n as f32 + 1e-6;
+            let s = ms.sqrt();
+            (0..n).map(|i| dy[i] * w[i] * x[i] / s).sum()
+        };
+
+        let (dx, dw) = rmsnorm_backward(&x, &w, 1e-6, &dy);
+        let h = 1e-3f32;
+        for i in 0..n {
+            let mut xp = x.clone();
+            xp[i] += h;
+            let mut xm = x.clone();
+            xm[i] -= h;
+            let num = (loss(&xp, &w) - loss(&xm, &w)) / (2.0 * h);
+            assert!(
+                (dx[i] - num).abs() <= 2e-3 * num.abs().max(1.0),
+                "dx[{i}] {} vs {num}",
+                dx[i]
+            );
+
+            let mut wp = w.clone();
+            wp[i] += h;
+            let mut wm = w.clone();
+            wm[i] -= h;
+            let num = (loss(&x, &wp) - loss(&x, &wm)) / (2.0 * h);
+            assert!(
+                (dw[i] - num).abs() <= 2e-3 * num.abs().max(1.0),
+                "dw[{i}] {} vs {num}",
+                dw[i]
+            );
+        }
+    }
+}
+
+/// Deterministic pseudo random numbers for the tests, so a failure is reproducible.
+#[cfg(test)]
+pub(crate) mod support {
+    pub fn vals(n: usize, seed: u64, lo: f32, hi: f32) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 33) as f32) / ((1u64 << 31) as f32);
+                lo + (hi - lo) * u
+            })
+            .collect()
     }
 }
