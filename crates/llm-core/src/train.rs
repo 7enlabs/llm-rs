@@ -556,6 +556,7 @@ mod mla;
 mod mla_layer;
 mod moe;
 mod optim;
+mod rope;
 mod stack;
 
 pub use attn::{attention_backward, rope_backward, AttnBlock, AttnCache};
@@ -566,4 +567,5 @@ pub use mla::{dequant_rows, Mla, MlaCache, MlaDims, MlaGrads, MlaOut};
 pub use mla_layer::{MlaLayer, MlaLayerCache, MlaLayerGrads};
 pub use moe::moe_backward;
 pub use optim::{clip_global_norm, lr_at, masked_loss, AdamW};
+pub use rope::{rotate, rotate_inv, RopeCfg};
 pub use stack::{Model, ModelCache, ModelGrads};
