@@ -227,6 +227,8 @@ mod stack_tests {
                         })
                         .collect(),
                     top_k: 2,
+                    expert_scale: 1.0,
+                    shexp: None,
                 })
                 .collect(),
             norm_f: vals(d, 600, 1.0, 1.5),
@@ -511,6 +513,8 @@ mod stack_tests {
                         })
                         .collect(),
                     top_k: 2,
+                    expert_scale: 1.0,
+                    shexp: None,
                 })
                 .collect(),
             norm_f: vals(d, 1010, 1.0, 1.4),
