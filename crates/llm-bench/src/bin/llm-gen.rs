@@ -50,6 +50,22 @@ fn main() {
     }
     let n_predict: usize = number(&args, 3, 32, "n_predict");
     let temp: f32 = number(&args, 4, 0.0, "temperature");
+    // A fifth argument pins the generated tokens: `llm-gen model prompt 8 0 245,3787,344`. Two engines
+    // that pick a different token at step 4 cannot be compared after it, because the contexts differ;
+    // forcing the reference engine's own tokens keeps every step on the same path.
+    let forced: Vec<u32> = match args.get(5) {
+        None => Vec::new(),
+        Some(s) => s
+            .split(',')
+            .map(|t| match t.trim().parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!("llm-gen: forced token {t:?} is not a number");
+                    std::process::exit(2);
+                }
+            })
+            .collect(),
+    };
     if !(0.0..=4.0).contains(&temp) {
         eprintln!("llm-gen: temperature must be between 0 and 4, got {temp}");
         std::process::exit(2);
@@ -218,7 +234,9 @@ fn main() {
     let t2 = Instant::now();
     for step in 0..n_predict {
         dump_step(&logits, &mut dump_file);
-        let next = if temp <= 0.0 {
+        let next = if let Some(t) = forced.get(step) {
+            *t
+        } else if temp <= 0.0 {
             argmax(&logits)
         } else {
             rng ^= rng << 13;
