@@ -378,7 +378,9 @@ mod loss_tests {
 #[cfg(test)]
 pub(crate) mod support {
     pub fn vals(n: usize, seed: u64, lo: f32, hi: f32) -> Vec<f32> {
-        let mut s = seed | 1;
+        // `seed | 1` mapped 100 and 101 to the same stream, which quietly made two test examples
+        // identical. Shift first, then set the low bit.
+        let mut s = (seed << 1) | 1;
         (0..n)
             .map(|_| {
                 s = s
@@ -388,5 +390,160 @@ pub(crate) mod support {
                 lo + (hi - lo) * u
             })
             .collect()
+    }
+}
+
+// The pieces above are only worth having if they compose into a step that learns. This is the smallest
+// network that uses all of them: a projection, an rmsnorm with a learned weight, another projection, and
+// a cross entropy loss. It is not the engine's 27 layers; it is the same chain of derivatives.
+
+/// Weights of a tiny classifier: `x -> W1 -> rmsnorm(w) -> W2 -> logits`.
+pub struct Tiny {
+    pub w1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub w: Vec<f32>,
+    pub d_in: usize,
+    pub d_hid: usize,
+    pub d_out: usize,
+    pub eps: f32,
+}
+
+impl Tiny {
+    pub fn zeros(d_in: usize, d_hid: usize, d_out: usize) -> Tiny {
+        Tiny {
+            w1: vec![0f32; d_hid * d_in],
+            w2: vec![0f32; d_out * d_hid],
+            w: vec![1f32; d_hid],
+            d_in,
+            d_hid,
+            d_out,
+            eps: 1e-6,
+        }
+    }
+
+    /// Forward, keeping what the backward needs: `h` before the norm, `hn` after it.
+    pub fn forward(&self, x: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut h = vec![0f32; self.d_hid];
+        for (o, ho) in h.iter_mut().enumerate() {
+            let row = &self.w1[o * self.d_in..(o + 1) * self.d_in];
+            let mut s = 0f32;
+            for i in 0..self.d_in {
+                s += row[i] * x[i];
+            }
+            *ho = s;
+        }
+        let ms = h.iter().map(|v| v * v).sum::<f32>() / self.d_hid as f32 + self.eps;
+        let rms = ms.sqrt();
+        let hn: Vec<f32> = (0..self.d_hid).map(|i| self.w[i] * h[i] / rms).collect();
+        let mut z = vec![0f32; self.d_out];
+        for (o, zo) in z.iter_mut().enumerate() {
+            let row = &self.w2[o * self.d_hid..(o + 1) * self.d_hid];
+            let mut s = 0f32;
+            for i in 0..self.d_hid {
+                s += row[i] * hn[i];
+            }
+            *zo = s;
+        }
+        (h, hn, z)
+    }
+
+    /// One gradient step of plain SGD on `x -> target`. Returns the loss before the step.
+    ///
+    /// Every derivative here is one of the functions above except `dhn = W2^T dz`, which is the
+    /// transpose of the last projection and is written inline.
+    pub fn step(&mut self, x: &[f32], target: usize, lr: f32) -> f32 {
+        let (h, hn, z) = self.forward(x);
+        let (loss, dz) = cross_entropy(&z, target);
+
+        // dhn = W2^T dz, and dW2 = dz hn^T.
+        let mut dhn = vec![0f32; self.d_hid];
+        let mut dw2 = vec![0f32; self.d_out * self.d_hid];
+        for o in 0..self.d_out {
+            let row = &self.w2[o * self.d_hid..(o + 1) * self.d_hid];
+            for i in 0..self.d_hid {
+                dhn[i] += row[i] * dz[o];
+                dw2[o * self.d_hid + i] = dz[o] * hn[i];
+            }
+        }
+
+        let (dh, dw) = rmsnorm_backward(&h, &self.w, self.eps, &dhn);
+
+        // dW1 = dh x^T.
+        let mut dw1 = vec![0f32; self.d_hid * self.d_in];
+        for o in 0..self.d_hid {
+            for i in 0..self.d_in {
+                dw1[o * self.d_in + i] = dh[o] * x[i];
+            }
+        }
+
+        for (p, g) in self.w1.iter_mut().zip(&dw1) {
+            *p -= lr * g;
+        }
+        for (p, g) in self.w2.iter_mut().zip(&dw2) {
+            *p -= lr * g;
+        }
+        for (p, g) in self.w.iter_mut().zip(&dw) {
+            *p -= lr * g;
+        }
+        loss
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::support::vals;
+    use super::Tiny;
+
+    /// The point of the exercise: a real loss, derivative by derivative, and it goes down. Four
+    /// examples, two classes, small network; if a sign were wrong the loss would climb or stall.
+    #[test]
+    fn a_tiny_network_learns_and_the_loss_falls() {
+        let (d_in, d_hid, d_out) = (4usize, 6usize, 3usize);
+        let xs: Vec<Vec<f32>> = (0..3)
+            .map(|k| vals(d_in, 100 + k as u64, -1.0, 1.0))
+            .collect();
+        let targets = [0usize, 1, 2];
+
+        let mut net = Tiny::zeros(d_in, d_hid, d_out);
+        // Break the symmetry: all zero weights give every class the same logit and no gradient signal.
+        net.w1 = vals(d_hid * d_in, 7, -0.5, 0.5);
+        net.w2 = vals(d_out * d_hid, 8, -0.5, 0.5);
+
+        let first: f32 = (0..3)
+            .map(|k| {
+                let (_, _, z) = net.forward(&xs[k]);
+                super::cross_entropy(&z, targets[k]).0
+            })
+            .sum::<f32>()
+            / 3.0;
+
+        for _ in 0..3000 {
+            for k in 0..3 {
+                net.step(&xs[k], targets[k], 0.05);
+            }
+        }
+
+        let last: f32 = (0..3)
+            .map(|k| {
+                let (_, _, z) = net.forward(&xs[k]);
+                super::cross_entropy(&z, targets[k]).0
+            })
+            .sum::<f32>()
+            / 3.0;
+
+        assert!(
+            last < first * 0.2,
+            "loss should fall well below a fifth: {first} -> {last}"
+        );
+        for k in 0..3 {
+            let (_, _, z) = net.forward(&xs[k]);
+            let arg = z
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0;
+            assert_eq!(arg, targets[k], "example {k} should be classified");
+        }
     }
 }
