@@ -443,7 +443,7 @@ impl Ds2 {
 
         let mut x = self.tok_embd.row(token as usize);
         let trace = crate::config::get().ds2_trace && pos + 1 == 6;
-        if trace && pos == 5 {
+        if trace && pos == crate::config::get().ds2_dump_pos {
             eprintln!("trace emb {:.6}", norm2(&x));
         }
         let nope = c.nope();
@@ -455,7 +455,10 @@ impl Ds2 {
             if trace {
                 eprintln!("trace x{li} {:.6}", norm2(&x));
             }
-            if li == 0 && pos == 5 && crate::config::get().ds2_dump_vec {
+            if li == 0
+                && pos == crate::config::get().ds2_dump_pos
+                && crate::config::get().ds2_dump_vec
+            {
                 dump_f32("llmrs_x0.bin", &x);
             }
 
@@ -472,7 +475,9 @@ impl Ds2 {
             }
             let mut kv_cmpr = kvp[..c.kv_lora].to_vec();
             let mut k_pe = kvp[c.kv_lora..].to_vec();
-            let dump = li == 0 && pos == 5 && crate::config::get().ds2_dump_vec;
+            let dump = li == 0
+                && pos == crate::config::get().ds2_dump_pos
+                && crate::config::get().ds2_dump_vec;
             if dump {
                 dump_f32("llmrs_q_pre.bin", &q);
                 dump_f32("llmrs_kpe_pre.bin", &k_pe);
@@ -604,12 +609,15 @@ impl Ds2 {
             if trace {
                 eprintln!("trace a{li} {:.6}", norm2(&attn_out));
             }
-            if li == 0 && pos == 5 && crate::config::get().ds2_dump_vec {
+            if li == 0
+                && pos == crate::config::get().ds2_dump_pos
+                && crate::config::get().ds2_dump_vec
+            {
                 dump_f32("llmrs_a0.bin", &attn_out);
             }
 
             let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
-            if trace && li == 0 && pos == 5 {
+            if trace && li == 0 && pos == crate::config::get().ds2_dump_pos {
                 eprintln!("trace attn {:.6}", norm2(&ffn_inp));
             }
             let hn = rmsnorm(&ffn_inp, &layer.ffn_norm, c.eps);
@@ -705,19 +713,22 @@ impl Ds2 {
             for i in 0..c.n_embd {
                 ffn_inp[i] += out[i];
             }
-            if trace && li == 0 && pos == 5 {
+            if trace && li == 0 && pos == crate::config::get().ds2_dump_pos {
                 eprintln!("trace ffn {:.6}", norm2(&ffn_inp));
             }
             if trace {
                 eprintln!("trace f{li} {:.6}", norm2(&out));
             }
             x = ffn_inp;
-            if li == 0 && pos == 5 && crate::config::get().ds2_dump_vec {
+            if li == 0
+                && pos == crate::config::get().ds2_dump_pos
+                && crate::config::get().ds2_dump_vec
+            {
                 dump_f32("llmrs_x1.bin", &x);
             }
         }
 
-        if trace && pos == 5 {
+        if trace && pos == crate::config::get().ds2_dump_pos {
             eprintln!("trace end {:.6}", norm2(&x));
         }
         let xn = rmsnorm(&x, &self.out_norm, c.eps);

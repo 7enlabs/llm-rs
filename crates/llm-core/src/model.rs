@@ -1760,6 +1760,29 @@ impl St {
 
 /// Build a [`Mat`] from the raw bytes of one tensor, choosing the same layout the loader would
 /// have chosen. Used for the rows of a fused matrix that has to be split before packing.
+/// Load one tensor from an open gguf as a `Mat`, checking the shape the caller expects.
+///
+/// Public because the training path builds f32 copies of these weights, and a copy that quietly read the
+/// wrong shape would train on noise.
+pub fn mat_from_tensor(
+    g: &crate::gguf::Gguf,
+    path: &str,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> std::io::Result<Mat> {
+    let info = g
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("no tensor {name}"))
+        })?
+        .clone();
+    let raw = g.read_tensor(path, name)?;
+    mat_from_raw(info.kind, raw, rows, cols, false)
+}
+
 pub(crate) fn mat_from_raw(
     kind: &str,
     raw: Vec<u8>,
