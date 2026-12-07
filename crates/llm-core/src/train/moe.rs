@@ -15,6 +15,7 @@ pub fn moe_backward(
     selected: &[usize],
     expert_out: &[Vec<f32>],
     dout: &[f32],
+    scale: f32,
 ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<f32>) {
     let n_expert = router.len();
     let d = hn.len();
@@ -45,15 +46,16 @@ pub fn moe_backward(
         }
         g[e] = acc;
         for i in 0..d {
-            d_expert_out[slot][i] = p[e] * dout[i];
+            d_expert_out[slot][i] = scale * p[e] * dout[i];
         }
     }
     let mean: f32 = p.iter().zip(&g).map(|(a, b)| a * b).sum();
+    // The weight on expert `e` is `scale * p_e`, so its derivative w.r.t. the logits carries the factor.
 
     let mut d_router = vec![vec![0f32; d]; n_expert];
     let mut d_hn = vec![0f32; d];
     for e in 0..n_expert {
-        let dlogit = p[e] * (g[e] - mean);
+        let dlogit = scale * p[e] * (g[e] - mean);
         if dlogit == 0.0 {
             continue;
         }
@@ -113,7 +115,7 @@ mod moe_tests {
         let h = 1e-3f32;
 
         let (d_router, d_expert_out, d_hn) =
-            moe_backward(&router, &hn, &selected, &expert_out, &weight);
+            moe_backward(&router, &hn, &selected, &expert_out, &weight, 1.0);
 
         // d hn
         for i in 0..d {
