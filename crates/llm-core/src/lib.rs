@@ -17,6 +17,7 @@ pub mod formats;
 pub mod gemm_i8;
 pub mod gemv;
 pub mod gguf;
+pub mod lora;
 pub mod model;
 pub mod packed;
 pub mod packed4;
