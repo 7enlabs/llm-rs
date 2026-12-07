@@ -33,6 +33,36 @@ impl Default for RopeCfg {
 }
 
 impl RopeCfg {
+    /// The configuration the engine derives for a yarn checkpoint, mirroring `ds2::rope_params`.
+    ///
+    /// `attn` is `1 / (1 + 0.1*ln(factor))` on purpose: the kernel multiplies that factor back in when
+    /// `ext != 0`, so the net scale on cos and sin is exactly 1. That means the adjoint and the vector
+    /// inverse coincide for a real yarn checkpoint — the distinction only shows if `attn` is set by hand to
+    /// something else, which is what an earlier test in this tree did.
+    pub fn from_yarn(factor: f32, orig_ctx: usize, rope_dim: usize, base: f32) -> Self {
+        if factor <= 1.0 {
+            return RopeCfg {
+                base,
+                ..Default::default()
+            };
+        }
+        let freq_scale = 1.0 / factor;
+        let one = 0.1 * factor.ln() + 1.0;
+        let corr_dim = |n_rot: f32| -> f32 {
+            let d = rope_dim as f32;
+            d * (orig_ctx as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * base.ln())
+        };
+        let start = corr_dim(32.0).max(0.0);
+        let end = corr_dim(1.0).min(rope_dim as f32 - 1.0);
+        RopeCfg {
+            base,
+            freq_scale,
+            ext: 1.0,
+            attn: 1.0 / one,
+            corr: [start, end],
+        }
+    }
+
     /// `(theta, scale)` for frequency index `i` out of `half` pairs at position `pos`.
     fn angle(&self, pos: usize, i: usize, half: usize) -> (f32, f32) {
         let extrap = pos as f32 / self.base.powf(2.0 * i as f32 / (2 * half) as f32);
