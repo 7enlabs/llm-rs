@@ -108,22 +108,43 @@ pub struct FileMat {
 }
 
 impl FileMat {
-    fn read_row(&self, r: usize, buf: &mut Vec<u8>) -> io::Result<()> {
-        buf.resize(self.row_bytes, 0);
-        let at = self.offset + (r * self.row_bytes) as u64;
+    /// The largest matrix this will read in one go. An expert row set is about a megabyte; a table
+    /// that would need more than this keeps reading row by row instead of doubling peak memory.
+    pub const SLAB_MAX_BYTES: u64 = 64 << 20;
+
+    /// Read `buf.len()` bytes at `at` without moving the file cursor.
+    fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file.read_exact_at(buf, at)?;
+            self.file.read_exact_at(buf, at)
         }
         #[cfg(not(unix))]
         {
             use std::io::{Read, Seek, SeekFrom};
             let mut f = (*self.file).try_clone()?;
             f.seek(SeekFrom::Start(at))?;
-            f.read_exact(buf)?;
+            f.read_exact(buf)
         }
-        Ok(())
+    }
+
+    /// The whole matrix as on-disk bytes, in one read, or `None` when it is larger than the cap.
+    pub fn read_slab(&self) -> Option<Vec<u8>> {
+        let n = (self.rows as u64).checked_mul(self.row_bytes as u64)?;
+        if n == 0 || n > Self::SLAB_MAX_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        match self.read_at(&mut buf, self.offset) {
+            Ok(()) => Some(buf),
+            Err(_) => None,
+        }
+    }
+
+    fn read_row(&self, r: usize, buf: &mut Vec<u8>) -> io::Result<()> {
+        buf.resize(self.row_bytes, 0);
+        let at = self.offset + (r * self.row_bytes) as u64;
+        self.read_at(buf, at)
     }
 
     /// The rows as f32, one at a time, so the caller can matvec without holding the tensor.
@@ -474,6 +495,23 @@ impl Mat {
             Mat::File(f) => {
                 let x = crate::quant::dequantize(act);
                 let mut out = vec![0f32; f.rows];
+                // One read for the whole matrix. An expert is 1408 rows of 672 bytes in Q2_K, and the
+                // row loop was 1408 reads of paths about a kilobyte apart; the slab is about one
+                // megabyte. The bytes are the same bytes, so the result is bit identical and only the
+                // number of system calls changes. oMLX's expert offload uses the same idea.
+                if let Some(slab) = f.read_slab() {
+                    for (r, o) in out.iter_mut().enumerate() {
+                        let bytes = &slab[r * f.row_bytes..(r + 1) * f.row_bytes];
+                        let w = crate::formats::dequant_by_name(&f.kind, bytes)
+                            .unwrap_or_else(|| vec![0f32; f.cols]);
+                        let mut sum = 0f32;
+                        for i in 0..f.cols {
+                            sum += w[i] * x[i];
+                        }
+                        *o = sum;
+                    }
+                    return out;
+                }
                 let mut buf = Vec::new();
                 for (r, o) in out.iter_mut().enumerate() {
                     if f.read_row(r, &mut buf).is_err() {
@@ -4550,6 +4588,72 @@ mod kv_truncate_tests {
         assert_eq!(c.len, 4);
         c.truncate(0);
         assert_eq!(c.len, 0);
+    }
+}
+
+#[cfg(test)]
+mod slab_read_tests {
+    use super::*;
+
+    /// A slab read has to return exactly what the row reads return, in the same order: it replaces
+    /// them without touching the arithmetic.
+    #[test]
+    fn one_slab_read_matches_the_row_reads() {
+        // No env lookups in this crate outside config.rs, so the test keeps its scratch under
+        // the crate's own target directory.
+        let dir = std::path::Path::new("target/slab-test");
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("rows.bin");
+        let rows = 4usize;
+        let row_bytes = 8usize;
+        let mut want = Vec::new();
+        for r in 0..rows {
+            for b in 0..row_bytes {
+                want.push((r * 16 + b) as u8);
+            }
+        }
+        std::fs::write(&path, &want).unwrap();
+        // Ten bytes of padding in front, so a wrong offset shows up.
+        let mut padded = vec![0xAAu8; 10];
+        padded.extend_from_slice(&want);
+        std::fs::write(&path, &padded).unwrap();
+
+        let f = FileMat {
+            file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+            offset: 10,
+            row_bytes,
+            rows,
+            cols: row_bytes,
+            kind: "Q8_0".to_string(),
+        };
+        let slab = f.read_slab().expect("slab");
+        assert_eq!(slab, want, "slab must be the matrix bytes, in row order");
+        let mut row = Vec::new();
+        for r in 0..rows {
+            f.read_row(r, &mut row).unwrap();
+            assert_eq!(&row[..], &want[r * row_bytes..(r + 1) * row_bytes]);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A matrix past the cap reports that it cannot be read in one go, so the caller keeps the row
+    /// path instead of allocating it all.
+    #[test]
+    fn a_matrix_past_the_cap_refuses_the_slab() {
+        let dir = std::path::Path::new("target/slab-test");
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("cap.bin");
+        std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
+        let f = FileMat {
+            file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+            offset: 0,
+            row_bytes: 1,
+            rows: (FileMat::SLAB_MAX_BYTES as usize) + 1,
+            cols: 1,
+            kind: "Q8_0".to_string(),
+        };
+        assert!(f.read_slab().is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }
 
