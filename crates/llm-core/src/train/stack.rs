@@ -1,58 +1,46 @@
 //! The whole model, stacked: embedding, N layers, a final norm, and the output projection.
 //!
 //! This is the top of the training path. Nothing here is new mathematics; it is the order of the calls,
-//! the place where the gradient enters, and the loop that walks the layers backwards.
+//! the place where the gradient enters, and the loop that walks the layers backwards. It is generic over
+//! the layer type, so the same stack trains a plain layer or a latent one.
 
-use super::layer::{Layer, LayerCache, LayerGrads};
+use super::layer::{GradsLike, LayerLike};
 use super::rmsnorm_backward;
 use crate::model::rmsnorm;
 
-pub struct Model {
+pub struct Model<L: LayerLike> {
     pub vocab: usize,
     pub d: usize,
     pub eps: f32,
     pub embed: Vec<f32>,
-    pub layers: Vec<Layer>,
+    pub layers: Vec<L>,
     pub norm_f: Vec<f32>,
     pub head: Vec<f32>,
 }
 
-pub struct ModelCache {
+pub struct ModelCache<C> {
     pub tokens: Vec<usize>,
     /// The residual stream entering each layer, and the stream after the last one.
     pub h: Vec<Vec<Vec<f32>>>,
-    pub layers: Vec<LayerCache>,
+    pub layers: Vec<C>,
     pub hf: Vec<Vec<f32>>,
     pub logits: Vec<Vec<f32>>,
 }
 
-pub struct ModelGrads {
+pub struct ModelGrads<G: GradsLike> {
     pub d_embed: Vec<f32>,
-    pub d_layers: Vec<LayerGrads>,
+    pub d_layers: Vec<G>,
     pub d_norm_f: Vec<f32>,
     pub d_head: Vec<f32>,
 }
 
-impl ModelGrads {
+impl<G: GradsLike> ModelGrads<G> {
     /// The gradients in the same order as `Model::flatten`.
     pub fn flatten(&self) -> Vec<f32> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.d_embed);
         for g in &self.d_layers {
-            out.extend_from_slice(&g.d_attn.dwq);
-            out.extend_from_slice(&g.d_attn.dwk);
-            out.extend_from_slice(&g.d_attn.dwv);
-            out.extend_from_slice(&g.d_attn.dwo);
-            out.extend_from_slice(&g.d_norm1);
-            out.extend_from_slice(&g.d_norm2);
-            for r in &g.d_router {
-                out.extend_from_slice(r);
-            }
-            for (dg, du, dd) in &g.d_experts {
-                out.extend_from_slice(dg);
-                out.extend_from_slice(du);
-                out.extend_from_slice(dd);
-            }
+            out.extend_from_slice(&g.flatten());
         }
         out.extend_from_slice(&self.d_norm_f);
         out.extend_from_slice(&self.d_head);
@@ -60,8 +48,46 @@ impl ModelGrads {
     }
 }
 
-impl Model {
-    pub fn forward(&self, tokens: &[usize]) -> ModelCache {
+impl<L: LayerLike> Model<L> {
+    /// Every parameter in one flat vector: embed, the layers in order, norm_f, head.
+    ///
+    /// A flat vector is what an optimiser wants: AdamW keeps two state arrays per parameter, and a
+    /// per-tensor loop would need one optimiser per tensor with its own bias correction clock.
+    pub fn n_params(&self) -> usize {
+        self.embed.len()
+            + self.layers.iter().map(|l| l.n_params()).sum::<usize>()
+            + self.norm_f.len()
+            + self.head.len()
+    }
+
+    pub fn flatten(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.n_params());
+        out.extend_from_slice(&self.embed);
+        for l in &self.layers {
+            out.extend_from_slice(&l.flatten());
+        }
+        out.extend_from_slice(&self.norm_f);
+        out.extend_from_slice(&self.head);
+        out
+    }
+
+    pub fn unflatten(&mut self, flat: &[f32]) {
+        debug_assert_eq!(flat.len(), self.n_params());
+        let mut i = self.embed.len();
+        self.embed.copy_from_slice(&flat[..i]);
+        for l in self.layers.iter_mut() {
+            let n = l.n_params();
+            l.unflatten(&flat[i..i + n]);
+            i += n;
+        }
+        let nf = self.norm_f.len();
+        self.norm_f.copy_from_slice(&flat[i..i + nf]);
+        i += nf;
+        let nh = self.head.len();
+        self.head.copy_from_slice(&flat[i..i + nh]);
+    }
+
+    pub fn forward(&self, tokens: &[usize]) -> ModelCache<L::Cache> {
         let mut h: Vec<Vec<Vec<f32>>> = Vec::with_capacity(self.layers.len() + 1);
         let mut cur: Vec<Vec<f32>> = tokens
             .iter()
@@ -70,8 +96,8 @@ impl Model {
         let mut caches = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             h.push(cur.clone());
-            let c = layer.forward(&cur);
-            cur = c.out.clone();
+            let (out, c) = layer.forward_seq(&cur);
+            cur = out;
             caches.push(c);
         }
         h.push(cur.clone());
@@ -100,101 +126,11 @@ impl Model {
         }
     }
 
-    /// Every parameter in one flat vector, in the order `flatten`, `unflatten` and
-    /// `ModelGrads::flatten` all agree on: embed, then per layer (wq, wk, wv, wo, norm1, norm2, router
-    /// rows, and for each expert gate, up, down), then norm_f, then head.
-    ///
-    /// A flat vector is what an optimiser wants: AdamW keeps two state arrays per parameter, and a
-    /// per-tensor loop would need one optimiser per tensor with its own bias correction clock.
-    pub fn n_params(&self) -> usize {
-        let per_layer: usize = self
-            .layers
-            .iter()
-            .map(|l| {
-                l.attn.wq.len()
-                    + l.attn.wk.len()
-                    + l.attn.wv.len()
-                    + l.attn.wo.len()
-                    + l.norm1.len()
-                    + l.norm2.len()
-                    + l.router.iter().map(|r| r.len()).sum::<usize>()
-                    + l.experts
-                        .iter()
-                        .map(|e| e.gate.len() + e.up.len() + e.down.len())
-                        .sum::<usize>()
-            })
-            .sum();
-        self.embed.len() + per_layer + self.norm_f.len() + self.head.len()
-    }
-
-    pub fn flatten(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.n_params());
-        out.extend_from_slice(&self.embed);
-        for l in &self.layers {
-            out.extend_from_slice(&l.attn.wq);
-            out.extend_from_slice(&l.attn.wk);
-            out.extend_from_slice(&l.attn.wv);
-            out.extend_from_slice(&l.attn.wo);
-            out.extend_from_slice(&l.norm1);
-            out.extend_from_slice(&l.norm2);
-            for r in &l.router {
-                out.extend_from_slice(r);
-            }
-            for e in &l.experts {
-                out.extend_from_slice(&e.gate);
-                out.extend_from_slice(&e.up);
-                out.extend_from_slice(&e.down);
-            }
-        }
-        out.extend_from_slice(&self.norm_f);
-        out.extend_from_slice(&self.head);
-        out
-    }
-
-    pub fn unflatten(&mut self, flat: &[f32]) {
-        debug_assert_eq!(flat.len(), self.n_params());
-        let mut i = 0usize;
-        let take = |n: usize, i: &mut usize| -> Vec<f32> {
-            let v = flat[*i..*i + n].to_vec();
-            *i += n;
-            v
-        };
-        let n = self.embed.len();
-        self.embed.copy_from_slice(&flat[..n]);
-        i += n;
-        for l in self.layers.iter_mut() {
-            let n = l.attn.wq.len();
-            l.attn.wq.copy_from_slice(&take(n, &mut i));
-            let n = l.attn.wk.len();
-            l.attn.wk.copy_from_slice(&take(n, &mut i));
-            let n = l.attn.wv.len();
-            l.attn.wv.copy_from_slice(&take(n, &mut i));
-            let n = l.attn.wo.len();
-            l.attn.wo.copy_from_slice(&take(n, &mut i));
-            let n = l.norm1.len();
-            l.norm1.copy_from_slice(&take(n, &mut i));
-            let n = l.norm2.len();
-            l.norm2.copy_from_slice(&take(n, &mut i));
-            for r in l.router.iter_mut() {
-                let n = r.len();
-                r.copy_from_slice(&take(n, &mut i));
-            }
-            for e in l.experts.iter_mut() {
-                let n = e.gate.len();
-                e.gate.copy_from_slice(&take(n, &mut i));
-                let n = e.up.len();
-                e.up.copy_from_slice(&take(n, &mut i));
-                let n = e.down.len();
-                e.down.copy_from_slice(&take(n, &mut i));
-            }
-        }
-        let n = self.norm_f.len();
-        self.norm_f.copy_from_slice(&take(n, &mut i));
-        let n = self.head.len();
-        self.head.copy_from_slice(&take(n, &mut i));
-    }
-
-    pub fn backward(&self, cache: &ModelCache, dlogits: &[Vec<f32>]) -> ModelGrads {
+    pub fn backward(
+        &self,
+        cache: &ModelCache<L::Cache>,
+        dlogits: &[Vec<f32>],
+    ) -> ModelGrads<L::Grads> {
         let t = dlogits.len();
         let mut d_hf = vec![vec![0f32; self.d]; t];
         let mut d_head = vec![0f32; self.head.len()];
@@ -224,10 +160,10 @@ impl Model {
             }
         }
 
-        let mut d_layers: Vec<LayerGrads> = Vec::with_capacity(self.layers.len());
+        let mut d_layers: Vec<L::Grads> = Vec::with_capacity(self.layers.len());
         for (li, layer) in self.layers.iter().enumerate().rev() {
-            let g = layer.backward(&cache.layers[li], &d_cur);
-            d_cur = g.dxs.clone();
+            let (dxs, g) = layer.backward_seq(&cache.layers[li], &d_cur);
+            d_cur = dxs;
             d_layers.push(g);
         }
         d_layers.reverse();
@@ -251,11 +187,13 @@ impl Model {
 mod stack_tests {
     use super::super::attn::AttnBlock;
     use super::super::layer::Expert;
+    use super::super::layer::Layer;
+    use super::super::mla_layer::MlaLayer;
     use super::super::optim::{masked_loss, AdamW};
     use super::super::support::vals;
     use super::*;
 
-    fn build(vocab: usize, d: usize, n_layer: usize) -> Model {
+    fn build(vocab: usize, d: usize, n_layer: usize) -> Model<Layer> {
         let (n_head, d_hid, n_expert) = (2usize, 3usize, 3usize);
         Model {
             vocab,
@@ -297,7 +235,7 @@ mod stack_tests {
     }
 
     /// Perturb one parameter, addressed the way the gradient struct addresses it.
-    fn bump(m: &mut Model, group: &str, li: usize, idx: usize, delta: f32) {
+    fn bump(m: &mut Model<Layer>, group: &str, li: usize, idx: usize, delta: f32) {
         match group {
             "embed" => m.embed[idx] += delta,
             "head" => m.head[idx] += delta,
@@ -316,7 +254,12 @@ mod stack_tests {
         }
     }
 
-    fn grad_of(g: &ModelGrads, group: &str, li: usize, idx: usize) -> f32 {
+    fn grad_of(
+        g: &ModelGrads<super::super::layer::LayerGrads>,
+        group: &str,
+        li: usize,
+        idx: usize,
+    ) -> f32 {
         match group {
             "embed" => g.d_embed[idx],
             "head" => g.d_head[idx],
@@ -339,7 +282,7 @@ mod stack_tests {
         let targets = [0usize, 2, 1, 0];
         let h = 5e-3f32;
 
-        let loss = |m: &Model, tokens: &[usize]| -> f32 {
+        let loss = |m: &Model<Layer>, tokens: &[usize]| -> f32 {
             let c = m.forward(tokens);
             let (l, _) = masked_loss(&c.logits, &targets, &[true, true, true, true]);
             l
@@ -518,6 +461,145 @@ mod stack_tests {
                 (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
                 "flat index {k}: {got} vs {num}"
             );
+        }
+    }
+
+    fn build_mla(vocab: usize, d: usize, n_layer: usize) -> Model<MlaLayer> {
+        use super::super::mla::Mla;
+        let (n_head, nope, rope_dim, value_len, kv_lora, d_hid, n_expert) =
+            (2usize, 2usize, 2usize, 2usize, 3usize, 3usize, 3usize);
+        Model {
+            vocab,
+            d,
+            eps: 1e-6,
+            embed: vals(vocab * d, 900, -0.4, 0.4),
+            layers: (0..n_layer)
+                .map(|l| MlaLayer {
+                    d,
+                    d_hid,
+                    eps: 1e-6,
+                    mla: Mla {
+                        d,
+                        n_head,
+                        nope,
+                        rope_dim,
+                        value_len,
+                        kv_lora,
+                        eps: 1e-6,
+                        rope_base: 10_000.0,
+                        wq: vals(n_head * (nope + rope_dim) * d, 910 + l as u64, -0.4, 0.4),
+                        wkv_a: vals((kv_lora + rope_dim) * d, 920 + l as u64, -0.4, 0.4),
+                        wkv_b: vals(
+                            n_head * (nope + value_len) * kv_lora,
+                            930 + l as u64,
+                            -0.4,
+                            0.4,
+                        ),
+                        kv_a_norm: vals(kv_lora, 940, 1.0, 1.4),
+                    },
+                    wo: vals(d * n_head * value_len, 950 + l as u64, -0.4, 0.4),
+                    norm1: vals(d, 960, 1.0, 1.4),
+                    norm2: vals(d, 961, 1.0, 1.4),
+                    router: (0..n_expert)
+                        .map(|e| vals(d, 970 + e as u64, -0.4, 0.4))
+                        .collect(),
+                    experts: (0..n_expert)
+                        .map(|e| Expert {
+                            gate: vals(d_hid * d, 980 + e as u64, -0.4, 0.4),
+                            up: vals(d_hid * d, 990 + e as u64, -0.4, 0.4),
+                            down: vals(d * d_hid, 1000 + e as u64, -0.4, 0.4),
+                        })
+                        .collect(),
+                    top_k: 2,
+                })
+                .collect(),
+            norm_f: vals(d, 1010, 1.0, 1.4),
+            head: vals(vocab * d, 1020, -0.4, 0.4),
+        }
+    }
+
+    /// The same stack, with latent layers: the flat gradient has to line up with the flat parameters for
+    /// every one of them, which is the only thing that tests the wiring from `Model` into `MlaLayer`.
+    #[test]
+    fn a_latent_stack_has_a_matching_flat_gradient() {
+        let m = build_mla(5, 4, 2);
+        let tokens = [3usize, 1, 4];
+        let targets = [0usize, 2, 1];
+        let mask = [true, true, true];
+        let h = 5e-3f32;
+        let flat = m.flatten();
+        let n = flat.len();
+
+        let c = m.forward(&tokens);
+        let (_, dlogits) = masked_loss(&c.logits, &targets, &mask);
+        let gflat = m.backward(&c, &dlogits).flatten();
+        assert_eq!(
+            gflat.len(),
+            n,
+            "gradient and parameter vectors disagree in length"
+        );
+
+        let loss_at = |k: usize, delta: f32| -> f32 {
+            let mut f = flat.clone();
+            f[k] += delta;
+            let mut mm = build_mla(5, 4, 2);
+            mm.unflatten(&f);
+            let cc = mm.forward(&tokens);
+            masked_loss(&cc.logits, &targets, &mask).0
+        };
+        let mut scale = 0f32;
+        let mut pairs = Vec::with_capacity(n);
+        for k in 0..n {
+            let num = (loss_at(k, h) - loss_at(k, -h)) / (2.0 * h);
+            scale = scale.max(num.abs());
+            pairs.push((k, gflat[k], num));
+        }
+        assert!(scale > 1e-3, "loss too flat: {scale}");
+        for (k, got, num) in pairs {
+            assert!(
+                (got - num).abs() <= 2e-2 * num.abs() + 1e-4 * scale,
+                "flat index {k}: {got} vs {num}"
+            );
+        }
+    }
+
+    /// And it trains: the model the engine is actually shaped like, learning a fixed sequence.
+    #[test]
+    fn a_latent_stack_trains() {
+        let mut m = build_mla(6, 6, 2);
+        let tokens = [1usize, 4, 2, 5];
+        let targets = [4usize, 2, 5, 3];
+        let mask = [true, true, true, true];
+        let n = m.n_params();
+        let mut opt = AdamW::new(n, 0.02);
+        let mut first = None;
+        for step in 0..600 {
+            let c = m.forward(&tokens);
+            let (loss, dlogits) = masked_loss(&c.logits, &targets, &mask);
+            if first.is_none() {
+                first = Some(loss);
+            }
+            if step == 599 {
+                let correct = (0..tokens.len())
+                    .filter(|&i| {
+                        let arg = c.logits[i]
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                            .unwrap()
+                            .0;
+                        arg == targets[i]
+                    })
+                    .count();
+                assert_eq!(correct, tokens.len(), "not all predictions correct");
+                assert!(loss < first.unwrap() * 0.05, "loss only fell to {loss}");
+            }
+            let g = m.backward(&c, &dlogits);
+            let mut flat = m.flatten();
+            let gflat = g.flatten();
+            assert_eq!(flat.len(), gflat.len());
+            opt.step(&mut flat, &gflat);
+            m.unflatten(&flat);
         }
     }
 }
