@@ -557,6 +557,9 @@ impl Ds2 {
                 }
             }
             let attn_out = mv(&layer.wo, &attn);
+            if trace {
+                eprintln!("trace a{li} {:.6}", norm2(&attn_out));
+            }
 
             let mut ffn_inp: Vec<f32> = x.iter().zip(&attn_out).map(|(a, b)| a + b).collect();
             if trace && li == 0 && pos == 5 {
@@ -646,6 +649,9 @@ impl Ds2 {
             }
             if trace && li == 0 && pos == 5 {
                 eprintln!("trace ffn {:.6}", norm2(&ffn_inp));
+            }
+            if trace {
+                eprintln!("trace f{li} {:.6}", norm2(&out));
             }
             x = ffn_inp;
         }
