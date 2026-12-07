@@ -489,6 +489,7 @@ mod stack_tests {
                         kv_lora,
                         eps: 1e-6,
                         rope_base: 10_000.0,
+                        rope: super::super::rope::RopeCfg::default(),
                         wq: vals(n_head * (nope + rope_dim) * d, 910 + l as u64, -0.4, 0.4),
                         wkv_a: vals((kv_lora + rope_dim) * d, 920 + l as u64, -0.4, 0.4),
                         wkv_b: vals(
