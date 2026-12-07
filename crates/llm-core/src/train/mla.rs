@@ -402,4 +402,157 @@ mod mla_tests {
             "the second head's rope gradient made no difference: {diff}"
         );
     }
+    /// The loader keeps the gguf orientation: row-major, row = output channel. A transpose here would train
+    /// on a model whose weights were silently `[in][out]`, which still runs and learns nonsense.
+    #[test]
+    fn loading_from_mats_keeps_the_row_major_orientation() {
+        use crate::model::Mat;
+        let dims = MlaDims {
+            d: 4,
+            n_head: 2,
+            nope: 2,
+            rope_dim: 2,
+            value_len: 2,
+            kv_lora: 3,
+            eps: 1e-6,
+            rope_base: 10_000.0,
+        };
+        let kl = dims.nope + dims.rope_dim;
+
+        // A weight matrix whose entry (o, c) is easy to identify: 100*o + c.
+        let wq_rows = dims.n_head * kl;
+        let mut wq = vec![0f32; wq_rows * dims.d];
+        for o in 0..wq_rows {
+            for c in 0..dims.d {
+                wq[o * dims.d + c] = 100.0 * o as f32 + c as f32;
+            }
+        }
+        let wq = Mat::F32 {
+            data: wq,
+            rows: wq_rows,
+            cols: dims.d,
+        };
+
+        let a_rows = dims.kv_lora + dims.rope_dim;
+        let wkv_a = Mat::F32 {
+            data: vec![0.5f32; a_rows * dims.d],
+            rows: a_rows,
+            cols: dims.d,
+        };
+        let b_rows = dims.n_head * (dims.nope + dims.value_len);
+        let wkv_b = Mat::F32 {
+            data: vec![0.25f32; b_rows * dims.kv_lora],
+            rows: b_rows,
+            cols: dims.kv_lora,
+        };
+        let norm = Mat::F32 {
+            data: vec![1.0f32; dims.kv_lora],
+            rows: 1,
+            cols: dims.kv_lora,
+        };
+
+        let m = Mla::from_mats(dims, &wq, &wkv_a, &wkv_b, &norm).expect("shapes must match");
+        for o in 0..wq_rows {
+            for c in 0..dims.d {
+                assert_eq!(
+                    m.wq[o * dims.d + c],
+                    100.0 * o as f32 + c as f32,
+                    "wq[{o}][{c}]"
+                );
+            }
+        }
+        assert_eq!(m.kv_a_norm.len(), dims.kv_lora);
+        assert!(m.kv_a_norm.iter().all(|v| (*v - 1.0).abs() < 1e-6));
+
+        // A shape that is off by one row must be refused, not quietly accepted.
+        let bad = Mat::F32 {
+            data: vec![0.0f32; (a_rows - 1) * dims.d],
+            rows: a_rows - 1,
+            cols: dims.d,
+        };
+        let err = Mla::from_mats(dims, &wq, &bad, &wkv_b, &norm);
+        assert!(err.is_err(), "a wrong shape was accepted");
+    }
+}
+
+/// Dequantize a whole matrix to f32, row by row, so a quantised tensor can be trained on.
+///
+/// The orientation is the gguf one: row `r` is an output channel, so the result is `[out][in]`, which is
+/// exactly the layout `Mla` wants. The dequantisation is the engine's own `Mat::row`, so a quantised model
+/// and its f32 copy go through the same code path.
+pub fn dequant_rows(m: &crate::model::Mat) -> Vec<f32> {
+    let rows = m.rows();
+    let cols = m.cols();
+    let mut out = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        out.extend_from_slice(&m.row(r));
+    }
+    out
+}
+
+/// Dimensions of one latent-attention block, kept out of the weights so a model and its f32 copy agree.
+#[derive(Clone, Copy)]
+pub struct MlaDims {
+    pub d: usize,
+    pub n_head: usize,
+    pub nope: usize,
+    pub rope_dim: usize,
+    pub value_len: usize,
+    pub kv_lora: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+}
+
+impl Mla {
+    /// Build the f32 copy of one layer's latent attention from the engine's quantised tensors.
+    ///
+    /// The shapes are checked against `dims` rather than trusted: a transposed or mismatched tensor would
+    /// otherwise train quietly on garbage, and a shape error is cheap to catch here.
+    pub fn from_mats(
+        dims: MlaDims,
+        wq: &crate::model::Mat,
+        wkv_a: &crate::model::Mat,
+        wkv_b: &crate::model::Mat,
+        kv_a_norm: &crate::model::Mat,
+    ) -> Result<Mla, String> {
+        let kl = dims.nope + dims.rope_dim;
+        let expect =
+            |name: &str, got: (usize, usize), want: (usize, usize)| -> Result<(), String> {
+                if got != want {
+                    return Err(format!("{name}: shape {got:?}, expected {want:?}"));
+                }
+                Ok(())
+            };
+        expect("wq", (wq.rows(), wq.cols()), (dims.n_head * kl, dims.d))?;
+        expect(
+            "wkv_a",
+            (wkv_a.rows(), wkv_a.cols()),
+            (dims.kv_lora + dims.rope_dim, dims.d),
+        )?;
+        expect(
+            "wkv_b",
+            (wkv_b.rows(), wkv_b.cols()),
+            (dims.n_head * (dims.nope + dims.value_len), dims.kv_lora),
+        )?;
+        expect(
+            "kv_a_norm",
+            (kv_a_norm.rows(), kv_a_norm.cols()),
+            (1, dims.kv_lora),
+        )?;
+
+        Ok(Mla {
+            d: dims.d,
+            n_head: dims.n_head,
+            nope: dims.nope,
+            rope_dim: dims.rope_dim,
+            value_len: dims.value_len,
+            kv_lora: dims.kv_lora,
+            eps: dims.eps,
+            rope_base: dims.rope_base,
+            wq: dequant_rows(wq),
+            wkv_a: dequant_rows(wkv_a),
+            wkv_b: dequant_rows(wkv_b),
+            kv_a_norm: dequant_rows(kv_a_norm),
+        })
+    }
 }
