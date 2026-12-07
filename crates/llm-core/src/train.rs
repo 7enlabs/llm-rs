@@ -239,7 +239,6 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // The two pieces between the logits and the first projection: the loss, and the final norm.
 
 /// Cross entropy against a single target token, and `dL/dlogits` (softmax minus one hot).
