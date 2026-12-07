@@ -600,6 +600,11 @@ impl Ds2 {
                 });
                 idx.truncate(c.n_expert_used);
                 let mut w: Vec<f32> = idx.iter().map(|&i| probs[i]).collect();
+                if trace {
+                    let ids: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
+                    let ws: Vec<String> = w.iter().map(|v| format!("{:.5}", v)).collect();
+                    eprintln!("trace gate{li} ids={} w={}", ids.join(","), ws.join(","));
+                }
                 if c.expert_norm {
                     let s: f32 = w.iter().sum();
                     if s != 0.0 {
@@ -629,6 +634,9 @@ impl Ds2 {
                         out[i] += w[n] * dn[i];
                     }
                 }
+                if trace {
+                    eprintln!("trace moe{li} {:.6}", norm2(&out));
+                }
                 probs.clear();
             }
             if let Some(d) = &layer.shexp {
@@ -640,6 +648,9 @@ impl Ds2 {
                     .map(|(a, b)| crate::model::silu(*a) * b)
                     .collect();
                 let dn = mv(&d.down, &act);
+                if trace {
+                    eprintln!("trace sh{li} {:.6}", norm2(&dn));
+                }
                 for i in 0..c.n_embd {
                     out[i] += dn[i];
                 }
