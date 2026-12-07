@@ -341,145 +341,184 @@ mod mla_layer_tests {
         pairs.push((name, got, num));
     }
 
-    /// Every parameter of a latent-attention layer against a central difference: the four MLA tensors, the
-    /// latent norm, the output projection, both block norms, the router and the experts. The mask, the
-    /// shared rope key and the residual are all inside this one comparison.
-    #[test]
-    fn mla_layer_gradients_match_finite_differences() {
-        let l = build();
-        let (t, d) = (2usize, l.d);
-        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 850 + i as u64, -2.0, 2.0)).collect();
-        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 860 + i as u64, -2.0, 2.0)).collect();
+    fn probe_inputs(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
         let h = 5e-3f32;
-
-        let c = l.forward(&xs);
-        let g = l.backward(&c, &ws);
-        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
-
-        for i in 0..t {
-            for k in 0..d {
-                let mut xp = xs.clone();
+        for i in 0..xs.len() {
+            for k in 0..l.d {
+                let mut xp = xs.to_vec();
                 xp[i][k] += h;
-                let mut xm = xs.clone();
+                let mut xm = xs.to_vec();
                 xm[i][k] -= h;
-                let num = (loss_of(&l, &xp, &ws) - loss_of(&l, &xm, &ws)) / (2.0 * h);
+                let num = (loss_of(l, &xp, ws) - loss_of(l, &xm, ws)) / (2.0 * h);
                 pairs.push((format!("dx[{i}][{k}]"), g.dxs[i][k], num));
             }
         }
-        for k in 0..d {
+    }
+
+    fn probe_norms_and_projection(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
+        for k in 0..l.d {
             probe(
-                &mut pairs,
+                pairs,
                 format!("dnorm1[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.norm1[k] += s,
                 g.d_norm1[k],
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
             probe(
-                &mut pairs,
+                pairs,
                 format!("dnorm2[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.norm2[k] += s,
                 g.d_norm2[k],
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
         }
         for k in 0..l.wo.len() {
             probe(
-                &mut pairs,
+                pairs,
                 format!("dwo[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.wo[k] += s,
                 g.d_wo[k],
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
         }
+    }
+
+    fn probe_mla_tensors(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
         for k in 0..l.mla.wq.len() {
             let got = g.d_mla[0].dwq[k] + g.d_mla[1].dwq[k];
             probe(
-                &mut pairs,
+                pairs,
                 format!("dwq[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.mla.wq[k] += s,
                 got,
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
         }
         for k in 0..l.mla.wkv_a.len() {
             let got = g.d_mla[0].dwkv_a[k] + g.d_mla[1].dwkv_a[k];
             probe(
-                &mut pairs,
+                pairs,
                 format!("dwkv_a[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.mla.wkv_a[k] += s,
                 got,
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
         }
         for k in 0..l.mla.wkv_b.len() {
             let got = g.d_mla[0].dwkv_b[k] + g.d_mla[1].dwkv_b[k];
             probe(
-                &mut pairs,
+                pairs,
                 format!("dwkv_b[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.mla.wkv_b[k] += s,
                 got,
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
         }
         for k in 0..l.mla.kv_a_norm.len() {
             let got = g.d_mla[0].d_norm[k] + g.d_mla[1].d_norm[k];
             probe(
-                &mut pairs,
+                pairs,
                 format!("dkv_norm[{k}]"),
                 &|m: &mut MlaLayer, s: f32| m.mla.kv_a_norm[k] += s,
                 got,
-                &xs,
-                &ws,
+                xs,
+                ws,
             );
         }
+    }
+
+    fn probe_mixture(
+        pairs: &mut Vec<(String, f32, f32)>,
+        l: &MlaLayer,
+        g: &MlaLayerGrads,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+    ) {
         for e in 0..l.router.len() {
-            for k in 0..d {
+            for k in 0..l.d {
                 probe(
-                    &mut pairs,
+                    pairs,
                     format!("drouter[{e}][{k}]"),
                     &|m: &mut MlaLayer, s: f32| m.router[e][k] += s,
                     g.d_router[e][k],
-                    &xs,
-                    &ws,
+                    xs,
+                    ws,
                 );
             }
         }
         for e in 0..l.experts.len() {
             for k in 0..l.experts[e].gate.len() {
                 probe(
-                    &mut pairs,
+                    pairs,
                     format!("dgate[{e}][{k}]"),
                     &|m: &mut MlaLayer, s: f32| m.experts[e].gate[k] += s,
                     g.d_experts[e].0[k],
-                    &xs,
-                    &ws,
+                    xs,
+                    ws,
                 );
                 probe(
-                    &mut pairs,
+                    pairs,
                     format!("dup[{e}][{k}]"),
                     &|m: &mut MlaLayer, s: f32| m.experts[e].up[k] += s,
                     g.d_experts[e].1[k],
-                    &xs,
-                    &ws,
+                    xs,
+                    ws,
                 );
             }
             for k in 0..l.experts[e].down.len() {
                 probe(
-                    &mut pairs,
+                    pairs,
                     format!("ddown[{e}][{k}]"),
                     &|m: &mut MlaLayer, s: f32| m.experts[e].down[k] += s,
                     g.d_experts[e].2[k],
-                    &xs,
-                    &ws,
+                    xs,
+                    ws,
                 );
             }
         }
+    }
+
+    /// Every parameter of a latent-attention layer against a central difference. Split into helpers
+    /// because one function doing all of it passed the length limit by a hair.
+    #[test]
+    fn mla_layer_gradients_match_finite_differences() {
+        let l = build();
+        let (t, d) = (2usize, l.d);
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 850 + i as u64, -2.0, 2.0)).collect();
+        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 860 + i as u64, -2.0, 2.0)).collect();
+
+        let c = l.forward(&xs);
+        let g = l.backward(&c, &ws);
+        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
+
+        probe_inputs(&mut pairs, &l, &g, &xs, &ws);
+        probe_norms_and_projection(&mut pairs, &l, &g, &xs, &ws);
+        probe_mla_tensors(&mut pairs, &l, &g, &xs, &ws);
+        probe_mixture(&mut pairs, &l, &g, &xs, &ws);
 
         let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
         assert!(scale > 1e-2, "loss too flat: {scale}");
