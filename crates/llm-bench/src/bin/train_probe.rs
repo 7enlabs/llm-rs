@@ -134,6 +134,19 @@ fn write_dumps(dir: &str, cache: &llm_core::train::MlaCache, pos: usize) {
     );
 }
 
+/// The checkpoint's own rope scaling, so this path agrees with `GgufLayer` and with the engine.
+fn apply_yarn(mla: &mut Mla, g: &Gguf, dims: MlaDims) {
+    let factor = match g.kv.get("deepseek2.rope.scaling.factor") {
+        Some(llm_core::gguf::Value::F(x)) => *x as f32,
+        _ => return,
+    };
+    let orig = match g.kv.get("deepseek2.rope.scaling.original_context_length") {
+        Some(llm_core::gguf::Value::U(v)) => *v as usize,
+        _ => 4096,
+    };
+    mla.rope = llm_core::train::RopeCfg::from_yarn(factor, orig, dims.rope_dim, dims.rope_base);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -196,7 +209,8 @@ fn main() {
         rope_base: base,
     };
     let t0 = std::time::Instant::now();
-    let mla = Mla::from_mats(dims, &wq, &wa, &wb, &normm).expect("shapes");
+    let mut mla = Mla::from_mats(dims, &wq, &wa, &wb, &normm).expect("shapes");
+    apply_yarn(&mut mla, &g, dims);
     println!(
         "loaded layer 0: {} params in {:.2} s",
         mla.wq.len() + mla.wkv_a.len() + mla.wkv_b.len() + mla.kv_a_norm.len(),
@@ -240,6 +254,7 @@ fn main() {
             .unwrap_or(ids[pos]);
         let head = mat_from_tensor(&g, path, "output.weight", vocab, d).expect("output.weight");
         let mut mla2 = Mla::from_mats(dims, &wq, &wa, &wb, &normm).expect("shapes");
+        apply_yarn(&mut mla2, &g, dims);
         let t = std::time::Instant::now();
         let (l0, l1) = train_step(
             &mut mla2,
