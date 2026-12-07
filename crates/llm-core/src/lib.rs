@@ -32,5 +32,6 @@ pub mod quant;
 pub mod stage;
 pub mod state;
 pub mod tokenizer;
+pub mod train;
 
 pub use gguf::Gguf;
