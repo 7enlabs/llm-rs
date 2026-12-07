@@ -39,6 +39,9 @@ pub struct Config {
     /// which only exists during decoding unless the prompt is longer, so a prefill-only run could not be
     /// compared at all.
     pub ds2_dump_pos: usize,
+    /// `LLM_RS_DUMP_LAYER=<n>`: which block the dumps and the layer traces are taken at. Default 0. The
+    /// dumps are keyed on one layer, so comparing a deeper layer needed a rebuild before this.
+    pub ds2_dump_layer: usize,
     /// `LLM_RS_EXPERT_STREAM=0` disables reading the mixture of experts from the file on demand.
     ///
     /// The 16B DeepSeek file keeps about 5 GB of experts; holding them in memory needs more RAM
@@ -119,6 +122,10 @@ fn read() -> Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(5),
+        ds2_dump_layer: std::env::var("LLM_RS_DUMP_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
         lora: std::env::var("LLM_RS_LORA")
             .ok()
             .map(|s| &*Box::leak(s.into_boxed_str())),
