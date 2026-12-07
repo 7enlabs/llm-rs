@@ -29,6 +29,10 @@ pub struct Layer {
     pub router: Vec<Vec<f32>>,
     pub experts: Vec<Expert>,
     pub top_k: usize,
+    /// `expert_weights_scale` from the gguf: the routing weight is `scale * p`, and the shared expert, if
+    /// any, is added unscaled on top.
+    pub expert_scale: f32,
+    pub shexp: Option<Expert>,
 }
 
 pub struct LayerCache {
@@ -50,6 +54,7 @@ pub struct LayerGrads {
     pub d_attn: AttnGrads,
     pub d_router: Vec<Vec<f32>>,
     pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    pub d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
 impl Layer {
@@ -79,7 +84,16 @@ impl Layer {
                 self.d,
                 self.d_hid,
                 self.top_k,
+                self.expert_scale,
             );
+            // The shared expert runs for every token and is added unscaled.
+            let mixed: Vec<f32> = match &self.shexp {
+                None => mixed,
+                Some(sh) => {
+                    let sd = expert_forward(&hn2[i], sh, self.d, self.d_hid);
+                    (0..self.d).map(|c| mixed[c] + sd[c]).collect()
+                }
+            };
             out.push((0..self.d).map(|c| x1[i][c] + mixed[c]).collect());
             selected.push(picked);
             expert_out.push(outs);
@@ -112,6 +126,7 @@ impl Layer {
             })
             .collect();
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
+        let mut d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
 
         for i in 0..t {
             let d_hn = route_and_mix_backward(
@@ -125,9 +140,41 @@ impl Layer {
                 self.d_hid,
                 &mut d_router,
                 &mut d_experts,
+                self.expert_scale,
             );
             for (c, v) in d_hn.iter().enumerate() {
                 d_hn2[i][c] += v;
+            }
+            // The shared expert sees the same upstream gradient as the mixture and is a dense MLP.
+            if let Some(sh) = &self.shexp {
+                let (dx, dg, du, dd) = expert_backward(
+                    &cache.hn2[i],
+                    &sh.gate,
+                    &sh.up,
+                    &sh.down,
+                    self.d,
+                    self.d_hid,
+                    &dout[i],
+                );
+                for (c, v) in dx.iter().enumerate() {
+                    d_hn2[i][c] += v;
+                }
+                let slot = d_shexp.get_or_insert_with(|| {
+                    (
+                        vec![0f32; sh.gate.len()],
+                        vec![0f32; sh.up.len()],
+                        vec![0f32; sh.down.len()],
+                    )
+                });
+                for (a, b) in slot.0.iter_mut().zip(dg) {
+                    *a += b;
+                }
+                for (a, b) in slot.1.iter_mut().zip(du) {
+                    *a += b;
+                }
+                for (a, b) in slot.2.iter_mut().zip(dd) {
+                    *a += b;
+                }
             }
         }
 
@@ -158,6 +205,7 @@ impl Layer {
             d_attn: g,
             d_router,
             d_experts,
+            d_shexp,
         }
     }
 }
@@ -176,6 +224,12 @@ fn gate_probs(router: &[Vec<f32>], hn: &[f32]) -> Vec<f32> {
         *v /= sum;
     }
     logits
+}
+
+/// The expert MLP, public inside the crate so the latent layer can run the shared expert through the same
+/// code the mixture uses.
+pub(crate) fn expert_forward_pub(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
+    expert_forward(x, ex, d, d_hid)
 }
 
 fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
@@ -232,6 +286,8 @@ mod layer_tests {
                 })
                 .collect(),
             top_k: 2,
+            expert_scale: 1.0,
+            shexp: None,
         }
     }
 
@@ -369,6 +425,7 @@ pub(crate) fn route_and_mix(
     d: usize,
     d_hid: usize,
     top_k: usize,
+    scale: f32,
 ) -> (Vec<usize>, Vec<Vec<f32>>, Vec<f32>) {
     let p = gate_probs(router, hn);
     let picked = select(router, hn, top_k);
@@ -379,7 +436,7 @@ pub(crate) fn route_and_mix(
     let mut mixed = vec![0f32; d];
     for (slot, &e) in picked.iter().enumerate() {
         for (c, m) in mixed.iter_mut().enumerate() {
-            *m += p[e] * outs[slot][c];
+            *m += scale * p[e] * outs[slot][c];
         }
     }
     (picked, outs, mixed)
@@ -399,8 +456,9 @@ pub(crate) fn route_and_mix_backward(
     d_hid: usize,
     d_router: &mut [Vec<f32>],
     d_experts: &mut [(Vec<f32>, Vec<f32>, Vec<f32>)],
+    scale: f32,
 ) -> Vec<f32> {
-    let (dr, d_exp_out, mut d_hn) = moe_backward(router, hn, selected, expert_out, dout);
+    let (dr, d_exp_out, mut d_hn) = moe_backward(router, hn, selected, expert_out, dout, scale);
     for (e, row) in dr.iter().enumerate() {
         for (c, v) in row.iter().enumerate() {
             d_router[e][c] += v;
@@ -485,6 +543,11 @@ impl LayerLike for Layer {
                 .iter()
                 .map(|e| e.gate.len() + e.up.len() + e.down.len())
                 .sum::<usize>()
+            + self
+                .shexp
+                .as_ref()
+                .map(|e| e.gate.len() + e.up.len() + e.down.len())
+                .unwrap_or(0)
     }
 
     fn flatten(&self) -> Vec<f32> {
@@ -499,6 +562,11 @@ impl LayerLike for Layer {
             out.extend_from_slice(r);
         }
         for e in &self.experts {
+            out.extend_from_slice(&e.gate);
+            out.extend_from_slice(&e.up);
+            out.extend_from_slice(&e.down);
+        }
+        if let Some(e) = &self.shexp {
             out.extend_from_slice(&e.gate);
             out.extend_from_slice(&e.up);
             out.extend_from_slice(&e.down);
@@ -528,6 +596,11 @@ impl LayerLike for Layer {
             put(&mut e.up, &mut i);
             put(&mut e.down, &mut i);
         }
+        if let Some(e) = self.shexp.as_mut() {
+            put(&mut e.gate, &mut i);
+            put(&mut e.up, &mut i);
+            put(&mut e.down, &mut i);
+        }
     }
 }
 
@@ -544,6 +617,11 @@ impl GradsLike for LayerGrads {
             out.extend_from_slice(r);
         }
         for (dg, du, dd) in &self.d_experts {
+            out.extend_from_slice(dg);
+            out.extend_from_slice(du);
+            out.extend_from_slice(dd);
+        }
+        if let Some((dg, du, dd)) = &self.d_shexp {
             out.extend_from_slice(dg);
             out.extend_from_slice(du);
             out.extend_from_slice(dd);

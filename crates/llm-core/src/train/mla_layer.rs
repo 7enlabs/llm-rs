@@ -21,6 +21,9 @@ pub struct MlaLayer {
     pub router: Vec<Vec<f32>>,
     pub experts: Vec<Expert>,
     pub top_k: usize,
+    /// `expert_weights_scale` from the gguf, and the shared expert that runs for every token.
+    pub expert_scale: f32,
+    pub shexp: Option<Expert>,
 }
 
 pub struct MlaLayerCache {
@@ -47,6 +50,7 @@ pub struct MlaLayerGrads {
     pub d_wo: Vec<f32>,
     pub d_router: Vec<Vec<f32>>,
     pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    pub d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
 impl MlaLayer {
@@ -133,7 +137,15 @@ impl MlaLayer {
                 self.d,
                 self.d_hid,
                 self.top_k,
+                self.expert_scale,
             );
+            let mixed: Vec<f32> = match &self.shexp {
+                None => mixed,
+                Some(sh) => {
+                    let sd = super::layer::expert_forward_pub(&hn2[i], sh, self.d, self.d_hid);
+                    (0..self.d).map(|c| mixed[c] + sd[c]).collect()
+                }
+            };
             out.push((0..self.d).map(|c| x1[i][c] + mixed[c]).collect());
             selected.push(picked);
             expert_out.push(outs);
@@ -175,6 +187,7 @@ impl MlaLayer {
             })
             .collect();
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
+        let mut d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
         for i in 0..t {
             let d_hn = route_and_mix_backward(
                 &self.router,
@@ -187,9 +200,40 @@ impl MlaLayer {
                 self.d_hid,
                 &mut d_router,
                 &mut d_experts,
+                self.expert_scale,
             );
             for (c, v) in d_hn.iter().enumerate() {
                 d_hn2[i][c] += v;
+            }
+            if let Some(sh) = &self.shexp {
+                let (dx, dg, du, dd) = super::expert::expert_backward(
+                    &cache.hn2[i],
+                    &sh.gate,
+                    &sh.up,
+                    &sh.down,
+                    self.d,
+                    self.d_hid,
+                    &dout[i],
+                );
+                for (c, v) in dx.iter().enumerate() {
+                    d_hn2[i][c] += v;
+                }
+                let slot = d_shexp.get_or_insert_with(|| {
+                    (
+                        vec![0f32; sh.gate.len()],
+                        vec![0f32; sh.up.len()],
+                        vec![0f32; sh.down.len()],
+                    )
+                });
+                for (a, b) in slot.0.iter_mut().zip(dg) {
+                    *a += b;
+                }
+                for (a, b) in slot.1.iter_mut().zip(du) {
+                    *a += b;
+                }
+                for (a, b) in slot.2.iter_mut().zip(dd) {
+                    *a += b;
+                }
             }
         }
         let mut d_norm2 = vec![0f32; self.d];
@@ -267,6 +311,7 @@ impl MlaLayer {
             d_wo,
             d_router,
             d_experts,
+            d_shexp,
         }
     }
 }
@@ -388,6 +433,11 @@ impl GradsLike for MlaLayerGrads {
             out.extend_from_slice(du);
             out.extend_from_slice(dd);
         }
+        if let Some((dg, du, dd)) = &self.d_shexp {
+            out.extend_from_slice(dg);
+            out.extend_from_slice(du);
+            out.extend_from_slice(dd);
+        }
         out
     }
 }
@@ -433,6 +483,8 @@ mod mla_layer_tests {
                 })
                 .collect(),
             top_k: 2,
+            expert_scale: 1.0,
+            shexp: None,
         }
     }
 
@@ -445,6 +497,24 @@ mod mla_layer_tests {
             .sum()
     }
 
+    fn probe_with(
+        pairs: &mut Vec<(String, f32, f32)>,
+        name: String,
+        set: &dyn Fn(&mut MlaLayer, f32),
+        got: f32,
+        xs: &[Vec<f32>],
+        ws: &[Vec<f32>],
+        make: fn() -> MlaLayer,
+    ) {
+        let h = 5e-3f32;
+        let mut lp = make();
+        let mut lm = make();
+        set(&mut lp, h);
+        set(&mut lm, -h);
+        let num = (loss_of(&lp, xs, ws) - loss_of(&lm, xs, ws)) / (2.0 * h);
+        pairs.push((name, got, num));
+    }
+
     fn probe(
         pairs: &mut Vec<(String, f32, f32)>,
         name: String,
@@ -453,13 +523,7 @@ mod mla_layer_tests {
         xs: &[Vec<f32>],
         ws: &[Vec<f32>],
     ) {
-        let h = 5e-3f32;
-        let mut lp = build();
-        let mut lm = build();
-        set(&mut lp, h);
-        set(&mut lm, -h);
-        let num = (loss_of(&lp, xs, ws) - loss_of(&lm, xs, ws)) / (2.0 * h);
-        pairs.push((name, got, num));
+        probe_with(pairs, name, set, got, xs, ws, build);
     }
 
     fn probe_inputs(
@@ -650,5 +714,137 @@ mod mla_layer_tests {
             );
         }
         assert!(pairs.len() > 200, "only {} comparisons", pairs.len());
+    }
+
+    fn build_shared() -> MlaLayer {
+        let mut l = build();
+        l.expert_scale = 1.3;
+        l.shexp = Some(Expert {
+            gate: vals(l.d_hid * l.d, 1100, -0.5, 0.5),
+            up: vals(l.d_hid * l.d, 1101, -0.5, 0.5),
+            down: vals(l.d * l.d_hid, 1102, -0.5, 0.5),
+        });
+        l
+    }
+
+    /// The shared expert and the routing scale, which DeepSeek-V2 uses on every layer after the first
+    /// dense one. Both change the numbers: `scale` multiplies the chosen experts' weight and the gradient
+    /// that flows to the router, and the shared expert is added unscaled and always.
+    #[test]
+    fn the_shared_expert_and_the_routing_scale_both_carry_gradient() {
+        let l = build_shared();
+        let (t, d) = (2usize, l.d);
+        let xs: Vec<Vec<f32>> = (0..t)
+            .map(|i| vals(d, 1200 + i as u64, -2.0, 2.0))
+            .collect();
+        let ws: Vec<Vec<f32>> = (0..t)
+            .map(|i| vals(d, 1210 + i as u64, -2.0, 2.0))
+            .collect();
+        let h = 5e-3f32;
+
+        let c = l.forward(&xs);
+        let g = l.backward(&c, &ws);
+        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
+        let sh = l.shexp.as_ref().unwrap();
+        let sh_grads = g
+            .d_shexp
+            .as_ref()
+            .expect("the shared expert got no gradient");
+
+        for k in 0..sh.gate.len() {
+            probe_with(
+                &mut pairs,
+                format!("sh_gate[{k}]"),
+                &|m: &mut MlaLayer, s: f32| {
+                    m.shexp.as_mut().unwrap().gate[k] += s;
+                },
+                sh_grads.0[k],
+                &xs,
+                &ws,
+                build_shared,
+            );
+            probe_with(
+                &mut pairs,
+                format!("sh_up[{k}]"),
+                &|m: &mut MlaLayer, s: f32| {
+                    m.shexp.as_mut().unwrap().up[k] += s;
+                },
+                sh_grads.1[k],
+                &xs,
+                &ws,
+                build_shared,
+            );
+        }
+        for k in 0..sh.down.len() {
+            probe_with(
+                &mut pairs,
+                format!("sh_down[{k}]"),
+                &|m: &mut MlaLayer, s: f32| {
+                    m.shexp.as_mut().unwrap().down[k] += s;
+                },
+                sh_grads.2[k],
+                &xs,
+                &ws,
+                build_shared,
+            );
+        }
+        // The router is where the scale shows up.
+        for e in 0..l.router.len() {
+            for k in 0..d {
+                probe_with(
+                    &mut pairs,
+                    format!("router[{e}][{k}]"),
+                    &|m: &mut MlaLayer, s: f32| m.router[e][k] += s,
+                    g.d_router[e][k],
+                    &xs,
+                    &ws,
+                    build_shared,
+                );
+            }
+        }
+        // `xs` and the second norm are where the shared expert's `dx` shows up: dropping it changes both.
+        for i in 0..t {
+            for k in 0..d {
+                let hx = 5e-3f32;
+                let mut xp = xs.clone();
+                xp[i][k] += hx;
+                let mut xm = xs.clone();
+                xm[i][k] -= hx;
+                let num = (loss_of(&l, &xp, &ws) - loss_of(&l, &xm, &ws)) / (2.0 * hx);
+                pairs.push((format!("dx[{i}][{k}]"), g.dxs[i][k], num));
+            }
+        }
+        for k in 0..d {
+            probe_with(
+                &mut pairs,
+                format!("dnorm2[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.norm2[k] += s,
+                g.d_norm2[k],
+                &xs,
+                &ws,
+                build_shared,
+            );
+        }
+        // One expert weight too, because its gradient is multiplied by the scaled weight.
+        for k in 0..l.experts[0].gate.len() {
+            probe_with(
+                &mut pairs,
+                format!("gate0[{k}]"),
+                &|m: &mut MlaLayer, s: f32| m.experts[0].gate[k] += s,
+                g.d_experts[0].0[k],
+                &xs,
+                &ws,
+                build_shared,
+            );
+        }
+
+        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
+        assert!(scale > 1e-2, "loss too flat: {scale}");
+        for (name, got, num) in &pairs {
+            assert!(
+                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
+                "{name}: {got} vs {num}"
+            );
+        }
     }
 }
