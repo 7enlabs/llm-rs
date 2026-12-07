@@ -41,6 +41,28 @@ pub fn mat_dot(m: &Mat, x: &[f32]) -> Vec<f32> {
     mat_dot_rows(m, x, 0, m.rows())
 }
 
+/// `rope.scaling.factor`, when the file declares `type = yarn`.
+fn yarn_factor(g: &Gguf) -> Option<f32> {
+    let kind = match g.kv.get("deepseek2.rope.scaling.type") {
+        Some(crate::gguf::Value::Str(s)) => s.clone(),
+        _ => return None,
+    };
+    if kind != "yarn" {
+        return None;
+    }
+    match g.kv.get("deepseek2.rope.scaling.factor") {
+        Some(crate::gguf::Value::F(v)) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+fn yarn_orig_ctx(g: &Gguf) -> usize {
+    match g.kv.get("deepseek2.rope.scaling.original_context_length") {
+        Some(crate::gguf::Value::U(v)) => *v as usize,
+        _ => 4096,
+    }
+}
+
 fn vec1(g: &Gguf, path: &str, name: &str) -> Result<Vec<f32>, String> {
     let raw = g
         .read_tensor(path, name)
@@ -91,7 +113,16 @@ impl GgufLayer {
             dims.kv_lora,
         )?;
         let kn = mat(g, path, &b("attn_kv_a_norm.weight"), 1, dims.kv_lora)?;
-        let mla = Mla::from_mats(dims, &wq, &wa, &wb, &kn)?;
+        let mut mla = Mla::from_mats(dims, &wq, &wa, &wb, &kn)?;
+        // The checkpoint's own rope scaling, if it declares one.
+        if let Some(factor) = yarn_factor(g) {
+            mla.rope = super::rope::RopeCfg::from_yarn(
+                factor,
+                yarn_orig_ctx(g),
+                dims.rope_dim,
+                dims.rope_base,
+            );
+        }
         let wo = mat(
             g,
             path,

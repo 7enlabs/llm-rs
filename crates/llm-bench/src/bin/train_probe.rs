@@ -196,7 +196,21 @@ fn main() {
         rope_base: base,
     };
     let t0 = std::time::Instant::now();
-    let mla = Mla::from_mats(dims, &wq, &wa, &wb, &normm).expect("shapes");
+    let mut mla = Mla::from_mats(dims, &wq, &wa, &wb, &normm).expect("shapes");
+    // The checkpoint's own rope scaling, so this path agrees with `GgufLayer` and with the engine.
+    if let Some(f) =
+        g.kv.get("deepseek2.rope.scaling.factor")
+            .and_then(|v| match v {
+                llm_core::gguf::Value::F(x) => Some(*x as f32),
+                _ => None,
+            })
+    {
+        let orig = match g.kv.get("deepseek2.rope.scaling.original_context_length") {
+            Some(llm_core::gguf::Value::U(v)) => *v as usize,
+            _ => 4096,
+        };
+        mla.rope = llm_core::train::RopeCfg::from_yarn(f, orig, dims.rope_dim, dims.rope_base);
+    }
     println!(
         "loaded layer 0: {} params in {:.2} s",
         mla.wq.len() + mla.wkv_a.len() + mla.wkv_b.len() + mla.kv_a_norm.len(),
