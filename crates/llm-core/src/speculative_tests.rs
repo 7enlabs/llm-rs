@@ -633,3 +633,94 @@ fn sampling_refuses_inconsistent_input() {
 fn softmax_f64(d: &[f32]) -> Vec<f64> {
     softmax(d)
 }
+
+/// A sampled batched round must keep the target's distribution, and must still be one pass.
+///
+/// The draft proposes token 1, and the target's distribution is `dist`. With `p = one-hot(1)` the acceptance
+/// ratio is `q[1] / 1 = 0.3`, so 30% of the uniforms accept and the other 70% draw from the residual, which is
+/// `dist` with bucket 1 removed and renormalised. The outcome frequencies must be `dist` either way: that is the
+/// whole claim of the rule, and a greedy accept would give bucket 1 every time.
+#[test]
+fn a_sampled_batched_round_keeps_the_distribution() {
+    use crate::model::KvCache;
+    let dist = [0.4f32, 0.3, 0.2, 0.1];
+    let target_row: Vec<f32> = dist.iter().map(|d| d.ln()).collect();
+    // the draft is a point mass on token 1: logit 0 everywhere except a large one at index 1
+    let mut draft_row = vec![-20f32; 4];
+    draft_row[1] = 20.0;
+
+    let cells = 200usize;
+    let mut got = [0f64; 4];
+    let mut total_passes = 0usize;
+    let mut total_rounds = 0usize;
+    for a in 0..cells {
+        for b in 0..cells {
+            let mut committed = vec![3u32];
+            let mut cache = KvCache::new(1, 32, 2);
+            cache.len = 1;
+            // exactly the two uniforms the round needs: accept, then the residual draw
+            let pair = [
+                (a as f64 + 0.5) / cells as f64,
+                (b as f64 + 0.5) / cells as f64,
+            ];
+            let mut next = 0usize;
+            let mut gen = || {
+                let v = pair[next.min(1)];
+                next += 1;
+                v
+            };
+            let row2 = target_row.clone();
+            let (tokens, _, passes) = round_batched_sampled(
+                &mut committed,
+                &[1u32],
+                std::slice::from_ref(&draft_row),
+                move |tokens: &[u32], c: &mut KvCache| {
+                    let start = c.len;
+                    c.len = start + tokens.len();
+                    vec![row2.clone(); tokens.len()]
+                },
+                &mut cache,
+                &mut gen,
+            )
+            .expect("round");
+            total_passes += passes;
+            total_rounds += 1;
+            got[tokens[0] as usize] += 1.0 / (cells * cells) as f64;
+        }
+    }
+    for (i, want) in dist.iter().enumerate() {
+        assert!(
+            (got[i] - *want as f64).abs() < 0.02,
+            "bucket {i}: {:.4} vs {:.4}",
+            got[i],
+            want
+        );
+    }
+    assert_eq!(
+        total_passes, total_rounds,
+        "one target pass per round, not one per draft token"
+    );
+}
+
+/// A draft token outside the target's vocabulary is refused before anything is sampled.
+#[test]
+fn a_sampled_batched_round_refuses_a_bad_input() {
+    use crate::model::KvCache;
+    let row = vec![0f32; 4];
+    let mut committed = vec![1u32];
+    let mut cache = KvCache::new(1, 16, 2);
+    cache.len = 1;
+    let e = round_batched_sampled(
+        &mut committed,
+        &[9u32],
+        std::slice::from_ref(&row),
+        |_t: &[u32], c: &mut KvCache| {
+            c.len += 1;
+            vec![row.clone(); 2]
+        },
+        &mut cache,
+        &mut || 0.5,
+    )
+    .expect_err("token 9 outside a 4 token vocabulary");
+    assert!(e.why.contains("outside the vocabulary"), "{}", e.why);
+}
