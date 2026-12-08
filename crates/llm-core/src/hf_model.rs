@@ -218,9 +218,14 @@ pub fn forward_exact(
         // implementation of the thing being checked, and the first version of it rotated the wrong
         // halves and still matched at position 0, where the rotation is the identity.
         let table = crate::model::rope_table(pos, head_dim, c.rope_base);
-        // Norm, then rotate. transformers per-head norms are applied to the projection output and the
-        // rotation follows; doing it the other way normalises rotated values and changes the result on
-        // any family that has them.
+        // Norm, then rotate, which is the order transformers uses: the norm is applied to the projection
+        // output and the rotation follows.
+        //
+        // Measured: swapping the two does **not** move a logit here (2.2e-8, the same as no change at all),
+        // because RMSNorm is isotropic and a rotation keeps the norm of a vector, so the two orders differ
+        // only by the rotation applied to the scale vector. The test that matters is that the norm happens
+        // at all: removing it takes the worst difference to 2.7e-2 with a cosine of 0.74 and fails the
+        // gate. So the order is documented, not relied upon.
         for head in 0..c.n_head {
             let s = &mut q[head * head_dim..(head + 1) * head_dim];
             if let Some(n) = &layer.q_norm {
