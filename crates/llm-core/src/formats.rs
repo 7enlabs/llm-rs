@@ -306,6 +306,8 @@ pub fn block_size(kind: &str) -> Option<usize> {
         "Q8_K" => Q8_K_SIZE,
         // 17 bytes: one unsigned exponent scale plus 16 packed nibbles. See `crate::mxfp4`.
         "MXFP4" => crate::mxfp4::BLOCK_SIZE,
+        // 36 bytes: four unsigned E4M3 scales plus 32 packed nibbles, 64 values. See `crate::nvfp4`.
+        "NVFP4" => crate::nvfp4::BLOCK_SIZE,
         _ => return None,
     })
 }
@@ -316,6 +318,7 @@ pub fn block_values(kind: &str) -> usize {
         "F32" | "F16" => 1,
         "Q2_K" | "Q3_K" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_K" => QK_K,
         "MXFP4" => crate::mxfp4::QK,
+        "NVFP4" => crate::nvfp4::QK,
         _ => QK_SMALL,
     }
 }
@@ -343,6 +346,7 @@ pub fn decodable(kind: &str) -> bool {
             | "Q5_K"
             | "Q6_K"
             | "MXFP4"
+            | "NVFP4"
     )
 }
 
@@ -350,6 +354,7 @@ pub fn decodable(kind: &str) -> bool {
 pub fn dequant_by_name(kind: &str, data: &[u8]) -> Option<Vec<f32>> {
     match kind {
         "MXFP4" => crate::mxfp4::dequantize(data),
+        "NVFP4" => crate::nvfp4::dequantize(data),
         "F32" => {
             let mut out = Vec::with_capacity(data.len() / 4);
             for c in data.as_chunks::<4>().0 {
