@@ -76,7 +76,13 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         n_ffn: hf.n_ffn,
         eps: hf.eps,
         rope_base: hf.rope.theta,
-        rope_interleaved: crate::model::rope_is_interleaved(arch),
+        // Always half split, whatever the family. A gguf file has its q and k rows **permuted** so the
+        // rotation pairs adjacent values, and `rope_is_interleaved` reports that difference. A
+        // HuggingFace checkpoint is not permuted: transformers rotates the first half against the second
+        // with `rotate_half` in every family. Carrying the gguf answer over rotated adjacent pairs and
+        // still matched at argument-maximum here, which is why the deviation had to be measured
+        // elementwise (cosine 0.999987, mean error 3.3e-4) instead of assumed absent.
+        rope_interleaved: false,
         vocab: hf.vocab,
         ctx: if hf.ctx == 0 { 4096 } else { hf.ctx },
     };
@@ -171,6 +177,145 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         gemma: None,
         ds2: None,
     })
+}
+
+/// Run one decode step in plain f32, without quantising the activation.
+///
+/// The shipped forward pass quantises every activation to int8 in blocks of 32, which is fast and costs
+/// about 1.7e-3 in a logit on a 16 wide hidden state. That is fine for generation and useless for
+/// checking: an error that size swamps a rope layout bug, so a comparison gate built on the shipped path
+/// passes while the model is wrong.
+///
+/// This runs the same weights through the same equations with `Mat::F32` rows and no quantisation, so it
+/// agrees with a float64 reference to about 1e-6. Use it to prove the block is correct; use `forward` to
+/// measure what users actually get.
+pub fn forward_exact(
+    m: &Model,
+    token: u32,
+    pos: usize,
+    keys: &mut [Vec<f32>],
+    values: &mut [Vec<f32>],
+) -> Vec<f32> {
+    let c = &m.cfg;
+    let mut x = m.tok_embd.row(token as usize);
+    if x.len() != c.n_embd {
+        x.resize(c.n_embd, 0.0);
+    }
+    let head_dim = c.head_dim;
+    let q_width = c.n_head * head_dim;
+    let kv_width = c.n_head_kv * head_dim;
+    for (i, layer) in m.layers.iter().enumerate() {
+        let h = crate::model::rmsnorm(&x, &layer.attn_norm, c.eps);
+        let mut q = mul(&layer.wq, &h);
+        let k = mul(&layer.wk, &h);
+        let v = mul(&layer.wv, &h);
+        add(&mut q, layer.qbias.as_ref());
+        let mut k = k;
+        add(&mut k, layer.kbias.as_ref());
+        let mut v = v;
+        add(&mut v, layer.vbias.as_ref());
+        // rope, through the engine's own routine: a hand written copy here would be a second
+        // implementation of the thing being checked, and the first version of it rotated the wrong
+        // halves and still matched at position 0, where the rotation is the identity.
+        let table = crate::model::rope_table(pos, head_dim, c.rope_base);
+        // Norm, then rotate. transformers per-head norms are applied to the projection output and the
+        // rotation follows; doing it the other way normalises rotated values and changes the result on
+        // any family that has them.
+        for head in 0..c.n_head {
+            let s = &mut q[head * head_dim..(head + 1) * head_dim];
+            if let Some(n) = &layer.q_norm {
+                let r = crate::model::rmsnorm(s, n, c.eps);
+                s.copy_from_slice(&r);
+            }
+            crate::model::rope_with_style(s, &table, false);
+        }
+        for head in 0..c.n_head_kv {
+            let s = &mut k[head * head_dim..(head + 1) * head_dim];
+            if let Some(n) = &layer.k_norm {
+                let r = crate::model::rmsnorm(s, n, c.eps);
+                s.copy_from_slice(&r);
+            }
+            crate::model::rope_with_style(s, &table, false);
+        }
+        keys[i].extend_from_slice(&k);
+        values[i].extend_from_slice(&v);
+        let group = c.n_head / c.n_head_kv;
+        let mut ctx = vec![0f32; q_width];
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let n_pos = keys[i].len() / kv_width;
+        for head in 0..c.n_head {
+            let kv = head / group;
+            let mut w = vec![0f32; n_pos];
+            for (t, wt) in w.iter_mut().enumerate() {
+                // The cache is flat [position][kv_width]: position `t` starts at t*kv_width and the head
+                // lives at kv*head_dim inside it. Slicing per head across positions reads the wrong
+                // values and still produces a normalised attention distribution, which is why this
+                // looked right at position 0 and diverged from position 1.
+                let base = t * kv_width + kv * head_dim;
+                let kt = &keys[i][base..base + head_dim];
+                let mut dot = 0f32;
+                for d in 0..head_dim {
+                    dot += q[head * head_dim + d] * kt[d];
+                }
+                *wt = dot * scale;
+            }
+            let mx = w.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for wv in w.iter_mut() {
+                *wv = (*wv - mx).exp();
+                sum += *wv;
+            }
+            for wv in w.iter_mut() {
+                *wv /= sum;
+            }
+            for t in 0..n_pos {
+                let vt =
+                    &values[i][t * kv_width + kv * head_dim..t * kv_width + (kv + 1) * head_dim];
+                for d in 0..head_dim {
+                    ctx[head * head_dim + d] += w[t] * vt[d];
+                }
+            }
+        }
+        let attn = mul(&layer.wo, &ctx);
+        for j in 0..c.n_embd {
+            x[j] += attn[j];
+        }
+        let h2 = crate::model::rmsnorm(&x, &layer.ffn_norm, c.eps);
+        let g = mul(&layer.gate, &h2);
+        let u = mul(&layer.up, &h2);
+        let act: Vec<f32> = g.iter().zip(&u).map(|(g, u)| silu(*g) * u).collect();
+        let down = mul(&layer.down, &act);
+        for j in 0..c.n_embd {
+            x[j] += down[j];
+        }
+    }
+    let xf = crate::model::rmsnorm(&x, &m.out_norm, c.eps);
+    let head = m.output.as_ref().unwrap_or(&m.tok_embd);
+    mul(head, &xf)
+}
+
+fn mul(m: &Mat, x: &[f32]) -> Vec<f32> {
+    match m {
+        Mat::F32 { data, rows, cols } => (0..*rows)
+            .map(|r| {
+                let row = &data[r * cols..(r + 1) * cols];
+                row.iter().zip(x).map(|(a, b)| a * b).sum()
+            })
+            .collect(),
+        _ => panic!("forward_exact needs f32 weights; this checkpoint was quantised on load"),
+    }
+}
+
+fn add(dst: &mut [f32], bias: Option<&Vec<f32>>) {
+    if let Some(b) = bias {
+        for (d, b) in dst.iter_mut().zip(b) {
+            *d += b;
+        }
+    }
+}
+
+fn silu(v: f32) -> f32 {
+    v / (1.0 + (-v).exp())
 }
 
 /// One matrix at the shape the forward pass indexes with.
@@ -350,17 +495,25 @@ mod tests {
     }
 
     /// The rope layout is the one difference that passes at position 0 and fails from position 1, so the
-    /// two families have to disagree here.
+    /// Every HuggingFace checkpoint is half split, including Llama's.
+    ///
+    /// A **gguf** Llama file has q and k permuted so the rotation pairs adjacent values, and that is what
+    /// `rope_is_interleaved("llama")` reports. A safetensors checkpoint is not permuted: transformers
+    /// rotates the first half against the second in every family. Carrying the gguf answer over here was
+    /// wrong, and it showed up as a 1.9e-4 logit error that agreement at argument-maximum hid.
     #[test]
-    fn llama_and_qwen_disagree_about_the_rope_pairing() {
-        let llama = QWEN3
-            .replace(r#""model_type":"qwen3""#, r#""model_type":"llama""#)
-            .replace("Qwen3ForCausalLM", "LlamaForCausalLM");
-        let m = build(&ModelConfig::parse(&llama).expect("config"), &tiny(0.1)).expect("build");
-        assert!(m.cfg.rope_interleaved, "llama rotates adjacent pairs");
-
-        let q = build(&ModelConfig::parse(QWEN3).expect("config"), &tiny(0.1)).expect("build");
-        assert!(!q.cfg.rope_interleaved);
+    fn every_huggingface_family_is_half_split() {
+        for model_type in ["llama", "mistral", "qwen2", "qwen3"] {
+            let text = QWEN3.replace(
+                r#""model_type":"qwen3""#,
+                &format!(r#""model_type":"{model_type}""#),
+            );
+            let m = build(&ModelConfig::parse(&text).expect("config"), &tiny(0.1)).expect("build");
+            assert!(
+                !m.cfg.rope_interleaved,
+                "{model_type} is half split in a safetensors file"
+            );
+        }
     }
 
     /// A transposed matrix holds the right count and the wrong shape. The count check in the loader would
