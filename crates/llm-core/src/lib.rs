@@ -18,6 +18,7 @@ pub mod gemm_i8;
 pub mod gemv;
 pub mod gguf;
 pub mod hf_config;
+pub mod hf_load;
 pub mod json;
 pub mod lora;
 pub mod model;
