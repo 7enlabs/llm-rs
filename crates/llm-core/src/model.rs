@@ -3408,8 +3408,9 @@ impl Model {
                         rope_with_style(&mut kk[sl], &pc.rope[pos - pc.start], c.rope_interleaved);
                     }
                     let base = li * pc.kv.ctx * pc.kv_dim + pos * pc.kv_dim;
+                    let vbase = li * pc.kv.ctx * pc.kv.v_dim + pos * pc.kv.v_dim;
                     store_f16(&mut pc.kv.k[base..base + pc.kv_dim], kk);
-                    store_f16(&mut pc.kv.v[base..base + pc.kv_dim], &st.vs[b]);
+                    store_f16(&mut pc.kv.v[vbase..vbase + pc.kv.v_dim], &st.vs[b]);
                     if li + 1 == self.layers.len() {
                         pc.kv.len = pos + 1;
                     }
@@ -3418,6 +3419,7 @@ impl Model {
                         let kvh = hh / pc.group;
                         let qh = &q[hh * pc.hd..(hh + 1) * pc.hd];
                         let layer_base = li * pc.kv.ctx * pc.kv_dim + kvh * pc.hd;
+                        let v_layer_base = li * pc.kv.ctx * pc.kv.v_dim + kvh * pc.hd;
                         let mut t = 0;
                         while t + 8 <= pos + 1 {
                             let sc = dot8_f16(qh, &pc.kv.k[layer_base..], pc.kv_dim, t, pc.hd);
@@ -3440,11 +3442,11 @@ impl Model {
                             for (j, wt) in w.iter_mut().enumerate() {
                                 *wt = st.scores[t + j];
                             }
-                            axpy8_f16(dst, w, &pc.kv.v[layer_base..], pc.kv_dim, t, pc.hd);
+                            axpy8_f16(dst, w, &pc.kv.v[v_layer_base..], pc.kv.v_dim, t, pc.hd);
                             t += 8;
                         }
                         while t <= pos {
-                            let vb = layer_base + t * pc.kv_dim;
+                            let vb = v_layer_base + t * pc.kv.v_dim;
                             axpy_f16(dst, st.scores[t], &pc.kv.v[vb..vb + pc.hd]);
                             t += 1;
                         }
@@ -3664,8 +3666,9 @@ impl Model {
                     }
                     let t_kv = phase::enabled().then(std::time::Instant::now);
                     let base = li * kv.ctx * kv_dim + pos * kv_dim;
+                    let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
                     store_f16(&mut kv.k[base..base + kv_dim], k);
-                    store_f16(&mut kv.v[base..base + kv_dim], &vs[b]);
+                    store_f16(&mut kv.v[vbase..vbase + kv.v_dim], &vs[b]);
                     if let Some(t) = t_kv {
                         phase::add(&phase::KVSTORE, t.elapsed().as_nanos());
                     }

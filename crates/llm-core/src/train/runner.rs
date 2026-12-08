@@ -1,0 +1,274 @@
+//! A training loop over the small stack in `train`.
+//!
+//! This is step 3 of issue #99: the pieces existed (`forward`, `backward`, `masked_loss`, `AdamW`,
+//! `clip_global_norm`, `lr_at`) with nothing joining them. Nothing here decides *what* to train; it runs the loop
+//! and reports what happened, so a caller can gate a run on a number instead of on a loss curve drawn by eye.
+//!
+//! ## What it does not do
+//!
+//! It trains every parameter it is given. There is no LoRA freeze here: `lora::Update::grad` gives the adapter's
+//! gradients, and wiring those into this loop is a separate change because the adapter sits between a frozen `W`
+//! and the layer's output, not on the parameter vector this loop perturbs. Calling this "fine-tuning" without that
+//! wiring would be wrong, so the doc says so.
+
+use super::layer::{GradsLike, LayerLike};
+use super::optim::{lr_at, masked_loss, AdamW};
+use super::stack::{Model, ModelCache, ModelGrads};
+
+/// What one run of the loop has to report.
+///
+/// The loss series is here because "it learned" is not a measurement: a caller needs the first and last loss on
+/// the same data, and the count of steps that were actually taken rather than the count it asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunReport {
+    /// Loss at every step, in order. `loss[0]` is after the first update, not before it.
+    pub loss: Vec<f32>,
+    /// The gradient norm before clipping at every step, so a run that only survives because clipping is loud can
+    /// be seen rather than inferred.
+    pub grad_norm: Vec<f32>,
+    /// How many steps ran. Less than asked when the data ran out.
+    pub steps: usize,
+}
+
+impl RunReport {
+    /// The mean of the first `n` losses, and of the last `n`, for a before/after that is not one noisy step.
+    pub fn ends(&self, n: usize) -> Option<(f32, f32)> {
+        if self.loss.len() < 2 * n || n == 0 {
+            return None;
+        }
+        let head: f32 = self.loss[..n].iter().sum::<f32>() / n as f32;
+        let tail: f32 = self.loss[self.loss.len() - n..].iter().sum::<f32>() / n as f32;
+        Some((head, tail))
+    }
+}
+
+/// How a run is set up.
+pub struct TrainConfig {
+    /// Passes over `batches`. One epoch is one pass.
+    pub epochs: u32,
+    /// Peak learning rate, reached at the end of warmup and decayed to `lr_floor`.
+    pub lr: f32,
+    /// Steps of linear warmup.
+    pub warmup: u32,
+    /// The rate the decay approaches, never reaches.
+    pub lr_floor: f32,
+    /// Gradient norm to clip at. Zero disables clipping.
+    pub clip: f32,
+    /// AdamW's decoupled weight decay.
+    pub weight_decay: f32,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        TrainConfig {
+            epochs: 1,
+            lr: 3e-4,
+            warmup: 0,
+            lr_floor: 0.0,
+            clip: 1.0,
+            weight_decay: 0.0,
+        }
+    }
+}
+
+/// Run the loop over `batches`, where each batch is a `(tokens, targets, mask)` triple.
+///
+/// `mask[i] == false` excludes position `i` from the loss, which is how a padded batch or a prompt that should not
+/// be learned is expressed. An empty batch is skipped rather than treated as a zero loss, because a zero would drag
+/// the reported series down without the model having learned anything.
+pub fn run<L: LayerLike>(
+    model: &mut Model<L>,
+    batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)],
+    cfg: &TrainConfig,
+) -> RunReport
+where
+    L::Grads: GradsLike,
+{
+    let mut adam = AdamW::new(model.n_params(), cfg.lr);
+    adam.wd = cfg.weight_decay;
+
+    let total_steps = (cfg.epochs as usize) * batches.len();
+    let mut loss = Vec::with_capacity(total_steps);
+    let mut grad_norm = Vec::with_capacity(total_steps);
+    let mut steps = 0usize;
+
+    for _ in 0..cfg.epochs {
+        for (tokens, targets, mask) in batches {
+            if tokens.is_empty() || targets.len() != tokens.len() || mask.len() != tokens.len() {
+                continue;
+            }
+            let cache: ModelCache<L::Cache> = model.forward(tokens);
+            if cache.logits.len() != tokens.len() {
+                continue;
+            }
+            let (l, dlogits) = masked_loss(&cache.logits, targets, mask);
+            let grads: ModelGrads<L::Grads> = model.backward(&cache, &dlogits);
+
+            let mut flat = grads.flatten();
+            // The norm is taken here rather than from `clip_global_norm`, which works on `&mut [Vec<f32>]` and
+            // reports the same number it clips. One pass over a flat vector is the cheaper call, and the report
+            // needs the number either way.
+            let before = flat.iter().map(|g| g * g).sum::<f32>().sqrt();
+            if cfg.clip > 0.0 && before > cfg.clip {
+                let k = cfg.clip / before;
+                for g in flat.iter_mut() {
+                    *g *= k;
+                }
+            }
+
+            let step = steps as u32;
+            adam.lr = lr_at(step, cfg.warmup, total_steps as u32, cfg.lr, cfg.lr_floor);
+            let mut params = model.flatten();
+            adam.step(&mut params, &flat);
+            model.unflatten(&params);
+
+            loss.push(l);
+            grad_norm.push(before);
+            steps += 1;
+        }
+    }
+
+    RunReport {
+        loss,
+        grad_norm,
+        steps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::train::attn::AttnBlock;
+    use crate::train::layer::Expert;
+    use crate::train::layer::Layer;
+
+    /// A stack small enough to train in a test and big enough to have a real backward pass.
+    fn stack(vocab: usize, d: usize, n_layer: usize) -> Model<Layer> {
+        let mut st = 12345u32;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    st = st.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+                    (st as f32 / 0x7FFF_FFFFu32 as f32 - 0.5) * 0.4
+                })
+                .collect()
+        };
+        let layers = (0..n_layer)
+            .map(|_| Layer {
+                d,
+                d_hid: 2 * d,
+                eps: 1e-6,
+                attn: AttnBlock {
+                    d,
+                    n_head: 2,
+                    wq: rnd(d * d),
+                    wk: rnd(d * d),
+                    wv: rnd(d * d),
+                    wo: rnd(d * d),
+                    rope_base: 10_000.0,
+                },
+                norm1: vec![1.0; d],
+                norm2: vec![1.0; d],
+                router: (0..2).map(|_| rnd(d)).collect(),
+                experts: (0..2)
+                    .map(|_| Expert {
+                        gate: rnd(2 * d * d),
+                        up: rnd(2 * d * d),
+                        down: rnd(d * 2 * d),
+                    })
+                    .collect(),
+                top_k: 1,
+                expert_scale: 1.0,
+                shexp: None,
+            })
+            .collect();
+        Model {
+            vocab,
+            d,
+            eps: 1e-6,
+            embed: rnd(vocab * d),
+            layers,
+            norm_f: vec![1.0; d],
+            head: rnd(vocab * d),
+        }
+    }
+
+    /// One repeated sequence: a loop that cannot lower the loss on a memorised batch cannot train anything.
+    fn batch() -> (Vec<usize>, Vec<usize>, Vec<bool>) {
+        let tokens = vec![1, 2, 3, 4, 5, 6];
+        let targets = vec![2, 3, 4, 5, 6, 1];
+        (tokens, targets.clone(), vec![true; targets.len()])
+    }
+
+    #[test]
+    fn the_loss_falls_on_a_memorised_batch() {
+        let mut m = stack(8, 8, 1);
+        let cfg = TrainConfig {
+            epochs: 40,
+            lr: 1e-2,
+            ..TrainConfig::default()
+        };
+        let r = run(&mut m, &[batch()], &cfg);
+
+        assert_eq!(r.steps, 40, "every epoch should take one step");
+        let (first, last) = r.ends(5).expect("40 steps is enough for two ends of 5");
+        assert!(
+            last < first,
+            "loss did not fall: first 5 mean {first}, last 5 mean {last}"
+        );
+        assert!(
+            last < first * 0.8,
+            "loss fell by less than a fifth: {first} to {last}, which is inside step-to-step noise"
+        );
+    }
+
+    /// The same setup and the same seed twice must give the same series, or a before/after means nothing.
+    #[test]
+    fn a_run_is_reproducible() {
+        let cfg = TrainConfig {
+            epochs: 4,
+            lr: 1e-2,
+            ..TrainConfig::default()
+        };
+        let a = run(&mut stack(8, 8, 1), &[batch()], &cfg);
+        let b = run(&mut stack(8, 8, 1), &[batch()], &cfg);
+        assert_eq!(a, b);
+        assert_eq!(a.steps, 4);
+    }
+
+    /// A batch whose mask is all false carries no signal, so the loss must be zero and the parameters unchanged
+    /// and the run must still report the step it took rather than pretending it did nothing.
+    #[test]
+    fn a_fully_masked_batch_does_not_move_the_weights() {
+        let mut m = stack(8, 8, 1);
+        let before = m.flatten();
+        let tokens = vec![1, 2, 3, 4];
+        let (_, targets, _) = batch();
+        let b = (tokens.clone(), targets[..4].to_vec(), vec![false; 4]);
+        let r = run(&mut m, &[b], &TrainConfig::default());
+
+        assert_eq!(r.steps, 1);
+        assert_eq!(r.loss, vec![0.0], "a masked-out batch has no loss");
+        assert_eq!(before, m.flatten(), "no gradient means no movement");
+    }
+
+    /// Gradient clipping must be visible in the report, not silent: the number the caller sees is the norm
+    /// *before* the clip, so a run that only survives because of clipping cannot look healthy.
+    #[test]
+    fn the_report_shows_the_norm_before_clipping() {
+        let mut m = stack(8, 8, 1);
+        let cfg = TrainConfig {
+            epochs: 1,
+            lr: 1e-3,
+            clip: 1e-6,
+            ..TrainConfig::default()
+        };
+        let r = run(&mut m, &[batch()], &cfg);
+        assert_eq!(r.steps, 1);
+        assert!(
+            r.grad_norm[0] > 1e-6,
+            "reported norm {} is at the clip, so it was measured after it",
+            r.grad_norm[0]
+        );
+    }
+}
