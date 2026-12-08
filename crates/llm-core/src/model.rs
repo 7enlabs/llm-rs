@@ -1909,6 +1909,35 @@ pub(crate) fn mat_from_raw(
     })
 }
 
+/// The width of one value head, from a gguf's `attention.value_length`.
+///
+/// Absent means "the same as the keys", which is every file this engine read before the field existed, so a missing
+/// key is normal rather than an error. Present means it is used: the two halves are separate allocations now, and
+/// a value width that quietly fell back to the key width would be read wrongly at the wrong stride.
+fn value_width(v: Option<&Value>, head_dim: usize) -> Result<usize, String> {
+    match v {
+        None => Ok(head_dim),
+        Some(Value::U(w)) => {
+            let w = *w as usize;
+            if w == 0 {
+                return Err("is 0, so a value head would hold nothing".to_string());
+            }
+            Ok(w)
+        }
+        Some(other) => Err(format!(
+            "must be an unsigned integer, found {}",
+            match other {
+                Value::I(_) => "a signed integer",
+                Value::F(_) => "a float",
+                Value::Bool(_) => "a bool",
+                Value::Str(_) => "a string",
+                Value::Arr(_) => "an array",
+                Value::U(_) => unreachable!(),
+            }
+        )),
+    }
+}
+
 impl Model {
     pub fn load(path: &str, force_raw: bool) -> io::Result<Model> {
         let g = Gguf::open(path)?;
@@ -1955,23 +1984,14 @@ impl Model {
         // `NVIDIA-Nemotron-3.5-Bolt-E4B` (arch `gemma4`) records `key_length = 512` and `value_length = 512`,
         // so it is not blocked by this; the guard exists for the file where they differ, which this engine
         // cannot read correctly.
-        // A file may give V its own width. It is read, carried in `Config::v_dim`, and refused when it differs,
-        // because `KvCache` sizes both caches from one `kv_dim` today: reading a differing file would take the
-        // wrong number of value columns and produce plausible numbers instead of an error.
-        let v_dim = match get_u(&p("attention.value_length")) {
-            Ok(v) => v as usize,
-            Err(_) => head_dim,
-        };
-        if v_dim != head_dim {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "attention.value_length is {v_dim} but key_length is {head_dim}: this engine sizes the K and \
-                     V caches from one head dimension, so it would read the wrong number of value columns \
-                     without failing"
-                ),
-            ));
-        }
+        // A file may give V its own width; `KvCache::with_widths` sizes the two halves separately, so this is read
+        // and carried rather than refused. The rule lives in `value_width` so it can be tested without a file.
+        let v_dim = value_width(g.kv.get(&p("attention.value_length")), head_dim).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", p("attention.value_length"), e),
+            )
+        })?;
         // A file with no `head_count_kv` is plain multi head attention, not a broken file.
         let n_head_kv = get_u(&p("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
         if !supported_arch(&arch) {
@@ -4270,6 +4290,33 @@ mod tests {
         assert!(
             row0[k_w..].iter().all(|b| *b == 0),
             "row 0's tail was overwritten: the store is still using kv_dim"
+        );
+    }
+
+    /// `attention.value_length` is read, and a missing key means "same as the keys" rather than an error.
+    ///
+    /// This is the loader rule that had no test: the field was read, then thrown away by a fallback, and nothing
+    /// noticed. These four cases are what a loader has to get right, and each is a value that would otherwise be
+    /// silently wrong.
+    #[test]
+    fn a_value_width_is_read_or_defaulted() {
+        assert_eq!(
+            value_width(None, 128),
+            Ok(128),
+            "absent means same as the keys"
+        );
+        assert_eq!(
+            value_width(Some(&Value::U(256)), 128),
+            Ok(256),
+            "present is used"
+        );
+        assert!(
+            value_width(Some(&Value::U(0)), 128).is_err(),
+            "zero is refused"
+        );
+        assert!(
+            value_width(Some(&Value::F(256.0)), 128).is_err(),
+            "a float is refused rather than truncated: an alpha read as an integer is how a scale went wrong before"
         );
     }
 }
