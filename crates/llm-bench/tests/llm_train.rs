@@ -49,7 +49,7 @@ fn run(args: &[&str]) -> (String, String, bool) {
 #[test]
 fn a_run_on_a_generated_checkpoint_reports_a_loss_that_moved() {
     let dir = scratch("run");
-    let gguf = gen::write_gguf_gqa(&dir, 2, 11, 4);
+    let gguf = gen::write_gguf_gqa(&dir, 2, 11, 1);
     let (out, err, ok) = run(&[
         gguf.to_str().unwrap(),
         "--layers",
@@ -121,7 +121,7 @@ fn a_file_it_cannot_use_is_an_error_with_a_reason() {
 #[test]
 fn eval_runs_the_quality_cases() {
     let dir = scratch("eval");
-    let gguf = gen::write_gguf_gqa(&dir, 1, 13, 4);
+    let gguf = gen::write_gguf_gqa(&dir, 1, 13, 1);
     let (out, err, ok) = run(&[
         gguf.to_str().unwrap(),
         "--layers",

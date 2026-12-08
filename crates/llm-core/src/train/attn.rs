@@ -221,6 +221,158 @@ mod attention_tests {
             }
         }
     }
+    /// A grouped block and a hand-built equivalent must agree, forward and backward.
+    ///
+    /// This is the test that holds the shared-head sum to account. Two query heads read one K head; the check builds
+    /// the same computation as a block where each query head owns a copy of that K head, runs both, and compares.
+    /// The forward must agree, and the grouped block's K gradient must equal the **sum** of the copies' gradients,
+    /// which is false if a backward pass overwrites instead of accumulates.
+    #[test]
+    fn a_shared_key_head_gets_the_sum_of_its_query_heads() {
+        let (d, n_head, n_head_kv, t) = (8usize, 4usize, 2usize, 3usize);
+        let hd = d / n_head;
+        let kvw = n_head_kv * hd;
+        let wq = vals(d * d, 800, -0.5, 0.5);
+        let wk = vals(kvw * d, 801, -0.5, 0.5);
+        let wv = vals(kvw * d, 802, -0.5, 0.5);
+        let wo = vals(d * d, 803, -0.5, 0.5);
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 810 + i as u64, -0.5, 0.5)).collect();
+        let dout: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 830 + i as u64, -0.5, 0.5)).collect();
+
+        let grouped = AttnBlock {
+            d,
+            n_head,
+            n_head_kv,
+            wq: wq.clone(),
+            wk: wk.clone(),
+            wv: wv.clone(),
+            wo: wo.clone(),
+            rope_base: 10_000.0,
+        };
+
+        let group = n_head / n_head_kv;
+        let mut wk_split = Vec::with_capacity(d * d);
+        let mut wv_split = Vec::with_capacity(d * d);
+        for h in 0..n_head {
+            let kvh = h / group;
+            wk_split.extend_from_slice(&wk[kvh * hd * d..(kvh + 1) * hd * d]);
+            wv_split.extend_from_slice(&wv[kvh * hd * d..(kvh + 1) * hd * d]);
+        }
+        let split = AttnBlock {
+            d,
+            n_head,
+            n_head_kv: n_head,
+            wq: wq.clone(),
+            wk: wk_split,
+            wv: wv_split,
+            wo: wo.clone(),
+            rope_base: 10_000.0,
+        };
+
+        let g_out = grouped.forward(&xs).out;
+        let s_out = split.forward(&xs).out;
+        for i in 0..t {
+            for c in 0..d {
+                assert!(
+                    (g_out[i][c] - s_out[i][c]).abs() < 1e-5,
+                    "forward differs at [{i}][{c}]: {} vs {}",
+                    g_out[i][c],
+                    s_out[i][c]
+                );
+            }
+        }
+
+        let g_grads = grouped.backward(&grouped.forward(&xs), &dout);
+        let s_grads = split.backward(&split.forward(&xs), &dout);
+        assert_eq!(g_grads.dwk.len(), kvw * d);
+        assert_eq!(s_grads.dwk.len(), n_head * hd * d);
+        for kvh in 0..n_head_kv {
+            for c in 0..hd * d {
+                let mut expect = 0f32;
+                for q in 0..group {
+                    let h = kvh * group + q;
+                    expect += s_grads.dwk[h * hd * d + c];
+                }
+                let got = g_grads.dwk[kvh * hd * d + c];
+                assert!(
+                    (got - expect).abs() < 1e-4 * (1.0 + expect.abs()),
+                    "shared K head {kvh}, weight {c}: got {got}, the sum of its query heads is {expect}"
+                );
+            }
+            // the same for V, which follows the identical sharing
+            for c in 0..hd * d {
+                let mut expect = 0f32;
+                for q in 0..group {
+                    let h = kvh * group + q;
+                    expect += s_grads.dwv[h * hd * d + c];
+                }
+                let got = g_grads.dwv[kvh * hd * d + c];
+                assert!(
+                    (got - expect).abs() < 1e-4 * (1.0 + expect.abs()),
+                    "shared V head {kvh}, weight {c}: got {got}, the sum is {expect}"
+                );
+            }
+        }
+    }
+
+    /// The grouped block's gradients must also match a finite difference, so the comparison above is not just two
+    /// wrong implementations agreeing.
+    #[test]
+    fn grouped_query_gradients_match_finite_differences() {
+        let (d, n_head, n_head_kv, t) = (8usize, 4usize, 2usize, 3usize);
+        let hd = d / n_head;
+        let kvw = n_head_kv * hd;
+        let mut ab = AttnBlock {
+            d,
+            n_head,
+            n_head_kv,
+            wq: vals(d * d, 700, -0.5, 0.5),
+            wk: vals(kvw * d, 701, -0.5, 0.5),
+            wv: vals(kvw * d, 702, -0.5, 0.5),
+            wo: vals(d * d, 703, -0.5, 0.5),
+            rope_base: 10_000.0,
+        };
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 710 + i as u64, -0.5, 0.5)).collect();
+        let dout: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 730 + i as u64, -0.5, 0.5)).collect();
+        let loss = |blk: &AttnBlock| -> f32 {
+            let c = blk.forward(&xs);
+            c.out
+                .iter()
+                .zip(&dout)
+                .map(|(o, g)| o.iter().zip(g).map(|(a, b)| a * b).sum::<f32>())
+                .sum()
+        };
+        let grads = ab.backward(&ab.forward(&xs), &dout);
+        let eps = 1e-3f32;
+        for k in 0..kvw * d {
+            let orig = ab.wk[k];
+            ab.wk[k] = orig + eps;
+            let up = loss(&ab);
+            ab.wk[k] = orig - eps;
+            let dn = loss(&ab);
+            ab.wk[k] = orig;
+            let numeric = (up - dn) / (2.0 * eps);
+            assert!(
+                (grads.dwk[k] - numeric).abs() < 2e-2 * (1.0 + numeric.abs()),
+                "wk[{k}]: analytic {} vs numeric {numeric}",
+                grads.dwk[k]
+            );
+        }
+        for k in [0usize, 5, d * d - 1] {
+            let orig = ab.wq[k];
+            ab.wq[k] = orig + eps;
+            let up = loss(&ab);
+            ab.wq[k] = orig - eps;
+            let dn = loss(&ab);
+            ab.wq[k] = orig;
+            let numeric = (up - dn) / (2.0 * eps);
+            assert!(
+                (grads.dwq[k] - numeric).abs() < 2e-2 * (1.0 + numeric.abs()),
+                "wq[{k}]: analytic {} vs numeric {numeric}",
+                grads.dwq[k]
+            );
+        }
+    }
 }
 
 /// Rotate one head's vector at one position, neighbouring pairs, `dim = v.len()`.
@@ -233,6 +385,17 @@ fn rope_head(v: &mut [f32], pos: usize, base: f32) {
         v[2 * i] = a * c - b * s;
         v[2 * i + 1] = a * s + b * c;
     }
+}
+
+/// `W x` where `W` has `rows` rows and `d` columns.
+///
+/// Separate from `mat_vec` because K and V in a grouped-query file are narrower than the model width, and reading
+/// them as `d` rows runs off the end of the slice.
+fn mat_rows(w: &[f32], x: &[f32], d: usize, rows: usize) -> Vec<f32> {
+    debug_assert_eq!(w.len(), rows * d, "weight is {} for {rows}x{d}", w.len());
+    (0..rows)
+        .map(|o| (0..d).map(|c| w[o * d + c] * x[c]).sum())
+        .collect()
 }
 
 fn mat_vec(w: &[f32], x: &[f32], d: usize) -> Vec<f32> {
@@ -256,6 +419,12 @@ fn mat_vec(w: &[f32], x: &[f32], d: usize) -> Vec<f32> {
 pub struct AttnBlock {
     pub d: usize,
     pub n_head: usize,
+    /// How many K/V heads the projections hold. Equal to `n_head` is multi-head; fewer is grouped-query, where
+    /// `n_head / n_head_kv` query heads share one key and one value head.
+    ///
+    /// A field and not a constant, because most real checkpoints group: Qwen3-0.6B is 16 query heads over 8 kv
+    /// heads, and a loader that assumed `n_head` read the wrong number of rows.
+    pub n_head_kv: usize,
     pub wq: Vec<f32>,
     pub wk: Vec<f32>,
     pub wv: Vec<f32>,
@@ -287,6 +456,11 @@ impl AttnBlock {
         self.d / self.n_head
     }
 
+    /// How many query heads share one key/value head.
+    fn group(&self) -> usize {
+        (self.n_head / self.n_head_kv.max(1)).max(1)
+    }
+
     /// `xs[i]` is the input at position `i`; position `i` may attend to every `j <= i`.
     pub fn forward(&self, xs: &[Vec<f32>]) -> AttnCache {
         let t = xs.len();
@@ -297,24 +471,30 @@ impl AttnBlock {
         let mut v = Vec::with_capacity(t);
         for (pos, x) in xs.iter().enumerate() {
             let mut qh = mat_vec(&self.wq, x, self.d);
-            let mut kh = mat_vec(&self.wk, x, self.d);
-            let vh = mat_vec(&self.wv, x, self.d);
-            for h in 0..self.n_head {
-                rope_head(&mut qh[h * hd..(h + 1) * hd], pos, self.rope_base);
-                rope_head(&mut kh[h * hd..(h + 1) * hd], pos, self.rope_base);
-            }
+            let mut kh = mat_rows(&self.wk, x, self.d, self.n_head_kv * hd);
+            let vh = mat_rows(&self.wv, x, self.d, self.n_head_kv * hd);
+            let rope = |buf: &mut Vec<f32>, heads: usize| {
+                for h in 0..heads {
+                    rope_head(&mut buf[h * hd..(h + 1) * hd], pos, self.rope_base);
+                }
+            };
+            rope(&mut qh, self.n_head);
+            rope(&mut kh, self.n_head_kv);
             q.push(qh);
             k.push(kh);
             v.push(vh);
         }
 
         let mut att = vec![vec![0f32; self.d]; t];
+        let group = self.group();
         for i in 0..t {
             for h in 0..self.n_head {
+                // several query heads read one key/value head when the file groups them
+                let kvh = h / group;
                 let qi = &q[i][h * hd..(h + 1) * hd];
                 let mut s = Vec::with_capacity(i + 1);
                 for kj_full in k.iter().take(i + 1) {
-                    let kj = &kj_full[h * hd..(h + 1) * hd];
+                    let kj = &kj_full[kvh * hd..(kvh + 1) * hd];
                     let mut acc = 0f32;
                     for c in 0..hd {
                         acc += qi[c] * kj[c];
@@ -329,7 +509,7 @@ impl AttnBlock {
                 }
                 for (j, pj) in e.iter().enumerate() {
                     for c in 0..hd {
-                        att[i][h * hd + c] += pj * v[j][h * hd + c];
+                        att[i][h * hd + c] += pj * v[j][kvh * hd + c];
                     }
                 }
             }
@@ -367,16 +547,19 @@ impl AttnBlock {
         }
 
         let mut dq = vec![vec![0f32; self.d]; t];
-        let mut dk = vec![vec![0f32; self.d]; t];
-        let mut dv = vec![vec![0f32; self.d]; t];
+        let kvw = self.n_head_kv * hd;
+        let mut dk = vec![vec![0f32; kvw]; t];
+        let mut dv = vec![vec![0f32; kvw]; t];
+        let group = self.group();
 
         for i in 0..t {
             for h in 0..self.n_head {
+                let kvh = h / group;
                 let keys: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.k[j][h * hd..(h + 1) * hd].to_vec())
+                    .map(|j| cache.k[j][kvh * hd..(kvh + 1) * hd].to_vec())
                     .collect();
                 let values: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.v[j][h * hd..(h + 1) * hd].to_vec())
+                    .map(|j| cache.v[j][kvh * hd..(kvh + 1) * hd].to_vec())
                     .collect();
                 let qi = cache.q[i][h * hd..(h + 1) * hd].to_vec();
                 let douti = d_att[i][h * hd..(h + 1) * hd].to_vec();
@@ -384,10 +567,12 @@ impl AttnBlock {
                 for c in 0..hd {
                     dq[i][h * hd + c] += dqi[c];
                 }
+                // Every query head reading this kv head adds its share: a grouped file's K/V projection saw all of
+                // them, so its gradient is the sum. Overwriting here is the bug this accumulation prevents.
                 for (slot, j) in (0..=i).enumerate() {
                     for c in 0..hd {
-                        dk[j][h * hd + c] += dkj[slot][c];
-                        dv[j][h * hd + c] += dvj[slot][c];
+                        dk[j][kvh * hd + c] += dkj[slot][c];
+                        dv[j][kvh * hd + c] += dvj[slot][c];
                     }
                 }
             }
@@ -396,24 +581,30 @@ impl AttnBlock {
         for i in 0..t {
             for h in 0..self.n_head {
                 rope_backward(&mut dq[i][h * hd..(h + 1) * hd], i, self.rope_base, hd);
+            }
+            for h in 0..self.n_head_kv {
                 rope_backward(&mut dk[i][h * hd..(h + 1) * hd], i, self.rope_base, hd);
             }
         }
 
         let mut dwq = vec![0f32; self.d * self.d];
-        let mut dwk = vec![0f32; self.d * self.d];
-        let mut dwv = vec![0f32; self.d * self.d];
+        let mut dwk = vec![0f32; kvw * self.d];
+        let mut dwv = vec![0f32; kvw * self.d];
         let mut dxs = vec![vec![0f32; self.d]; t];
         for i in 0..t {
             let x = &cache.xs[i];
             for o in 0..self.d {
                 for c in 0..self.d {
                     dwq[o * self.d + c] += dq[i][o] * x[c];
+                    dxs[i][c] += self.wq[o * self.d + c] * dq[i][o];
+                }
+            }
+            for o in 0..kvw {
+                for c in 0..self.d {
                     dwk[o * self.d + c] += dk[i][o] * x[c];
                     dwv[o * self.d + c] += dv[i][o] * x[c];
-                    dxs[i][c] += self.wq[o * self.d + c] * dq[i][o]
-                        + self.wk[o * self.d + c] * dk[i][o]
-                        + self.wv[o * self.d + c] * dv[i][o];
+                    dxs[i][c] +=
+                        self.wk[o * self.d + c] * dk[i][o] + self.wv[o * self.d + c] * dv[i][o];
                 }
             }
         }
@@ -436,6 +627,7 @@ mod block_tests {
         AttnBlock {
             d,
             n_head,
+            n_head_kv: n_head,
             wq: vals(d * d, 200, -0.5, 0.5),
             wk: vals(d * d, 201, -0.5, 0.5),
             wv: vals(d * d, 202, -0.5, 0.5),
