@@ -346,8 +346,8 @@ fn main() {
         && is_x86_feature_detected!("avx512vl");
     println!("avx512f bw vl: {has512}");
     let names = ["base", "nounpack", "unroll2", "zmm(wrong math)"];
-    let fns: [unsafe fn(&PackedQ4KV2, usize, &ActQ8K, usize) -> f32; 4] =
-        [base, nounpack, unroll2, zmm_probe];
+    type GemvFn = unsafe fn(&PackedQ4KV2, usize, &ActQ8K, usize) -> f32;
+    let fns: [GemvFn; 4] = [base, nounpack, unroll2, zmm_probe];
 
     // zmm_probe is not checked: its arithmetic is wrong on purpose, only its instruction mix
     // matches a real kernel.
