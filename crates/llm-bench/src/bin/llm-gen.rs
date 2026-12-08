@@ -54,7 +54,9 @@ fn main() {
     // that pick a different token at step 4 cannot be compared after it, because the contexts differ;
     // forcing the reference engine's own tokens keeps every step on the same path.
     let forced: Vec<u32> = match args.get(5) {
+        // An empty string is how a caller skips this positional argument when it only wants a later flag.
         None => Vec::new(),
+        Some(s) if s.trim().is_empty() => Vec::new(),
         Some(s) => s
             .split(',')
             .map(|t| match t.trim().parse::<u32>() {
@@ -125,6 +127,13 @@ fn main() {
     } else {
         println!("threads: 1 of {cores} logical cores");
     }
+    // `--routing <file>`: one line per expert picked, `layer,index`, in the order the model touched them.
+    let routing_path = args
+        .iter()
+        .position(|a| a == "--routing")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let mut routing_log: Vec<llm_core::expert_cache::ExpertId> = Vec::new();
     let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
     if llm_core::config::get().mem {
         // Budget the engine itself accounts for, so a gate can judge peak RSS against it.
@@ -252,10 +261,42 @@ fn main() {
         if pos >= ctx {
             break;
         }
-        logits = model.forward_pooled(next, pos, &mut kv, pool.as_ref());
+        // `--routing <file>` writes every routing decision of the run, which is what
+        // `expert_cache::simulate` needs: a hit rate for a cache that was never asked to hold anything is
+        // not a measurement.
+        if routing_path.is_some() {
+            let (l, mut log) = model.forward_routing(next, pos, &mut kv, pool.as_ref());
+            routing_log.append(&mut log);
+            l
+        } else {
+            model.forward_pooled(next, pos, &mut kv, pool.as_ref())
+        };
     }
     let gen_s = t2.elapsed().as_secs_f64();
 
+    if let Some(path) = &routing_path {
+        use std::io::Write;
+        match std::fs::File::create(path) {
+            Ok(mut f) => {
+                for e in &routing_log {
+                    let _ = writeln!(f, "{},{}", e.layer, e.index);
+                }
+                let sizes = [8usize, 16, 32, 64];
+                let report = llm_core::expert_cache::simulate(&routing_log, &sizes);
+                println!(
+                    "routing: {} decisions, {} distinct experts -> {path}",
+                    report.calls, report.distinct
+                );
+                for (size, hits, calls) in &report.by_size {
+                    println!(
+                        "  cache {size:3}: {hits}/{calls} hits = {:.1}%",
+                        *hits as f64 / (*calls).max(1) as f64 * 100.0
+                    );
+                }
+            }
+            Err(e) => eprintln!("routing: cannot write {path}: {e}"),
+        }
+    }
     let text = tok.decode(&out_ids);
     println!(
         "\n--- output ({:.2} s, {:.1} tok/s) ---",

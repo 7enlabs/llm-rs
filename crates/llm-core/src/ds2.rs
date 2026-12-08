@@ -385,6 +385,34 @@ impl Ds2 {
 
     /// One token through every layer; returns the logits.
     pub fn forward(&self, token: u32, pos: usize, pool: Option<&Pool>) -> Vec<f32> {
+        self.forward_logging_public(token, pos, pool, None)
+    }
+
+    /// The same pass, also appending each routing decision to `routing`.
+    ///
+    /// A separate entry point rather than a field, because a trace that lives on the model is state the caller
+    /// has to remember to clear, and the one thing worse than no trace is a trace with another run's rows in
+    /// it. `expert_cache::simulate` takes exactly the slice this fills.
+    pub fn forward_routing(
+        &self,
+        token: u32,
+        pos: usize,
+        pool: Option<&Pool>,
+    ) -> (Vec<f32>, Vec<crate::expert_cache::ExpertId>) {
+        let mut log = Vec::new();
+        let out = self.forward_logging_public(token, pos, pool, Some(&mut log));
+        (out, log)
+    }
+
+    /// Public so `Model::forward_routing` can reach it; the two front doors are `forward` and
+    /// `forward_routing`, and neither leaks the flag.
+    pub fn forward_logging_public(
+        &self,
+        token: u32,
+        pos: usize,
+        pool: Option<&Pool>,
+        mut routing: Option<&mut Vec<crate::expert_cache::ExpertId>>,
+    ) -> Vec<f32> {
         let c = &self.cfg;
         let mm = |m: &Mat, a: &ActQ8| match pool {
             Some(p) => p.gemv_mat(m, a),
@@ -662,6 +690,16 @@ impl Ds2 {
                     let ids: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
                     let ws: Vec<String> = w.iter().map(|v| format!("{:.5}", v)).collect();
                     eprintln!("trace gate{li} ids={} w={}", ids.join(","), ws.join(","));
+                }
+                // The machine readable form, for `expert_cache::simulate`: one entry per expert the router
+                // picked, in the order the call site will touch them.
+                if let Some(log) = routing.as_deref_mut() {
+                    for i in &idx {
+                        log.push(crate::expert_cache::ExpertId {
+                            layer: li as u16,
+                            index: *i as u16,
+                        });
+                    }
                 }
                 if c.expert_norm {
                     let s: f32 = w.iter().sum();
@@ -974,6 +1012,57 @@ mod tests {
         }
     }
 
+    /// A one-layer mixture small enough to run in a test: 4 experts, 2 chosen per token. Hand-built rather
+    /// than loaded, because `Ds2::load` takes a gguf and the point here is the routing trace, not the reader.
+    fn mat(rows: usize, cols: usize) -> Mat {
+        let data: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.017).sin() * 0.2).collect();
+        Mat::F32 {
+            data,
+            rows,
+            cols,
+        }
+    }
+
+    fn tiny_model() -> Ds2 {
+        let c = cfg();
+        let e = Ds2Layer {
+            attn_norm: vec![1.0; c.n_embd],
+            wq: mat(c.n_head * c.key_len, c.n_embd),
+            wkv_a: mat(c.n_embd, c.kv_lora + c.rope_dim),
+            kv_a_norm: vec![1.0; c.kv_lora],
+            wkv_b: mat(c.n_head * (c.key_len + c.value_len), c.kv_lora),
+            wo: mat(c.n_embd, c.n_head * c.value_len),
+            ffn_norm: vec![1.0; c.n_embd],
+            dense: None,
+            moe: Some(Moe {
+                router: mat(c.n_expert, c.n_embd),
+                gate: (0..c.n_expert).map(|_| mat(c.n_ff_exp, c.n_embd)).collect(),
+                up: (0..c.n_expert).map(|_| mat(c.n_ff_exp, c.n_embd)).collect(),
+                down: (0..c.n_expert).map(|_| mat(c.n_embd, c.n_ff_exp)).collect(),
+            }),
+            shexp: Some(Dense {
+                gate: mat(c.n_ff_exp, c.n_embd),
+                up: mat(c.n_ff_exp, c.n_embd),
+                down: mat(c.n_embd, c.n_ff_exp),
+            }),
+        };
+        Ds2 {
+            cfg: c.clone(),
+            layers: vec![e],
+            tok_embd: mat(c.n_vocab, c.n_embd),
+            out_norm: vec![1.0; c.n_embd],
+            output: Some(Mat::F32 {
+                data: vec![0.01; c.n_vocab * c.n_embd],
+                rows: c.n_vocab,
+                cols: c.n_embd,
+            }),
+            lora: None,
+            keys: RefCell::new(vec![Vec::new()]),
+            vals: RefCell::new(vec![Vec::new()]),
+            ctx: 8,
+        }
+    }
+
     #[test]
     fn the_rope_offset_leaves_the_no_position_part_alone() {
         let c = cfg();
@@ -1066,5 +1155,96 @@ mod tests {
         assert_eq!(cfg().n_expert, 4);
         let per = 4usize;
         assert!(per * 3 != per * 4);
+    }
+
+    /// A routing trace has to be the whole truth, or `simulate` reports on a cache that never ran. One entry
+    /// per expert picked, per layer, in order, no dedupe: the same expert picked at two positions is two
+    /// touches, and collapsing them would make the hit rate look better than it is.
+    #[test]
+    fn the_routing_trace_has_one_entry_per_expert_picked() {
+        let m = tiny_model();
+        let (_, log) = m.forward_routing(3, 0, None);
+        let c = &m.cfg;
+        // every layer with a mixture contributes `n_expert_used` rows, and nothing else does
+        let moe_layers = (c.dense_lead..c.n_layer).count();
+        assert_eq!(
+            log.len(),
+            moe_layers * c.n_expert_used,
+            "{} moe layers x {} experts",
+            moe_layers,
+            c.n_expert_used
+        );
+        for e in &log {
+            assert!((e.layer as usize) >= c.dense_lead, "a dense layer has no routing");
+            assert!((e.layer as usize) < c.n_layer);
+            assert!((e.index as usize) < c.n_expert, "index {} out of {} experts", e.index, c.n_expert);
+        }
+        // the indices within one layer are the top-k and so distinct
+        for layer in c.dense_lead..c.n_layer {
+            let mut got: Vec<u16> = log.iter().filter(|e| e.layer as usize == layer).map(|e| e.index).collect();
+            let n = got.len();
+            got.sort_unstable();
+            got.dedup();
+            assert_eq!(got.len(), n, "layer {layer} picked the same expert twice in one top-k");
+        }
+        // and the trace actually feeds the thing it exists for
+        let sizes = [1usize, 2, 4, c.n_expert];
+        let report = crate::expert_cache::simulate(&log, &sizes);
+        assert_eq!(report.calls, log.len());
+        assert!(report.distinct >= 1);
+        // a cache with room for every expert misses each one once and hits after that, so the hits are
+        // calls minus distinct, not calls. Asserting "no misses" here was wrong: the first touch of an
+        // expert is always a miss.
+        let full = report.by_size.last().expect("one size");
+        assert_eq!(
+            full.1,
+            log.len() - report.distinct,
+            "a cache of {} experts: {} calls, {} distinct",
+            c.n_expert,
+            log.len(),
+            report.distinct
+        );
+    }
+
+    /// The plain entry point must not log, and the logging one must not change the answer: a trace that
+    /// alters the pass is a second forward implementation.
+    #[test]
+    fn logging_does_not_change_the_pass() {
+        let m = tiny_model();
+        let a = m.forward(3, 0, None);
+        let (b, log) = m.forward_routing(3, 0, None);
+        assert_eq!(a, b, "the same tokens and position must give the same logits");
+        assert!(!log.is_empty(), "and the trace must be filled");
+    }
+
+    /// The trace must let a caller reproduce the hit rate by hand from the dumped rows. This is the check that
+    /// a scorer reading the file gets the same number the program printed: same rows, same cache key, same
+    /// arithmetic. The key is `(layer, index)`, not `index` alone, because expert 1 of layer 0 and expert 1 of
+    /// layer 1 are different weights.
+    #[test]
+    fn the_report_matches_the_rows_a_caller_can_count() {
+        let m = tiny_model();
+        let mut log = Vec::new();
+        for (pos, tok) in [3u32, 7, 11].iter().enumerate() {
+            let (_, mut one) = m.forward_routing(*tok, pos, None);
+            log.append(&mut one);
+        }
+        let report = crate::expert_cache::simulate(&log, &[1, 2, 4]);
+        assert_eq!(report.calls, log.len());
+
+        // the key the cache actually uses
+        let distinct_pairs: std::collections::BTreeSet<(u16, u16)> =
+            log.iter().map(|e| (e.layer, e.index)).collect();
+        assert_eq!(report.distinct, distinct_pairs.len());
+
+        let last = report.by_size.last().expect("one size");
+        assert_eq!(last.1, log.len() - distinct_pairs.len(), "all fit: hits = calls - distinct");
+
+        // keying by index alone would over-count, which is the mistake a hand count makes
+        let distinct_indices: std::collections::BTreeSet<u16> = log.iter().map(|e| e.index).collect();
+        assert!(
+            distinct_indices.len() <= distinct_pairs.len(),
+            "an index repeats across layers, so counting indices can only understate the set"
+        );
     }
 }
