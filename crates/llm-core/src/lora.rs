@@ -23,6 +23,15 @@
 //!
 //! The format is deliberately dull: no JSON, no alignment rules, no optional fields. An adapter is a
 //! handful of small matrices and the engine should be able to read one without a dependency.
+//!
+//! [`Lora::load`] also reads a llama.cpp adapter gguf, so an adapter trained in Python can be used here
+//! without a conversion step. Two things about that format are easy to get wrong and both are handled there:
+//!
+//! - `adapter.lora_alpha` is stored as a **float** in the gguf type table, not as an integer. Reading its bytes
+//!   as `u32` gives `1065353216` for `1.0` (`0x3F800000`), a scale off by nine orders of magnitude, and the
+//!   model still runs.
+//! - the rank is not a field: it is the second dimension of `lora_a` (shape `[d_in, rank]`) and the first of
+//!   `lora_b` (`[rank, d_out]`). The two tensors arrive as separate entries and have to be paired by name.
 
 use std::fs;
 
@@ -105,10 +114,125 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Read a llama.cpp adapter gguf.
+///
+/// Tensors arrive as `<base tensor>.lora_a` and `<base tensor>.lora_b`. The pair is joined on the name without
+/// the suffix, so `blk.3.attn_q.weight.lora_a` becomes the update the engine looks up as `blk.3.attn_q`.
+///
+/// Only the two suffixes llama.cpp writes are recognised. `lora_a`/`lora_b` in some converters carry a
+/// `.weight` before them; both spellings land on the same key, which is why the key is built by stripping the
+/// suffix and then the trailing `.weight` rather than by trimming a fixed number of characters.
+fn load_gguf(path: &str) -> Result<Lora, String> {
+    let g = crate::gguf::Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
+
+    // `adapter.lora_alpha` is f32 in the gguf type table. The map holds it as its raw `Value`; float and
+    // integer are separate variants, and reading the integer one when the file holds a float is the mistake
+    // this comment exists to prevent.
+    let alpha = match g.kv.get("adapter.lora_alpha") {
+        Some(crate::gguf::Value::F(a)) => *a,
+        Some(crate::gguf::Value::U(a)) => *a as f64,
+        Some(crate::gguf::Value::I(a)) => *a as f64,
+        _ => 1.0,
+    };
+
+    let mut a: std::collections::BTreeMap<String, Vec<f32>> = std::collections::BTreeMap::new();
+    let mut b: std::collections::BTreeMap<String, Vec<f32>> = std::collections::BTreeMap::new();
+    let mut dims: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+
+    for t in &g.tensors {
+        let (key, into_a) = match t.name.strip_suffix(".lora_a") {
+            Some(k) => (k, true),
+            None => match t.name.strip_suffix(".lora_b") {
+                Some(k) => (k, false),
+                None => continue,
+            },
+        };
+        let key = key.strip_suffix(".weight").unwrap_or(key).to_string();
+        let raw = g
+            .read_tensor(path, &t.name)
+            .map_err(|e| format!("{path}: {}: {e}", t.name))?;
+        // ggml type 0 is f32. A quantised adapter would need the dequantiser this module does not carry, and
+        // reading it as raw floats would produce a matrix of plausible numbers that is entirely wrong.
+        if t.type_id != 0 {
+            return Err(format!(
+                "{path}: {} is ggml type {} ({}), this build reads f32 adapters only",
+                t.name, t.type_id, t.kind
+            ));
+        }
+        let vals: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        // gguf lists dimensions fastest first, so `lora_a` is [d_in, rank] and `lora_b` is [rank, d_out]
+        let (d0, d1) = match t.dims.as_slice() {
+            [x, y] => (*x as usize, *y as usize),
+            _ => return Err(format!("{path}: {} is not a matrix", t.name)),
+        };
+        if into_a {
+            dims.insert(key.clone(), (d0, d1));
+            a.insert(key, vals);
+        } else {
+            b.insert(key, vals);
+        }
+    }
+
+    let mut updates = Vec::with_capacity(a.len());
+    for (key, av) in a {
+        let (d_in, rank) = match dims.get(&key) {
+            Some(d) => *d,
+            None => continue,
+        };
+        let bv = match b.remove(&key) {
+            Some(v) => v,
+            None => return Err(format!("{path}: {key} has an lora_a and no lora_b")),
+        };
+        // a rank of zero has no d_out to divide out; refuse it rather than dividing by zero
+        let d_out = match bv.len().checked_div(rank) {
+            Some(d) if rank > 0 => d,
+            _ => return Err(format!("{path}: {key} has a lora_b with zero rank")),
+        };
+        if rank * d_out != bv.len() {
+            return Err(format!(
+                "{path}: {key} lora_b has {} values, not rank {rank} times d_out",
+                bv.len()
+            ));
+        }
+        if av.len() != rank * d_in {
+            return Err(format!(
+                "{path}: {key} lora_a has {} values, not rank {rank} times d_in {d_in}",
+                av.len()
+            ));
+        }
+        updates.push(Update {
+            name: key,
+            rank,
+            d_in,
+            d_out,
+            // llama.cpp's own convention: alpha / rank, and alpha defaults to 1.0 when the file omits it
+            scale: (alpha / rank as f64) as f32,
+            a: av,
+            b: bv,
+        });
+    }
+    if updates.is_empty() {
+        return Err(format!("{path}: gguf holds no lora_a/lora_b pairs"));
+    }
+    Ok(Lora { updates })
+}
+
 impl Lora {
     /// Read an adapter, or say why it cannot be read.
+    ///
+    /// Accepts this module's own format and a llama.cpp adapter gguf, and picks between them by the first four
+    /// bytes rather than by the file extension: an adapter is often named `.gguf` either way.
     pub fn load(path: &str) -> Result<Lora, String> {
         let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        if bytes.len() >= 4 && &bytes[..4] == b"GGUF" {
+            return load_gguf(path);
+        }
         let mut c = Cursor { b: &bytes, at: 0 };
         let magic = c.take(8).ok_or("shorter than the header")?;
         if magic != MAGIC {
@@ -273,5 +397,119 @@ mod tests {
         out.extend_from_slice(&20u32.to_le_bytes()); // name longer than the file
         fs::write(&path, out).unwrap();
         assert!(Lora::load(&path).is_err());
+    }
+
+    /// Build a minimal llama.cpp adapter gguf in memory: one rank-2 pair, alpha stored as f32.
+    ///
+    /// Written by hand rather than with a writer, because the point of the test is that the reader agrees with
+    /// the bytes llama.cpp writes, and a shared writer would only prove the reader agrees with itself.
+    fn adapter_gguf(alpha: f32, a: &[f32], b: &[f32], d_in: usize, rank: usize) -> Vec<u8> {
+        let mut kv = Vec::new();
+        let mut push_str = |kv: &mut Vec<u8>, k: &str, v: &str| {
+            kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            kv.extend_from_slice(k.as_bytes());
+            kv.extend_from_slice(&8u32.to_le_bytes());
+            kv.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            kv.extend_from_slice(v.as_bytes());
+        };
+        let mut push_f32 = |kv: &mut Vec<u8>, k: &str, v: f32| {
+            kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            kv.extend_from_slice(k.as_bytes());
+            kv.extend_from_slice(&6u32.to_le_bytes());
+            kv.extend_from_slice(&v.to_le_bytes());
+        };
+        push_str(&mut kv, "general.architecture", "llama");
+        push_str(&mut kv, "general.type", "adapter");
+        push_f32(&mut kv, "adapter.lora_alpha", alpha);
+
+        let mut infos = Vec::new();
+        let mut data = Vec::new();
+        for (name, vals, dims) in [
+            ("blk.0.attn_q.weight.lora_a", a, [d_in as u64, rank as u64]),
+            ("blk.0.attn_q.weight.lora_b", b, [rank as u64, 3u64]),
+        ] {
+            infos.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            infos.extend_from_slice(name.as_bytes());
+            infos.extend_from_slice(&2u32.to_le_bytes());
+            infos.extend_from_slice(&dims[0].to_le_bytes());
+            infos.extend_from_slice(&dims[1].to_le_bytes());
+            infos.extend_from_slice(&0u32.to_le_bytes()); // f32
+            infos.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            for v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes()); // tensors
+        out.extend_from_slice(&3u64.to_le_bytes()); // kv pairs
+        out.extend_from_slice(&kv);
+        out.extend_from_slice(&infos);
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn a_llamacpp_adapter_reads_with_the_scale_its_metadata_asks_for() {
+        let a: Vec<f32> = (0..4).map(|i| 0.5 + i as f32).collect(); // [2, 2] rank 2, d_in 2
+        let b: Vec<f32> = (0..6).map(|i| 0.25 * i as f32).collect(); // [2, 3] rank 2, d_out 3
+        let bytes = adapter_gguf(8.0, &a, &b, 2, 2);
+        let path = scratch("gguf.lora");
+        fs::write(&path, &bytes).unwrap();
+
+        let l = Lora::load(&path).expect("reads a llama.cpp adapter");
+        assert_eq!(l.updates.len(), 1);
+        let u = &l.updates[0];
+        // the `.weight` between the tensor name and the suffix is stripped, so the engine's lookup key works
+        assert_eq!(u.name, "blk.0.attn_q");
+        assert_eq!((u.rank, u.d_in, u.d_out), (2, 2, 3));
+        assert_eq!(u.a, a);
+        assert_eq!(u.b, b);
+        // alpha 8 / rank 2
+        assert!((u.scale - 4.0).abs() < 1e-6, "scale was {}", u.scale);
+    }
+
+    /// `adapter.lora_alpha` is f32 in the gguf type table. Reading its four bytes as an integer gives
+    /// `1065353216` for `1.0`, and the adapter then scales every update by a billion while still running.
+    #[test]
+    fn lora_alpha_is_read_as_a_float_and_not_as_its_bit_pattern() {
+        let bytes = adapter_gguf(1.0, &[1.0, 1.0, 1.0, 1.0], &[1.0; 6], 2, 2);
+        let path = scratch("alpha.lora");
+        fs::write(&path, &bytes).unwrap();
+        let l = Lora::load(&path).expect("load");
+        // alpha 1, rank 2, so the scale is 0.5. The integer reading would give about 5.3e8.
+        assert!(
+            (l.updates[0].scale - 0.5).abs() < 1e-6,
+            "scale was {}",
+            l.updates[0].scale
+        );
+    }
+
+    /// A gguf whose adapter tensors do not pair up is an error, not a silent half-adapter.
+    #[test]
+    fn an_unpaired_lora_tensor_is_an_error() {
+        let mut bytes = adapter_gguf(1.0, &[1.0, 1.0, 1.0, 1.0], &[1.0; 6], 2, 2);
+        // rewrite the second tensor's suffix so only `lora_a` remains
+        let needle = b".lora_b";
+        let at = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("suffix present");
+        bytes[at..at + needle.len()].copy_from_slice(b".lora_c");
+        let path = scratch("unpaired.lora");
+        fs::write(&path, &bytes).unwrap();
+        let err = match Lora::load(&path) {
+            Ok(_) => panic!("an unpaired lora_a must not load"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("lora_a") || err.contains("no lora"),
+            "error was {err}"
+        );
     }
 }
