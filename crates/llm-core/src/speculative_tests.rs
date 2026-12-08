@@ -887,8 +887,8 @@ fn a_categorical_is_for_many_draws_from_one_distribution() {
 fn an_ngram_draft_repeats_the_text_it_was_built_from() {
     // "the cat sat on the mat" twice, so the second pass through "the" has a continuation in the index
     let text: Vec<u32> = vec![1, 2, 3, 4, 1, 5, 1, 2, 3, 4, 1, 5];
-    let d = NgramDraft::new(&text, 2);
-    assert!(d.entries() > 0);
+    let d = NgramDraft::with_orders(&text, 2, 4);
+    assert!(d.entries().0 > 0);
 
     // after the first occurrence of [1,2], the text said 3 then 4
     let out = d.propose(&[9, 9, 1, 2], 3);
@@ -909,10 +909,10 @@ fn an_ngram_draft_repeats_the_text_it_was_built_from() {
 #[test]
 fn an_ngram_draft_respects_k() {
     let text: Vec<u32> = vec![1, 2, 3, 4];
-    let d = NgramDraft::new(&text, 1);
+    let d = NgramDraft::with_orders(&text, 1, 2);
     // order 1 over four tokens gives three keys (1->2, 2->3, 3->4). Order 1 means a proposal extends its own
     // context, so from [1] it walks the whole chain; `k` is what stops it.
-    assert_eq!(d.entries(), 3);
+    assert_eq!(d.entries().0, 3);
     assert_eq!(d.propose(&[1], 10), vec![2, 3, 4]);
     assert_eq!(d.propose(&[1], 2), vec![2, 3], "k caps the walk");
     // from [4] nothing follows, because 4 is the last token
@@ -926,7 +926,7 @@ fn an_ngram_draft_respects_k() {
 #[test]
 fn an_ngram_draft_proposes_without_the_target_in_the_loop() {
     let text: Vec<u32> = vec![10, 20, 30, 40, 50];
-    let d = NgramDraft::new(&text, 2);
+    let d = NgramDraft::with_orders(&text, 2, 4);
     let out = d.propose(&[10, 20], 2);
     assert_eq!(out[0], 30);
     // 30 was seen, but 40 followed 20,30; the table has that, so the second step continues
@@ -980,4 +980,42 @@ fn a_zero_floor_never_turns_off() {
         assert!(g.record(5, 0), "nothing was accepted and the floor is zero");
     }
     assert!(g.is_on());
+}
+
+/// With a retry, a gate that closed can come back; without one it cannot.
+///
+/// A permanent off is right when the draft is structurally wrong. It is wrong when the workload had a bad
+/// stretch: a prompt that refills the cache, prose between two code blocks. Strata's policy keeps a stale cost
+/// from vetoing a configuration forever for the same reason.
+#[test]
+fn a_gate_can_be_told_to_try_again() {
+    let mut g = SpeculationGate::new(0.5, 2).with_retry_after(3);
+    g.record(4, 0); // 0%
+    assert!(!g.record(4, 0), "the window closes below the floor");
+    assert!(!g.is_on());
+
+    // staying off is counted, and the retry comes exactly at the third round after closing
+    assert!(!g.record(0, 0), "1 of 3 off");
+    assert!(!g.record(0, 0), "2 of 3 off");
+    assert!(g.record(0, 0), "3 of 3 off: try again");
+
+    // and the retry starts a clean window, so one good stretch is judged on its own
+    assert_eq!(g.rounds(), 0);
+    assert!(g.record(4, 4));
+    assert!(g.is_on());
+    assert!(
+        (g.rate() - 1.0).abs() < 1e-9,
+        "the old bad rounds are not carried"
+    );
+}
+
+/// Without a retry, the gate stays off and does not count what it is given.
+#[test]
+fn the_default_gate_stays_off() {
+    let mut g = SpeculationGate::new(0.9, 1);
+    assert!(!g.record(4, 0));
+    for _ in 0..100 {
+        assert!(!g.record(4, 4), "no retry means off for good");
+    }
+    assert_eq!(g.rounds(), 1);
 }
