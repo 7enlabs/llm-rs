@@ -1,0 +1,231 @@
+//! Train the dense training stack on a real checkpoint, and report numbers a gate can use.
+//!
+//! usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens "1,2,3"] [--eval]
+//!
+//! What this does: loads the first `--layers` layers of a gguf into `train::Model`, runs `train::run` on one short
+//! sequence, and prints the loss series, the gradient norms, and how many parameters moved. With `--eval` it also
+//! runs the `quality::CASES` prompt set before and after, which is the second half of issue #99's step-3 gate.
+//!
+//! ## What it is not
+//!
+//! It trains every parameter. There is no LoRA freeze here, so this is not fine-tuning in the sense issue #99 means;
+//! it is a loop that proves the training path works on a real file. The output says so rather than leaving a reader
+//! to assume.
+
+use llm_core::model::KvCache;
+use llm_core::quality::{score, CASES};
+use llm_core::tokenizer::Tokenizer;
+use llm_core::train::{load_for_training, run, TrainConfig};
+
+#[path = "../usage.rs"]
+mod usage;
+
+fn die(msg: &str) -> ! {
+    eprintln!("llm-train: {msg}");
+    std::process::exit(2);
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, x) in v.iter().enumerate() {
+        if *x > best_v {
+            best_v = *x;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn main() {
+    if usage::asked() {
+        usage::print(
+            "llm-train",
+            "llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens 1,2,3] [--eval]",
+            "trains the dense training stack on a checkpoint and reports the loss it moved",
+        );
+        return;
+    }
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() < 2 {
+        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens 1,2,3] [--eval]");
+    }
+    let path = &argv[1];
+
+    let parsed = parse_args(&argv);
+    let layers = parsed.layers;
+    let cfg = parsed.cfg;
+    let tokens = parsed.tokens;
+    let eval = parsed.eval;
+
+    // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
+    // on a file this binary cannot use at all.
+    let quant = if eval {
+        let m = llm_core::model::Model::load(path, false).unwrap_or_else(|e| {
+            die(&format!("--eval needs a loadable model: {e}"));
+        });
+        let tk = Tokenizer::from_gguf(&llm_core::Gguf::open(path).unwrap_or_else(|e| {
+            die(&format!("open {path}: {e}"));
+        }))
+        .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
+        Some((m, tk))
+    } else {
+        None
+    };
+
+    let mut model = match load_for_training(path, layers) {
+        Ok(m) => m,
+        Err(e) => die(&format!("load {path}: {e}")),
+    };
+
+    let seq = match tokens {
+        Some(t) if t.len() >= 2 => t,
+        _ => (1..=8).collect::<Vec<usize>>(),
+    };
+    let input = seq[..seq.len() - 1].to_vec();
+    let target = seq[1..].to_vec();
+    let mask = vec![true; input.len()];
+
+    println!(
+        "model: d={} vocab={} layers={} params={}",
+        model.d,
+        model.vocab,
+        model.layers.len(),
+        model.n_params()
+    );
+    println!(
+        "run: epochs={} lr={} seq={} tokens",
+        cfg.epochs,
+        cfg.lr,
+        input.len()
+    );
+
+    let before_params = model.flatten();
+    let report = run(&mut model, &[(input, target, mask)], &cfg);
+    let after_params = model.flatten();
+    let moved = before_params
+        .iter()
+        .zip(&after_params)
+        .filter(|(a, b)| (*a - *b).abs() > 1e-9)
+        .count();
+
+    println!("steps: {}", report.steps);
+    if let (Some(first), Some(last)) = (report.loss.first(), report.loss.last()) {
+        println!("loss: first {first:.4} last {last:.4}");
+    }
+    if let Some((head, tail)) = report.ends(2) {
+        println!("loss: first2 {head:.4} last2 {tail:.4}");
+    }
+    let max_norm = report.grad_norm.iter().cloned().fold(0f32, f32::max);
+    println!("grad norm: max {max_norm:.4} (before clipping)");
+    println!("params moved: {moved}/{}", before_params.len());
+
+    if let Some((m, tk)) = quant {
+        run_eval(&m, &tk);
+    }
+
+    println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
+}
+
+/// The `llm-eval` path, run from here so a training run can report both halves of issue #99's step-3 gate.
+///
+/// It reads the file from disk, so the number describes the base model. Nothing here writes trained weights back;
+/// that is step 4, and the caller is told so rather than left to assume the two numbers describe one model.
+fn run_eval(m: &llm_core::model::Model, tk: &Tokenizer) {
+    let n_predict = 24;
+    let batch = llm_core::config::get().prefill_batch;
+    let mut answers: Vec<(String, String)> = Vec::new();
+    for c in CASES {
+        let ids = tk.encode_prompt(&llm_core::quality::framed(c));
+        if ids.is_empty() {
+            continue;
+        }
+        let mut kv = KvCache::new(
+            m.cfg.n_layer,
+            ids.len() + n_predict + 8,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+        );
+        let mut logits = match m.prefill(&ids, &mut kv, None, batch) {
+            Ok(v) => v,
+            Err(e) => die(&format!("{}: {e}", c.name)),
+        };
+        let mut out = Vec::new();
+        for step in 0..n_predict {
+            let next = argmax(&logits);
+            if next == tk.eos {
+                break;
+            }
+            out.push(next);
+            let pos = ids.len() + step;
+            if pos >= kv.ctx {
+                break;
+            }
+            logits = m.forward_pooled(next, pos, &mut kv, None);
+        }
+        answers.push((c.name.to_string(), tk.decode(&out)));
+    }
+    let (passed, failed) = score(answers.iter().map(|(n, a)| (n.as_str(), a.as_str())));
+    println!(
+        "eval: {passed}/{} cases on the unmodified checkpoint",
+        CASES.len()
+    );
+    if !failed.is_empty() {
+        println!("eval failed: {}", failed.join(" | "));
+    }
+    println!("note: the eval reads the file from disk. This binary never writes trained weights back, so that");
+    println!("      number describes the base model, not the one this run trained. Step 4 (merge + requantise)");
+    println!("      is what would make the two comparable.");
+}
+
+struct Args {
+    layers: Option<usize>,
+    cfg: TrainConfig,
+    tokens: Option<Vec<usize>>,
+    eval: bool,
+}
+
+/// Flag parsing, kept out of `main` so the run itself stays readable.
+fn parse_args(argv: &[String]) -> Args {
+    let mut a = Args {
+        layers: Some(2),
+        cfg: TrainConfig {
+            epochs: 4,
+            lr: 3e-3,
+            ..TrainConfig::default()
+        },
+        tokens: None,
+        eval: false,
+    };
+    let mut i = 2;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--layers" => {
+                i += 1;
+                a.layers = argv.get(i).and_then(|v| v.parse().ok());
+            }
+            "--epochs" => {
+                i += 1;
+                a.cfg.epochs = argv
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(a.cfg.epochs);
+            }
+            "--lr" => {
+                i += 1;
+                a.cfg.lr = argv.get(i).and_then(|v| v.parse().ok()).unwrap_or(a.cfg.lr);
+            }
+            "--tokens" => {
+                i += 1;
+                a.tokens = argv.get(i).map(|v| {
+                    v.split(',')
+                        .filter_map(|t| t.trim().parse::<usize>().ok())
+                        .collect()
+                });
+            }
+            "--eval" => a.eval = true,
+            other => die(&format!("unknown argument {other}")),
+        }
+        i += 1;
+    }
+    a
+}
