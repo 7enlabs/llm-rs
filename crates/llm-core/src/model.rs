@@ -62,6 +62,10 @@ pub struct Config {
     pub rope_interleaved: bool,
     pub vocab: usize,
     pub ctx: usize,
+    /// Positions older than `pos + 1 - sliding_window` are masked out of attention. Zero means no window.
+    /// Mistral 7B v0.1 and v0.2 set 4096 on every layer; a model built from a checkpoint with this field set
+    /// and not applied attends further back than it was trained to, and nothing about the shapes says so.
+    pub sliding_window: usize,
 }
 
 /// The parts of a Phi-2 block that the Llama block does not have: a bias on every normalisation
@@ -1922,6 +1926,12 @@ impl Model {
                 .map(|t| t.rows() as usize)
                 .unwrap_or(0),
             ctx: get_u(&p("context_length")).unwrap_or(4096) as usize,
+            // A gguf llama-family file carries the window under this key; absent means none. Gemma reads the
+            // same idea into its own block, which is why this one is only the general case.
+            sliding_window: match g.kv.get(&p("attention.sliding_window")) {
+                Some(Value::U(v)) => *v as usize,
+                _ => 0,
+            },
         };
 
         if arch == "deepseek2" {
