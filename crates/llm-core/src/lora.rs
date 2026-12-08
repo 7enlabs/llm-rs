@@ -39,6 +39,7 @@ const MAGIC: &[u8; 8] = b"LLRSLORA";
 const VERSION: u32 = 1;
 
 /// One trained adapter matrix pair for one projection.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Update {
     pub name: String,
     pub rank: usize,
@@ -83,6 +84,80 @@ impl Update {
             }
             *yo += self.scale * s;
         }
+    }
+}
+
+/// The gradient of a LoRA update's loss with respect to `A` and `B`.
+///
+/// For `y = W x + s B (A x)`, with `g = dL/dy`, the chain rule gives
+///
+/// ```text
+/// t   = A x                  (rank)
+/// dL/dB = s g t^T            (d_out x rank)
+/// dL/dA = s B^T g x^T        (rank x d_in)
+/// ```
+///
+/// and `dL/dx = W^T g + s A^T (B^T g)` when the caller needs to keep going backwards through a frozen `W`.
+/// Only `A` and `B` get a gradient: the base weight is frozen, which is the whole point of PEFT.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateGrad {
+    pub d_a: Vec<f32>,
+    pub d_b: Vec<f32>,
+}
+
+impl Update {
+    /// Gradient of the loss with respect to `A`, `B`, and the input.
+    ///
+    /// `g` is `dL/dy`, `x` is the vector the forward applied to. Shapes are checked by [`Self::fits`]; a caller
+    /// that passes a mismatched vector gets `None` rather than a slice panic.
+    pub fn grad(&self, x: &[f32], g: &[f32]) -> Option<(UpdateGrad, Vec<f32>)> {
+        if !self.fits(x.len(), g.len()) {
+            return None;
+        }
+        let mut t = vec![0f32; self.rank];
+        for (r, tr) in t.iter_mut().enumerate() {
+            let row = &self.a[r * self.d_in..(r + 1) * self.d_in];
+            let mut acc = 0f32;
+            for i in 0..self.d_in {
+                acc += row[i] * x[i];
+            }
+            *tr = acc;
+        }
+
+        // dL/dA = s * B^T g * x^T, built one rank row at a time
+        let mut d_a = vec![0f32; self.rank * self.d_in];
+        let mut bt_g = vec![0f32; self.rank];
+        for (r, slot) in bt_g.iter_mut().enumerate() {
+            let mut acc = 0f32;
+            for (o, go) in g.iter().enumerate() {
+                acc += self.b[o * self.rank + r] * go;
+            }
+            *slot = acc;
+            let scale = self.scale * acc;
+            for i in 0..self.d_in {
+                d_a[r * self.d_in + i] = scale * x[i];
+            }
+        }
+
+        // dL/dB = s * g t^T
+        let mut d_b = vec![0f32; self.d_out * self.rank];
+        for o in 0..self.d_out {
+            let scale = self.scale * g[o];
+            for r in 0..self.rank {
+                d_b[o * self.rank + r] = scale * t[r];
+            }
+        }
+
+        // dL/dx = s * A^T (B^T g); the W^T g part belongs to the frozen weight and the caller adds it
+        let mut d_x = vec![0f32; self.d_in];
+        for (r, btg) in bt_g.iter().enumerate() {
+            let scale = self.scale * btg;
+            for (i, dx) in d_x.iter_mut().enumerate() {
+                *dx += scale * self.a[r * self.d_in + i];
+            }
+        }
+
+        Some((UpdateGrad { d_a, d_b }, d_x))
     }
 }
 
@@ -629,5 +704,112 @@ mod tests {
             l.invoke("blk.9.ffn_down", &[2.0, 5.0], &mut vec![0f32; 2]),
             0
         );
+    }
+
+    /// The analytic gradient must match a finite difference of the same loss.
+    ///
+    /// This is the only check that does not beg the question: it compares the closed form against the loss
+    /// itself, so a sign error, a transposed matrix, or a missing `scale` shows up as a mismatch instead of
+    /// agreeing with a second copy of the same mistake.
+    #[test]
+    fn the_gradient_matches_a_finite_difference() {
+        let (d_in, d_out, rank) = (3usize, 2usize, 2usize);
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32) - 0.5
+        };
+        let a: Vec<f32> = (0..rank * d_in).map(|_| next()).collect();
+        let b: Vec<f32> = (0..d_out * rank).map(|_| next()).collect();
+        let x: Vec<f32> = (0..d_in).map(|_| next()).collect();
+        let g: Vec<f32> = (0..d_out).map(|_| next()).collect();
+        let scale = 0.7f32;
+
+        let u = Update {
+            name: "blk.0.attn_q".into(),
+            rank,
+            d_in,
+            d_out,
+            scale,
+            a: a.clone(),
+            b: b.clone(),
+        };
+
+        // the loss whose gradient is `g`: sum over outputs of g * y, so dL/dy = g exactly
+        let loss = |u: &Update| -> f64 {
+            let mut y = vec![0f32; d_out];
+            u.apply_into(&x, &mut y);
+            y.iter().zip(&g).map(|(a, b)| *a as f64 * *b as f64).sum()
+        };
+
+        let (grad, d_x) = u.grad(&x, &g).expect("shapes fit");
+
+        // check dL/dA and dL/dB against central differences
+        let eps = 1e-3f32;
+        for idx in 0..rank * d_in {
+            let mut plus = u.clone();
+            plus.a[idx] += eps;
+            let mut minus = u.clone();
+            minus.a[idx] -= eps;
+            let num = (loss(&plus) - loss(&minus)) as f32 / (2.0 * eps);
+            assert!(
+                (num - grad.d_a[idx]).abs() < 2e-3,
+                "dA[{idx}]: analytic {} vs numeric {num}",
+                grad.d_a[idx]
+            );
+        }
+        for idx in 0..d_out * rank {
+            let mut plus = u.clone();
+            plus.b[idx] += eps;
+            let mut minus = u.clone();
+            minus.b[idx] -= eps;
+            let num = (loss(&plus) - loss(&minus)) as f32 / (2.0 * eps);
+            assert!(
+                (num - grad.d_b[idx]).abs() < 2e-3,
+                "dB[{idx}]: analytic {} vs numeric {num}",
+                grad.d_b[idx]
+            );
+        }
+
+        // and dL/dx the same way, through the input instead of the weights
+        for idx in 0..d_in {
+            let mut xp = x.clone();
+            xp[idx] += eps;
+            let mut xm = x.clone();
+            xm[idx] -= eps;
+            let lp: f64 = {
+                let mut y = vec![0f32; d_out];
+                u.apply_into(&xp, &mut y);
+                y.iter().zip(&g).map(|(a, b)| *a as f64 * *b as f64).sum()
+            };
+            let lm: f64 = {
+                let mut y = vec![0f32; d_out];
+                u.apply_into(&xm, &mut y);
+                y.iter().zip(&g).map(|(a, b)| *a as f64 * *b as f64).sum()
+            };
+            let num = ((lp - lm) / (2.0 * eps as f64)) as f32;
+            assert!(
+                (num - d_x[idx]).abs() < 2e-3,
+                "dx[{idx}]: analytic {} vs numeric {num}",
+                d_x[idx]
+            );
+        }
+    }
+
+    /// A gradient is undefined for a vector that does not fit, and the caller gets `None`.
+    #[test]
+    fn a_gradient_needs_a_vector_that_fits() {
+        let u = Update {
+            name: "blk.0.attn_q".into(),
+            rank: 1,
+            d_in: 2,
+            d_out: 2,
+            scale: 1.0,
+            a: vec![1.0, 0.0],
+            b: vec![1.0, 1.0],
+        };
+        assert!(u.grad(&[1.0, 1.0], &[1.0, 1.0]).is_some());
+        assert!(u.grad(&[1.0, 1.0, 1.0], &[1.0, 1.0]).is_none());
+        assert!(u.grad(&[1.0, 1.0], &[1.0]).is_none());
     }
 }
