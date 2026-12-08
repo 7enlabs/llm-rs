@@ -41,33 +41,11 @@ impl Shards {
 
     /// Parse the index text. Split from `open` so the validation can be tested on its own.
     pub fn parse(dir: &Path, raw: &str) -> io::Result<Shards> {
-        let json = Json::parse(raw)?;
-        let weight_map = json
-            .get("weight_map")
-            .ok_or_else(|| invalid("index has no weight_map"))?;
-        let pairs = match weight_map {
-            Json::Obj(p) => p,
-            _ => return Err(invalid("weight_map is not an object")),
-        };
-        if pairs.is_empty() {
-            return Err(invalid("weight_map is empty"));
-        }
-        let mut map = BTreeMap::new();
-        let mut files: Vec<String> = Vec::new();
-        for (tensor, shard) in pairs {
-            let name = shard
-                .as_str()
-                .ok_or_else(|| invalid(format!("{tensor}: shard is not a string")))?;
-            check_shard_name(tensor, name)?;
-            if !files.iter().any(|f| f == name) {
-                files.push(name.to_string());
-            }
-            map.insert(tensor.clone(), name.to_string());
-        }
+        let (files, weight_map) = parse_index(raw)?;
         Ok(Shards {
             dir: dir.to_path_buf(),
             files,
-            weight_map: map,
+            weight_map,
         })
     }
 
@@ -178,219 +156,34 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-// ---------------------------------------------------------------- JSON
+// ---------------------------------------------------------------- index parsing
 
-/// Just enough JSON for the index: one object, string values, and one nested object.
-#[derive(Debug, Clone)]
-enum Json {
-    Null,
-    Bool,
-    /// A number. Its value is not read, but it has to parse: a real index carries
-    /// `"metadata": {"total_size": 28631568384}`, and a parser that refuses numbers refuses every
-    /// real index. The `()` is deliberate, a field that is stored but never read is dead weight
-    /// clippy flags, and the value is not needed to build a weight map.
-    Num(()),
-    /// An array. Same reasoning as `Num`: real indexes may carry one, and its contents are not part
-    /// of the weight map.
-    Arr,
-    Str(String),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn parse(raw: &str) -> io::Result<Json> {
-        let mut p = Parser {
-            b: raw.as_bytes(),
-            i: 0,
-        };
-        let v = p.value()?;
-        p.ws();
-        if p.i != p.b.len() {
-            return Err(invalid(format!(
-                "{} bytes after the index object",
-                p.b.len() - p.i
-            )));
-        }
-        Ok(v)
+/// Turn the index JSON into the shard map.
+///
+/// The JSON is read by [`crate::json`]; what is left is the part specific to a checkpoint index: the
+/// `weight_map` object, and the rule that a shard name is a plain file name.
+fn parse_index(raw: &str) -> io::Result<(Vec<String>, BTreeMap<String, String>)> {
+    let root = crate::json::Json::parse(raw)?;
+    let map = root
+        .get("weight_map")
+        .and_then(|m| m.as_obj())
+        .ok_or_else(|| invalid("index has no weight_map object"))?;
+    if map.is_empty() {
+        return Err(invalid("weight_map is empty"));
     }
-
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
+    let mut files: Vec<String> = Vec::new();
+    let mut out = BTreeMap::new();
+    for (tensor, shard) in map {
+        let name = shard
+            .as_str()
+            .ok_or_else(|| invalid(format!("{tensor}: shard is not a string")))?;
+        check_shard_name(tensor, name)?;
+        if !files.iter().any(|f| f == name) {
+            files.push(name.to_string());
         }
+        out.insert(tensor.clone(), name.to_string());
     }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-            self.i += 1;
-        }
-    }
-
-    fn eat(&mut self, c: u8) -> io::Result<()> {
-        if self.peek() == Some(c) {
-            self.i += 1;
-            Ok(())
-        } else {
-            Err(invalid(format!(
-                "expected {:?} at byte {}",
-                c as char, self.i
-            )))
-        }
-    }
-
-    fn value(&mut self) -> io::Result<Json> {
-        self.ws();
-        match self.peek() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array().map(|_| Json::Arr),
-            Some(b'"') => Ok(Json::Str(self.string()?)),
-            Some(b't') => self.literal("true", Json::Bool),
-            Some(b'f') => self.literal("false", Json::Bool),
-            Some(b'n') => self.literal("null", Json::Null),
-            Some(_) => self.number().map(|_| Json::Num(())),
-            None => Err(invalid("unexpected end of index")),
-        }
-    }
-
-    fn literal(&mut self, word: &str, v: Json) -> io::Result<Json> {
-        if self.b[self.i..].starts_with(word.as_bytes()) {
-            self.i += word.len();
-            Ok(v)
-        } else {
-            Err(invalid(format!("bad literal at byte {}", self.i)))
-        }
-    }
-
-    fn object(&mut self) -> io::Result<Json> {
-        self.eat(b'{')?;
-        let mut pairs = Vec::new();
-        self.ws();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Json::Obj(pairs));
-        }
-        loop {
-            self.ws();
-            let k = self.string()?;
-            self.ws();
-            self.eat(b':')?;
-            let v = self.value()?;
-            pairs.push((k, v));
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Json::Obj(pairs));
-                }
-                _ => return Err(invalid(format!("expected , or }} at byte {}", self.i))),
-            }
-        }
-    }
-
-    /// Consume an array. Its elements are parsed so a malformed one is still caught, and dropped.
-    fn array(&mut self) -> io::Result<()> {
-        self.eat(b'[')?;
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(());
-        }
-        loop {
-            self.value()?;
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(());
-                }
-                _ => return Err(invalid(format!("expected , or ] at byte {}", self.i))),
-            }
-        }
-    }
-
-    fn string(&mut self) -> io::Result<String> {
-        self.eat(b'"')?;
-        let mut out = String::new();
-        loop {
-            let c = self.peek().ok_or_else(|| invalid("unterminated string"))?;
-            self.i += 1;
-            match c {
-                b'"' => return Ok(out),
-                b'\\' => out.push(self.escape()?),
-                _ => out.push(c as char),
-            }
-        }
-    }
-
-    fn escape(&mut self) -> io::Result<char> {
-        let e = self.peek().ok_or_else(|| invalid("unterminated escape"))?;
-        self.i += 1;
-        Ok(match e {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'b' => '\u{8}',
-            b'f' => '\u{c}',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'u' => {
-                let hex = self
-                    .b
-                    .get(self.i..self.i + 4)
-                    .ok_or_else(|| invalid("short \\u escape"))?;
-                self.i += 4;
-                let s = std::str::from_utf8(hex).map_err(|_| invalid("\\u escape is not hex"))?;
-                let n = u32::from_str_radix(s, 16).map_err(|_| invalid("\\u escape is not hex"))?;
-                if (0xd800..0xdc00).contains(&n) {
-                    return Err(invalid("surrogate pairs are not supported"));
-                }
-                char::from_u32(n).ok_or_else(|| invalid("\\u escape is not a character"))?
-            }
-            other => return Err(invalid(format!("unsupported escape \\{}", other as char))),
-        })
-    }
-
-    /// Consume a number. Lexed as a run of number bytes and checked to be valid utf8; the value is
-    /// not converted, because nothing here reads it.
-    fn number(&mut self) -> io::Result<()> {
-        let start = self.i;
-        while matches!(
-            self.peek(),
-            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-        ) {
-            self.i += 1;
-        }
-        if start == self.i {
-            return Err(invalid(format!("unexpected byte at {start}")));
-        }
-        let s = std::str::from_utf8(&self.b[start..self.i])
-            .map_err(|_| invalid("number is not utf8"))?;
-        s.parse::<f64>()
-            .map_err(|_| invalid(format!("bad number {s:?}")))?;
-        Ok(())
-    }
+    Ok((files, out))
 }
 
 #[cfg(test)]
