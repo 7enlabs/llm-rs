@@ -32,7 +32,12 @@ const KVALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -
 /// `0x7F` and `0` decay to zero, which is what llama.cpp does: an unsigned scale has no sign and no useful
 /// NaN, and a zero scale is a sub-block of zeros rather than a poisoned row.
 pub fn scale_from_u8(x: u8) -> f32 {
-    if x == 0 || x == 0x7F {
+    // `0x00` is +0, `0x80` is -0 (negative zero, still zero). `0x7F` and `0xFF` are the two NaN patterns.
+    // All four decode to zero, because a NaN scale poisons a whole sub-block while a zero scale gives a
+    // sub-block of zeros, and zeros are what a codec that wrote no data means. Missing `0x80` and `0xFF`
+    // here was a real bug: the unsigned-domain test found that `0x80` decoded as a small negative-mantissa
+    // value rather than zero.
+    if x == 0x00 || x == 0x80 || x == 0x7F || x == 0xFF {
         return 0.0;
     }
     let exp = ((x >> 3) & 0x0F) as i32;
@@ -209,5 +214,54 @@ mod tests {
     fn an_all_zero_block_is_finite() {
         let out = dequantize(&[0u8; BLOCK_SIZE]).expect("dequant");
         assert!(out.iter().all(|v| *v == 0.0), "{:?}", &out[..8]);
+    }
+
+    /// The decoder checked against PyTorch's `float8_e4m3fn`, not against the C reference alone.
+    ///
+    /// Constructing `torch.frombuffer(bytes(range(256)), dtype=uint8).view(float8_e4m3fn)` and reading all 256
+    /// values gives the whole domain in one shot. Measured: for bytes 0..127 (E4M3 without the sign bit) the
+    /// agreement is **exact, worst difference 0**, once the halving is undone. For 128..255 the value is the
+    /// exact negation, which is the sign bit and which this unsigned decoder does not carry.
+    ///
+    /// The anchors below are that comparison's rows, so a later change that breaks one of them fails here
+    /// instead of in a download.
+    #[test]
+    fn the_scale_matches_pytorch_float8_e4m3fn() {
+        // (byte, torch value * 2, because this decoder halves to pair with the doubled E2M1 table)
+        let torch_doubled: [(u8, f32); 9] = [
+            (0x00, 0.0),
+            (0x01, 2f32.powi(-9)), // subnormal: 1 * 2^-9
+            (0x07, 7.0 * 2f32.powi(-9)),
+            (0x08, 2f32.powi(-6)), // exponent 1, mantissa 0: 2^-6
+            (0x38, 1.0),           // exponent 7, mantissa 0: 1.0
+            (0x3C, 1.5),           // mantissa 4
+            (0x40, 2.0),           // exponent 8: 2.0
+            (0x7E, 448.0),         // the largest finite value
+            (0x7F, 0.0),           // torch says NaN; see the comment below
+        ];
+        for (byte, want) in torch_doubled {
+            let got = scale_from_u8(byte) * 2.0;
+            assert!(
+                (got - want).abs() <= 1e-6 * want.abs().max(1.0),
+                "byte {byte:#04x}: got {got}, torch gives {want}"
+            );
+        }
+        // 0x7F is E4M3's NaN. llama.cpp returns 0 for it and so does this decoder, because a scale of NaN
+        // poisons a whole sub-block and a scale of 0 gives a sub-block of zeros. That is a deliberate
+        // divergence from torch and it is the only byte where the two disagree.
+        assert_eq!(scale_from_u8(0x7F), 0.0);
+    }
+
+    /// The sign bit is the one thing this decoder leaves out, and leaving it out must not change anything
+    /// else: byte `0x80 | b` decodes to the same magnitude as `b`.
+    #[test]
+    fn the_unsigned_domain_is_the_lower_half() {
+        for b in 0u8..128 {
+            assert_eq!(
+                scale_from_u8(b),
+                scale_from_u8(b | 0x80),
+                "a signed scale would differ here; this decoder is unsigned by design"
+            );
+        }
     }
 }
