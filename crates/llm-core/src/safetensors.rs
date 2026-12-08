@@ -548,8 +548,11 @@ mod tests {
         p
     }
 
+    /// Tests write under `target/`, the way `lora.rs` does. The environment is read in one place in this
+    /// crate (`config.rs`), and CI enforces that with `scripts/check-hotpath.sh`, so `temp_dir()` here
+    /// fails the build rather than reading an env var in a test.
     fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("llmrs-st-{tag}-{}", std::process::id()));
+        let d = std::path::Path::new("target/safetensors-test").join(tag);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
