@@ -45,6 +45,14 @@ pub struct ModelConfig {
     pub tie_word_embeddings: bool,
     /// `torch_dtype` as written, e.g. `bfloat16`. Not enforced anywhere; it is what the bytes should be.
     pub dtype: String,
+    /// `sliding_window`, when the model has one. Mistral 7B v0.1 and v0.2 set 4096, and **every** layer uses
+    /// it, so past that many tokens the attention is not the one the checkpoint was trained with. Zero or
+    /// absent means no window.
+    ///
+    /// This is carried and applied rather than reported, unlike `rope_scaling`: a window that is not applied
+    /// does not make the logits slightly wrong, it makes them wrong for every token after the window fills,
+    /// and it does so with no error and no shape problem.
+    pub sliding_window: usize,
 }
 
 /// The rotary embedding settings, as `config.json` spells them.
@@ -191,6 +199,12 @@ impl ModelConfig {
             .unwrap_or("")
             .to_string();
 
+        // Mistral v0.1/v0.2 write a plain integer. Some later configs use `null`, which `as_u64` refuses, and
+        // an int-as-float is also accepted because a JSON writer that emits `4096.0` means 4096.
+        let sliding_window = match v.get("sliding_window") {
+            Some(x) => x.as_u64().unwrap_or(0) as usize,
+            None => 0,
+        };
         Ok(ModelConfig {
             arch,
             model_type,
@@ -206,6 +220,7 @@ impl ModelConfig {
             rope: Rope { theta, scaling },
             tie_word_embeddings,
             dtype,
+            sliding_window,
         })
     }
 
