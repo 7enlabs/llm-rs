@@ -21,7 +21,14 @@ if [ "$rc" -ge 2 ]; then
 fi
 
 # env::args / args_os read the command line, not the environment, and are allowed.
-hits=$(grep -v "src/config.rs" "$raw" | grep -vE "env::(args|args_os)[^a-z_]" || true)
+#
+# Integration tests are also exempt, for two names only: `current_exe` finds the binary under test and
+# `temp_dir` finds a scratch directory. Neither is engine configuration, and a test cannot learn where its own
+# executable lives through `Config`. The exemption is by exact name and by path, so `env::var` in a test still
+# fails this gate.
+hits=$(grep -v "src/config.rs" "$raw" \
+  | grep -vE "env::(args|args_os)[^a-z_]" \
+  | grep -vE "^crates/[^/]+/tests/.*env::(current_exe|temp_dir)[^a-z_]" || true)
 
 # Aliasing the module defeats the literal grep above.
 alias=$(grep -rn "use std::env as" crates/ --include="*.rs" || true)
