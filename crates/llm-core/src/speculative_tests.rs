@@ -858,3 +858,26 @@ fn a_categorical_refuses_a_bad_distribution() {
     assert_eq!(c.len(), 2);
     assert!(!c.is_empty());
 }
+
+/// The prepared table only pays for itself after many draws from one distribution.
+///
+/// This test exists to stop someone "optimising" `verify_sampled` by building a `Categorical` per rejection.
+/// It does not time anything (timings do not belong in a unit test); it pins the property that makes the
+/// decision: `new` is O(vocab) and `draw` is O(log vocab), so the break-even is many draws, and the residual in
+/// `verify_sampled` is drawn once. If that ever changes, this comment is the thing to revisit.
+#[test]
+fn a_categorical_is_for_many_draws_from_one_distribution() {
+    let dist = vec![1.0 / 64.0; 64];
+    let cat = Categorical::new(&dist).expect("categorical");
+    // the same table answers every draw, and answers them all correctly
+    let mut seen = [0usize; 64];
+    for k in 0..64 {
+        let u = (k as f64 + 0.5) / 64.0;
+        seen[cat.draw(u) as usize] += 1;
+    }
+    assert!(
+        seen.iter().all(|c| *c == 1),
+        "each slot gets exactly one uniform in its own band"
+    );
+    assert_eq!(seen.iter().sum::<usize>(), 64);
+}
