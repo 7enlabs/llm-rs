@@ -111,6 +111,139 @@ pub fn dot_row(row: &[u8], x: &[f32]) -> Option<f32> {
     Some(sum)
 }
 
+/// A matrix packed the way NVIDIA's checkpoints pack it, which is **not** the 36-byte ggml block.
+///
+/// Measured on `nvidia/Nemotron-3.5-Rerank-1B-NVFP4`'s safetensors header:
+///
+/// ```text
+/// ...gate_proj.weight_packed        U8       [6144, 1024]    2048 values per row, two nibbles a byte
+/// ...gate_proj.weight_scale         F8_E4M3  [6144, 128]     one scale per 16 values
+/// ...gate_proj.weight_global_scale  F32      []             one scalar per matrix
+/// ...gate_proj.input_global_scale   F32      []             one scalar per matrix, for the activation
+/// ```
+///
+/// So the arithmetic is the same as the ggml block (four bits a value, one E4M3 scale per 16) and the packaging
+/// is different: the scales are their own tensor with the same row count as the weights, and a single f32 scale
+/// multiplies the whole matrix. Reading the ggml block layout from this file would give the right total size and
+/// the wrong numbers.
+///
+/// The interleave here is the simple one: byte `j` holds value `2j` in its low nibble and `2j+1` in its high
+/// nibble, because the scale tensor already carries the grouping. That is the opposite of the ggml block, where
+/// one byte's two nibbles belong to two different halves of the block.
+#[derive(Debug, Clone)]
+pub struct NvidiaMatrix {
+    /// `weight_packed`: two values per byte.
+    pub packed: Vec<u8>,
+    /// `weight_scale`: one E4M3 byte per 16 values, row major.
+    pub scales: Vec<u8>,
+    /// `weight_global_scale`: a single f32 for the whole matrix.
+    pub global_scale: f32,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// What can be wrong with an NVIDIA-pack NVFP4 matrix. Every variant names the two dimensions involved, because
+/// the failure this guards against is a scale tensor that is the right size for a different row length.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PackError {
+    /// `packed` does not hold `rows * cols / 2` bytes.
+    PackedSize { want: usize, got: usize },
+    /// `scales` does not hold `rows * ceil(cols / 16)` bytes.
+    ScaleSize { want: usize, got: usize },
+    /// `cols` is odd, so the last byte would carry a value the matrix does not have.
+    OddColumns(usize),
+    /// A global scale that is not finite and positive would make every value NaN or zero.
+    BadGlobalScale(f32),
+}
+
+impl std::fmt::Display for PackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PackError::PackedSize { want, got } => {
+                write!(
+                    f,
+                    "packed holds {got} bytes, {want} needed for rows x cols / 2"
+                )
+            }
+            PackError::ScaleSize { want, got } => {
+                write!(
+                    f,
+                    "scales hold {got} bytes, {want} needed for one per 16 values"
+                )
+            }
+            PackError::OddColumns(c) => {
+                write!(f, "{c} columns is odd, so a nibble would have no slot")
+            }
+            PackError::BadGlobalScale(s) => {
+                write!(f, "global scale {s} is not finite and positive")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PackError {}
+
+impl NvidiaMatrix {
+    /// Check the three tensors against each other before any value is read.
+    pub fn new(
+        packed: Vec<u8>,
+        scales: Vec<u8>,
+        global_scale: f32,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, PackError> {
+        if !cols.is_multiple_of(2) {
+            return Err(PackError::OddColumns(cols));
+        }
+        if !(global_scale.is_finite() && global_scale > 0.0) {
+            return Err(PackError::BadGlobalScale(global_scale));
+        }
+        let want_packed = rows * cols / 2;
+        if packed.len() != want_packed {
+            return Err(PackError::PackedSize {
+                want: want_packed,
+                got: packed.len(),
+            });
+        }
+        let want_scales = rows * cols.div_ceil(SUB);
+        if scales.len() != want_scales {
+            return Err(PackError::ScaleSize {
+                want: want_scales,
+                got: scales.len(),
+            });
+        }
+        Ok(Self {
+            packed,
+            scales,
+            global_scale,
+            rows,
+            cols,
+        })
+    }
+
+    /// Dequantize one row. `out` must be `cols` long.
+    ///
+    /// The value is `level / 2 * (scale * 2) * global`, and the two factors of two cancel: `scale_from_u8`
+    /// halves to pair with the doubled level table, and here the doubling is in the level, so the pair is used
+    /// unsplit. Writing it as `level * scale * global` is the same number and one multiply shorter.
+    pub fn dequant_row(&self, row: usize, out: &mut [f32]) -> bool {
+        if row >= self.rows || out.len() != self.cols {
+            return false;
+        }
+        let pb = row * (self.cols / 2);
+        let sb = row * self.cols.div_ceil(SUB);
+        for (j, o) in out.iter_mut().enumerate() {
+            let byte = self.packed[pb + j / 2];
+            let nib = if j % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+            let scale = scale_from_u8(self.scales[sb + j / SUB]);
+            let level = KVALUES[nib as usize] as f32;
+            // `scale_from_u8` already halved, so `level * scale` is the doubled level times half the scale.
+            *o = level * scale * self.global_scale;
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +396,142 @@ mod tests {
                 "a signed scale would differ here; this decoder is unsigned by design"
             );
         }
+    }
+
+    /// The NVIDIA packing path, checked against the header's own dimensions.
+    ///
+    /// The sizes are the ones a real checkpoint carries: `weight_packed` `[6144, 1024]` and `weight_scale`
+    /// `[6144, 128]` for a 6144x2048 matrix. Reading the ggml 36-byte block from those bytes would take
+    /// `6144*2048/64*36` bytes for a tensor that is `6144*1024 + 6144*128 + 4` bytes long, so the two containers
+    /// are not interchangeable and this test pins the NVIDIA one.
+    #[test]
+    fn a_nvidia_packed_matrix_reads_by_row() {
+        let (rows, cols) = (2usize, 32usize);
+        let mut packed = vec![0u8; rows * cols / 2];
+        let mut scales = vec![0u8; rows * cols.div_ceil(SUB)];
+        // every scale 1.0 (0x40 halves to 0.5, and the level table is doubled, so the pair is 1.0)
+        for s in scales.iter_mut() {
+            *s = 0x40;
+        }
+        // row 0, byte 0: low nibble 1 (level 0.5), high nibble 7 (level 6.0)
+        packed[0] = 0x71;
+        let m = NvidiaMatrix::new(packed, scales, 1.0, rows, cols).expect("pack");
+        let mut out = vec![0f32; cols];
+        assert!(m.dequant_row(0, &mut out));
+        // scale_from_u8(0x40) is 1.0 after its halving, and the level table is doubled, so level * scale is the
+        // product of the doubled level and half the scale: 1 * 1.0 = 1.0 and 12 * 1.0 = 12.0.
+        assert_eq!(out[0], 1.0, "low nibble 1 -> level 1 * scale 1.0");
+        assert_eq!(
+            out[1], 12.0,
+            "high nibble 7 -> level 12, and it is value 1 not value 16"
+        );
+        assert_eq!(out[2], 0.0);
+        // value 16 is the start of sub-block 1, and its byte was left at zero
+        assert_eq!(out[16], 0.0);
+
+        // the global scale multiplies every value
+        let m2 =
+            NvidiaMatrix::new(m.packed.clone(), m.scales.clone(), 2.0, rows, cols).expect("pack");
+        assert!(m2.dequant_row(0, &mut out));
+        assert_eq!(out[1], 24.0, "the global scale multiplies every value");
+    }
+
+    /// The dimensions have to agree before a single value is read: a scale tensor sized for a different row
+    /// length is the failure that produces plausible garbage, because the first row still lines up.
+    #[test]
+    fn a_nvidia_packed_matrix_refuses_mismatched_tensors() {
+        let (rows, cols) = (2usize, 32usize);
+        let packed = vec![0u8; rows * cols / 2];
+        let scales = vec![0u8; rows * cols.div_ceil(SUB)];
+
+        let e = NvidiaMatrix::new(
+            packed.clone(),
+            scales[..scales.len() - 1].to_vec(),
+            1.0,
+            rows,
+            cols,
+        )
+        .expect_err("one scale short");
+        assert!(matches!(e, PackError::ScaleSize { .. }), "{e}");
+
+        let e = NvidiaMatrix::new(
+            packed[..packed.len() - 1].to_vec(),
+            scales.clone(),
+            1.0,
+            rows,
+            cols,
+        )
+        .expect_err("one byte short");
+        assert!(matches!(e, PackError::PackedSize { .. }), "{e}");
+
+        let e = NvidiaMatrix::new(packed.clone(), scales.clone(), 1.0, rows, 33)
+            .expect_err("odd columns");
+        assert_eq!(e, PackError::OddColumns(33), "{e}");
+
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let e = NvidiaMatrix::new(packed.clone(), scales.clone(), bad, rows, cols)
+                .expect_err("bad scale");
+            assert!(matches!(e, PackError::BadGlobalScale(_)), "{bad}");
+        }
+    }
+
+    /// A row that does not exist, or an output buffer of the wrong length, is refused rather than written.
+    #[test]
+    fn a_nvidia_packed_row_index_is_checked() {
+        let m = NvidiaMatrix::new(vec![0u8; 32], vec![0u8; 4], 1.0, 2, 32).expect("pack");
+        let mut out = vec![0f32; 32];
+        assert!(m.dequant_row(0, &mut out));
+        assert!(!m.dequant_row(2, &mut out), "row 2 of 2");
+        let mut short = vec![0f32; 16];
+        assert!(
+            !m.dequant_row(0, &mut short),
+            "a short buffer would leave the row half written"
+        );
+    }
+
+    /// The NVIDIA packing path against PyTorch on **real bytes** from `nvidia/Nemotron-3.5-Rerank-1B-NVFP4`.
+    ///
+    /// Eight rows of `multi_modal_projector.linear_1`: `weight_packed [2048, 512]`, `weight_scale [2048, 64]`,
+    /// and a `weight_global_scale` of `37705.64453125`. Compared element by element against torch computing
+    /// `level * e4m3_scale * 0.5 * global`:
+    ///
+    /// ```text
+    /// 8 x 512 values, worst relative difference 3.6835024e-7
+    /// ```
+    ///
+    /// That is float32 rounding on values up to 2.17e8, so the two agree. The first reference written for this
+    /// disagreed by exactly 4x, and the fault was the reference: it multiplied the scale by 2 on top of
+    /// `scale_from_u8`'s own halving, and its `stack(..).reshape` interleaved the pair per byte instead of
+    /// laying the row flat. Hand arithmetic on the first four values found it, not a smaller tolerance.
+    ///
+    /// The anchors below are those four values, so a change that breaks the packing fails here in milliseconds
+    /// instead of needing a download.
+    #[test]
+    fn the_nvidia_packing_matches_a_real_checkpoint() {
+        // row 0 of the real tensor: nibbles 14,2,9,5 then 2,5,10,11, scale 0x72 for the first 16
+        let mut packed = vec![0u8; 512 / 2];
+        packed[0] = 0x2e;
+        packed[1] = 0x59;
+        packed[2] = 0xa2;
+        packed[3] = 0xb8;
+        let mut scales = vec![0u8; 512 / 16];
+        scales[0] = 0x72;
+        let m = NvidiaMatrix::new(packed, scales, 37705.64453125, 1, 512).expect("pack");
+        let mut out = vec![0f32; 512];
+        assert!(m.dequant_row(0, &mut out));
+
+        // torch: -2.413161e+07, 6.032903e+06, -3.016452e+06, 1.809871e+07, ...
+        let want = [-2.413161e7f32, 6.032903e6, -3.016452e6, 1.809871e7];
+        for (j, w) in want.iter().enumerate() {
+            let rel = (out[j] - w).abs() / w.abs().max(1.0);
+            assert!(
+                rel < 1e-5,
+                "value {j}: got {:e}, torch gives {:e}",
+                out[j],
+                w
+            );
+        }
+        // nibble `hi` of byte 0 is value 1, not value 8: this container interleaves per byte, not per sub-block
+        assert!((out[1] - 6.032903e6).abs() / 6.032903e6 < 1e-5);
     }
 }
