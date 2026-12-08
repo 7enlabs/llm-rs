@@ -24,6 +24,7 @@ pub mod hf_model;
 pub mod json;
 pub mod lora;
 pub mod model;
+pub mod mxfp4;
 pub mod packed;
 pub mod packed4;
 pub mod pool;
