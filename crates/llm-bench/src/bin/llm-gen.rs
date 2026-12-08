@@ -146,6 +146,21 @@ fn main() {
         },
         None => 0,
     };
+    // `--draft-source ngram` drafts from an n-gram index of the prompt instead of a layer slice, which costs no
+    // model at all. The published comparison has it beating a trained draft head on code editing, and the
+    // acceptance measured on this engine's own source is 25-59% depending on order.
+    let draft_ngram: bool = args
+        .iter()
+        .position(|a| a == "--draft-source")
+        .and_then(|i| args.get(i + 1))
+        .map(|v| v == "ngram")
+        .unwrap_or(false);
+    let draft_order: usize = args
+        .iter()
+        .position(|a| a == "--draft-order")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
     // `--spec-floor <0..1>`: acceptance below which speculation is turned off. 0 keeps it on forever.
     let spec_floor: f64 = match args.iter().position(|a| a == "--spec-floor") {
         Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0.4),
@@ -265,7 +280,17 @@ fn main() {
     if spec_k > 0 && forced.is_empty() && routing_path.is_none() {
         // Speculative path: the draft is the first `spec_depth` layers of this model, verification is one
         // `prefill` pass over the draft, and the accepted tokens are committed to `out_ids` in order.
-        use llm_core::speculative::{SliceDraft, SpeculationGate};
+        use llm_core::speculative::{NgramDraft, SliceDraft, SpeculationGate};
+        // An n-gram draft needs no model at all: its index is the prompt, plus whatever the run has produced.
+        // The index is built once here and rebuilt never, so a proposal that walks past what was committed at
+        // build time simply stops; `verify` rejects anything wrong and the round continues.
+        let ngram_index = if draft_ngram {
+            let d = NgramDraft::new(&ids, draft_order);
+            eprintln!("draft: n-gram, order {draft_order}, {} keys", d.entries());
+            Some(d)
+        } else {
+            None
+        };
         let draft = match SliceDraft::new(&model, spec_depth) {
             Some(d) => d,
             None => {
@@ -290,7 +315,11 @@ fn main() {
 
         while committed.len() < ids.len() + n_predict {
             // the first proposal comes from the row we already have; later ones from a forward pass
-            let draft_tokens: Vec<u32> = {
+            let draft_tokens: Vec<u32> = if let Some(ix) = ngram_index.as_ref() {
+                // no model, no cache, no priming: one lookup per proposed token
+                let want = (ids.len() + n_predict - committed.len()).min(spec_k);
+                ix.propose(&committed, want)
+            } else {
                 let want = (ids.len() + n_predict - committed.len()).min(spec_k);
                 draft_kv.truncate(committed.len() - 1);
                 let mut look = committed.clone();
@@ -327,6 +356,22 @@ fn main() {
                 let _ = draft.depth();
                 out
             };
+            if draft_tokens.is_empty() {
+                // Nothing to verify: the index has no continuation for this context. Drafting cannot help, so
+                // this round is one greedy token — the same thing the gate does, for the same reason, without
+                // spending three rounds discovering that the index does not cover this text.
+                let last = *committed.last().expect("non-empty");
+                let row = model.forward_pooled(last, committed.len() - 1, &mut kv, pool.as_ref());
+                let t = llm_core::speculative::argmax(&row);
+                committed.push(t);
+                out_ids.push(t);
+                gate.record(0, 0);
+                rounds += 1;
+                if t == tok.eos {
+                    break;
+                }
+                continue;
+            }
             drafted += draft_tokens.len();
             // The verification pass has to score one position per draft token, and `prefill` returns only the
             // last row. So this runs `forward` per draft position on the shared cache, which is the same
