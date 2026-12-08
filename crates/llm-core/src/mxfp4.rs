@@ -123,6 +123,50 @@ fn nearest_level(v: f32) -> u8 {
     best as u8
 }
 
+/// Dot product of one MXFP4 row with an f32 activation, without materialising the row.
+///
+/// The row path in `Mat::Raw` and `Mat::File` dequantizes a row into a `Vec<f32>` and then multiplies. For a
+/// 1408 wide row that is a 5.6 KB allocation per row, once per expert, and the experts are read a few at a
+/// time. This walks the blocks and accumulates, so the only memory it touches is the row's own bytes.
+pub fn dot_row(row: &[u8], x: &[f32]) -> Option<f32> {
+    if !row.len().is_multiple_of(BLOCK_SIZE) {
+        return None;
+    }
+    let nb = row.len() / BLOCK_SIZE;
+    if x.len() < nb * QK {
+        return None;
+    }
+    let mut sum = 0f32;
+    for b in 0..nb {
+        let block = &row[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
+        let d = scale_from_e(block[0]) * 0.5;
+        let xb = &x[b * QK..(b + 1) * QK];
+        // The nibble interleave, applied without writing the values anywhere.
+        for j in 0..QK / 2 {
+            let n = block[1 + j];
+            sum += KVALUES[(n & 0x0F) as usize] as f32 * d * xb[j];
+            sum += KVALUES[(n >> 4) as usize] as f32 * d * xb[j + QK / 2];
+        }
+    }
+    Some(sum)
+}
+
+/// One whole matrix against an activation, row by row through [`dot_row`].
+pub fn gemv_row_major(raw: &[u8], rows: usize, cols: usize, x: &[f32]) -> Option<Vec<f32>> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let row_bytes = cols.div_ceil(QK).checked_mul(BLOCK_SIZE)?;
+    if raw.len() != rows.checked_mul(row_bytes)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        out.push(dot_row(&raw[r * row_bytes..(r + 1) * row_bytes], x)?);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +310,49 @@ mod tests {
         let mut back = [0f32; QK];
         dequant_block(&block, &mut back);
         assert!(back.iter().all(|v| *v == 0.0), "{back:?}");
+    }
+
+    /// The kernel must give the same number as dequantizing the row and multiplying: it exists only to skip
+    /// the intermediate vector, and a fused kernel that disagrees with the slow path is a new model.
+    #[test]
+    fn the_kernel_agrees_with_dequantize_and_multiply() {
+        let vals: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.37).sin() * 4.0).collect();
+        let mut raw = Vec::new();
+        for chunk in vals.chunks(QK) {
+            let mut b = [0u8; BLOCK_SIZE];
+            quant_block(chunk, &mut b);
+            raw.extend_from_slice(&b);
+        }
+        let x: Vec<f32> = (0..96).map(|i| ((i as f32) * 0.11).cos()).collect();
+
+        let deq = dequantize(&raw).expect("dequant");
+        let want: f32 = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
+        let got = dot_row(&raw, &x).expect("dot_row");
+        assert!(
+            (want - got).abs() <= 1e-4 * want.abs().max(1.0),
+            "fused {got} vs slow {want}"
+        );
+
+        let g = gemv_row_major(&raw, 1, 96, &x).expect("gemv");
+        assert_eq!(g.len(), 1);
+        assert!((g[0] - want).abs() <= 1e-4 * want.abs().max(1.0));
+    }
+
+    /// A row that is not a whole number of blocks must be refused: a partial block sums the wrong values.
+    #[test]
+    fn the_kernel_refuses_a_partial_row() {
+        assert!(dot_row(&[0u8; BLOCK_SIZE - 1], &[0f32; 32]).is_none());
+        assert!(
+            dot_row(&[0u8; BLOCK_SIZE], &[0f32; 31]).is_none(),
+            "activation shorter than the row"
+        );
+        assert!(
+            gemv_row_major(&[0u8; BLOCK_SIZE], 1, 33, &[0f32; 64]).is_none(),
+            "33 wide is not whole blocks"
+        );
+        assert!(
+            gemv_row_major(&[0u8; BLOCK_SIZE], 0, 32, &[0f32; 32]).is_none(),
+            "zero rows"
+        );
     }
 }
