@@ -541,10 +541,11 @@ mod tests {
     /// Build a file the way the format says: length, JSON, data.
     fn write_file(dir: &Path, header: &str, data: &[u8]) -> std::path::PathBuf {
         let p = dir.join("model.safetensors");
-        let mut f = File::create(&p).unwrap();
-        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
-        f.write_all(header.as_bytes()).unwrap();
-        f.write_all(data).unwrap();
+        let mut f = File::create(&p).expect("test setup");
+        f.write_all(&(header.len() as u64).to_le_bytes())
+            .expect("test setup");
+        f.write_all(header.as_bytes()).expect("test setup");
+        f.write_all(data).expect("test setup");
         p
     }
 
@@ -553,7 +554,7 @@ mod tests {
     /// fails the build rather than reading an env var in a test.
     fn tmpdir(tag: &str) -> std::path::PathBuf {
         let d = std::path::Path::new("target/safetensors-test").join(tag);
-        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(&d).expect("create the test dir");
         d
     }
 
@@ -589,14 +590,14 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let p = write_file(&d, header, &data);
-        let st = read_header(&p).unwrap();
+        let st = read_header(&p).expect("test setup");
         let t = st.get("w").expect("tensor w");
         assert_eq!(t.dtype, Dtype::F32);
         assert_eq!(t.shape, vec![2, 2]);
         assert_eq!((t.rows(), t.cols()), (2, 2));
         assert_eq!(st.data_offset, 8 + header.len() as u64);
         assert_eq!(
-            read_tensor_f32(&p, &st, t).unwrap(),
+            read_tensor_f32(&p, &st, t).expect("test setup"),
             vec![1.0, 2.0, 3.0, 4.0]
         );
     }
@@ -609,10 +610,10 @@ mod tests {
         let bits = [0x3F80u16, 0x3F00, 0xC000, 0x0000];
         let data: Vec<u8> = bits.iter().flat_map(|v| v.to_le_bytes()).collect();
         let p = write_file(&d, header, &data);
-        let st = read_header(&p).unwrap();
-        let t = st.get("w").unwrap();
+        let st = read_header(&p).expect("test setup");
+        let t = st.get("w").expect("test setup");
         assert_eq!(
-            read_tensor_f32(&p, &st, t).unwrap(),
+            read_tensor_f32(&p, &st, t).expect("test setup"),
             vec![1.0, 0.5, -2.0, 0.0]
         );
     }
@@ -643,13 +644,13 @@ mod tests {
     fn absurd_header_lengths_are_refused() {
         let d = tmpdir("len");
         let p = d.join("a.safetensors");
-        let mut f = File::create(&p).unwrap();
-        f.write_all(&u64::MAX.to_le_bytes()).unwrap();
+        let mut f = File::create(&p).expect("test setup");
+        f.write_all(&u64::MAX.to_le_bytes()).expect("test setup");
         let e = read_header(&p).unwrap_err().to_string();
         assert!(e.contains("outside"), "{e}");
         let p2 = d.join("b.safetensors");
-        let mut f2 = File::create(&p2).unwrap();
-        f2.write_all(&(100u64).to_le_bytes()).unwrap();
+        let mut f2 = File::create(&p2).expect("test setup");
+        f2.write_all(&(100u64).to_le_bytes()).expect("test setup");
         let e2 = read_header(&p2).unwrap_err().to_string();
         assert!(e2.contains("past the 8 byte file"), "{e2}");
     }
@@ -672,7 +673,7 @@ mod tests {
         let d = tmpdir("meta");
         let header = r#"{"__metadata__":{"format":"pt"},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
         let p = write_file(&d, header, &0f32.to_le_bytes());
-        let st = read_header(&p).unwrap();
+        let st = read_header(&p).expect("test setup");
         assert_eq!(st.tensors.len(), 1);
         assert!(st.get("__metadata__").is_none());
         assert!(st.get("w").is_some());
