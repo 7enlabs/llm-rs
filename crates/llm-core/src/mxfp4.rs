@@ -137,9 +137,16 @@ mod tests {
         assert_eq!(scale_from_e(135), 2f32.powi(7));
         // e = 2 is the smallest normal: 2^(2-128) = 2^-126
         assert_eq!(scale_from_e(2), 2f32.powi(-126));
-        // e = 1 and 0 are the denormal patterns llama.cpp keeps for the bottom of the range
-        assert_eq!(scale_from_e(1), 2f32.powi(-127));
-        assert_eq!(scale_from_e(0), 2f32.powi(-128));
+        // e = 1 and 0 are the denormal patterns llama.cpp keeps for the bottom of the range. `powi(-128)`
+        // is not usable as the expectation: it is a subnormal f32, and in a debug build `2f32.powi(-128)`
+        // rounds to zero while the bit pattern is 2.938736e-39. Compare the bits instead, which is what the
+        // function actually produces.
+        assert_eq!(scale_from_e(1).to_bits(), 0x0040_0000);
+        assert_eq!(scale_from_e(0).to_bits(), 0x0020_0000);
+        assert!(
+            scale_from_e(0) > 0.0,
+            "the smallest scale is positive, not zero"
+        );
     }
 
     /// The table is E2M1 doubled: the largest level is 6, the smallest non-zero is 0.5, and there are two
