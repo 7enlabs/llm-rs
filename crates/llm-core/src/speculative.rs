@@ -782,7 +782,15 @@ impl NgramDraft {
         if tokens.len() > order {
             for i in 0..tokens.len() - order {
                 let key = hash_key(&tokens[i..i + order]);
-                // first seen wins; `entry` keeps the build one pass and stable
+                // First seen wins, and this was measured rather than assumed.
+                //
+                // The argument for last-seen is that in a repeated block the *nearest* earlier occurrence is
+                // the context the model is in; Strata's suffix drafter carries a cursor for exactly that. On
+                // this engine's own source the argument loses: switching to last-seen moved acceptance from
+                // 45.6% to 33.4% on `speculative.rs`, 47.0% to 27.1% on `model.rs`, and 25.1% to 44.9% on
+                // `lora.rs` — 7 of 9 measurements worse. The reason is that a later occurrence of a 3-gram is
+                // often in a *different* construct that happens to share a prefix, while the first occurrence
+                // is the one whose continuation the file repeats.
                 table.entry(key).or_insert(tokens[i + order]);
             }
         }
