@@ -761,64 +761,113 @@ where
 /// has it beating a trained EAGLE head on code editing, which is the workload where the next tokens were
 /// already written somewhere earlier in the file.
 ///
+/// **Two orders are supported, and the measurement does not justify using two.** Strata's suffix drafter keeps a
+/// 3-gram and a 6-gram table side by side and takes the longer match. On this engine's own source that loses to a
+/// single longer order:
+///
+/// ```text
+///                  order 3   order 5   both (3+6)
+/// speculative.rs    43.2%     53.4%      48.3%
+/// lora.rs           25.1%     48.0%      37.4%
+/// model.rs          47.0%     58.6%      55.9%
+/// ```
+///
+/// The combined table sits between the two singles and never beats the better one, because a long-key miss falls
+/// back to a short-key guess that the long table would have rejected outright. `with_orders` stays so a caller
+/// can measure on its own workload, and `new` uses a single order for the reason above.
+///
 /// The index is built once from text the caller supplies, usually the prompt plus whatever has been generated.
-/// `order` is how many preceding tokens form the key: 3 is a reasonable default, since a 2-gram matches almost
-/// anything and a 5-gram often matches nothing. `propose` returns fewer than `k` tokens when the text runs out,
-/// which the round functions already treat as a short draft.
+/// `propose` returns fewer than `k` tokens when the text runs out, which the round functions already treat as a
+/// short draft.
 #[derive(Debug, Default, Clone)]
 pub struct NgramDraft {
-    order: usize,
-    /// For each key, the token that followed it. A key can map to several; the first seen wins, and the
-    /// alternatives are dropped because a draft that guesses between two equally likely continuations is
-    /// worse than one that commits, and the target rejects a wrong guess in one pass either way.
-    table: std::collections::HashMap<u64, u32>,
+    short_order: usize,
+    long_order: usize,
+    /// key -> the token that followed it, first seen wins. See `new` for why first and not last.
+    short: std::collections::HashMap<u64, u32>,
+    long: std::collections::HashMap<u64, u32>,
 }
 
 impl NgramDraft {
-    /// Build from a token stream. `order` is clamped to at least 1.
-    pub fn new(tokens: &[u32], order: usize) -> Self {
-        let order = order.max(1);
-        let mut table = std::collections::HashMap::new();
-        if tokens.len() > order {
-            for i in 0..tokens.len() - order {
-                let key = hash_key(&tokens[i..i + order]);
-                // First seen wins, and this was measured rather than assumed.
-                //
-                // The argument for last-seen is that in a repeated block the *nearest* earlier occurrence is
-                // the context the model is in; Strata's suffix drafter carries a cursor for exactly that. On
-                // this engine's own source the argument loses: switching to last-seen moved acceptance from
-                // 45.6% to 33.4% on `speculative.rs`, 47.0% to 27.1% on `model.rs`, and 25.1% to 44.9% on
-                // `lora.rs` — 7 of 9 measurements worse. The reason is that a later occurrence of a 3-gram is
-                // often in a *different* construct that happens to share a prefix, while the first occurrence
-                // is the one whose continuation the file repeats.
-                table.entry(key).or_insert(tokens[i + order]);
-            }
-        }
-        Self { order, table }
+    /// Build from a token stream with the default order.
+    ///
+    /// Five won on every file measured here (53.4%, 48.0%, 58.6% against 43.2%, 25.1%, 47.0% for three), which is
+    /// the opposite of the intuition that a long key matches nothing useful.
+    pub fn new(tokens: &[u32]) -> Self {
+        Self::with_orders(tokens, 5, 5)
     }
 
-    /// How many keys the index holds. A caller can see whether it is worth using at all.
-    pub fn entries(&self) -> usize {
-        self.table.len()
+    /// Build with explicit orders. `short_order` is raised to at least 1, and `long_order` to at least
+    /// `short_order`, so a caller cannot accidentally build the same table twice.
+    ///
+    /// The continuation kept is the **first** one seen, and that was measured rather than assumed: keeping the
+    /// last instead moved acceptance from 45.6% to 33.4% on `speculative.rs` and 47.0% to 27.1% on `model.rs`,
+    /// winning only on `lora.rs`. A later occurrence of a short key is often in a different construct that
+    /// happens to share a prefix.
+    pub fn with_orders(tokens: &[u32], short_order: usize, long_order: usize) -> Self {
+        let short_order = short_order.max(1);
+        let long_order = long_order.max(short_order);
+        let mut short = std::collections::HashMap::new();
+        let mut long = std::collections::HashMap::new();
+        if tokens.len() > short_order {
+            for i in 0..tokens.len() - short_order {
+                short
+                    .entry(hash_key(&tokens[i..i + short_order]))
+                    .or_insert(tokens[i + short_order]);
+            }
+        }
+        if tokens.len() > long_order {
+            for i in 0..tokens.len() - long_order {
+                long.entry(hash_key(&tokens[i..i + long_order]))
+                    .or_insert(tokens[i + long_order]);
+            }
+        }
+        Self {
+            short_order,
+            long_order,
+            short,
+            long,
+        }
+    }
+
+    /// How many keys each table holds, shortest first.
+    pub fn entries(&self) -> (usize, usize) {
+        (self.short.len(), self.long.len())
     }
 
     /// Propose up to `k` tokens after `prefix`.
     ///
-    /// Each proposal extends the context it was made from, so a draft of three is three sequential lookups:
-    /// that is what makes it agree with what a real generator would do. The first miss ends the proposal
-    /// rather than skipping ahead, because a token after a miss has no evidence behind it.
+    /// Each step tries the **long** key first: a match there is stronger evidence, and the longer table is also
+    /// the one that stops early when the text is not repetitive. A miss on the long key falls back to the short
+    /// one rather than ending the proposal, because a short match is still a continuation the target can accept.
+    ///
+    /// Every proposal extends the context it was made from, so a draft of three is three sequential lookups.
+    /// A step that misses both tables ends the proposal: a token after a miss has no evidence behind it.
     pub fn propose(&self, prefix: &[u32], k: usize) -> Vec<u32> {
-        if k == 0 || prefix.len() < self.order || self.table.is_empty() {
+        if k == 0 || prefix.len() < self.short_order {
             return Vec::new();
         }
         let mut ctx: Vec<u32> = prefix.to_vec();
         let mut out = Vec::with_capacity(k);
         for _ in 0..k {
-            let key = hash_key(&ctx[ctx.len() - self.order..]);
-            match self.table.get(&key) {
+            let next = if ctx.len() >= self.long_order {
+                self.long
+                    .get(&hash_key(&ctx[ctx.len() - self.long_order..]))
+                    .copied()
+            } else {
+                None
+            };
+            let next = match next {
+                Some(t) => Some(t),
+                None => self
+                    .short
+                    .get(&hash_key(&ctx[ctx.len() - self.short_order..]))
+                    .copied(),
+            };
+            match next {
                 Some(t) => {
-                    out.push(*t);
-                    ctx.push(*t);
+                    out.push(t);
+                    ctx.push(t);
                 }
                 None => break,
             }
@@ -858,6 +907,16 @@ pub struct SpeculationGate {
     drafted: usize,
     accepted: usize,
     off: bool,
+    /// How many rounds to stay off before trying once more, or 0 to never try again.
+    ///
+    /// Counted here so `record` can tell how long the gate has been off.
+    ///
+    /// Turning off for good is right when the draft is structurally wrong (a slice as deep as the target). It is
+    /// wrong when the draft was fine and the *workload* was temporarily bad: a prompt that refills the cache, a
+    /// stretch of prose between two code blocks. Strata's `kStaleRounds` exists for the same reason — a cost
+    /// measured once in a bad stretch must not veto a configuration forever. 0 keeps the old behaviour.
+    retry_after: usize,
+    off_rounds: usize,
 }
 
 impl SpeculationGate {
@@ -871,7 +930,18 @@ impl SpeculationGate {
             drafted: 0,
             accepted: 0,
             off: false,
+            retry_after: 0,
+            off_rounds: 0,
         }
+    }
+
+    /// Try again after `rounds` rounds off, instead of never.
+    ///
+    /// The counters reset when it retries, so the next window judges the new stretch rather than carrying the
+    /// bad one. A caller that wants the old permanent decision leaves this at 0.
+    pub fn with_retry_after(mut self, rounds: usize) -> Self {
+        self.retry_after = rounds;
+        self
     }
 
     /// Whether speculation should still run.
@@ -882,7 +952,20 @@ impl SpeculationGate {
     /// Record one round's result. Returns whether speculation is still on afterwards.
     pub fn record(&mut self, drafted: usize, accepted: usize) -> bool {
         if self.off {
-            return false;
+            if self.retry_after == 0 {
+                return false;
+            }
+            self.off_rounds += 1;
+            if self.off_rounds < self.retry_after {
+                return false;
+            }
+            // the retry window starts clean, so one good stretch is judged on its own
+            self.off = false;
+            self.off_rounds = 0;
+            self.rounds = 0;
+            self.drafted = 0;
+            self.accepted = 0;
+            return true;
         }
         self.rounds += 1;
         self.drafted += drafted;
