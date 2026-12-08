@@ -1009,6 +1009,14 @@ fn attn_one(
 /// Eight per instruction with F16C. The hardware rounds to nearest even; the scalar fallback below
 /// rounds ties away from zero, so the two differ by one ulp on an exact tie and nowhere else,
 /// which is about one value in eight thousand.
+/// Load an f16 row back to f32, the inverse of []. Public because a caller caching keys
+/// outside the model, or measuring one cache precision against another, needs it.
+pub fn load_f16_row(dst: &mut [f32], src: &[u16]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = f16_to_f32_scalar(*s);
+    }
+}
+
 pub fn store_f16(dst: &mut [u16], src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
