@@ -22,7 +22,13 @@ use std::process::Command;
 /// The weights are deterministic pseudo-noise from a fixed seed, and `amp` controls how much structure they have.
 /// A target that always predicts the same token would make every draft look perfect, so the layer count and the
 /// amplitude are set to produce a model whose greedy continuation is not constant — the test asserts that.
-fn write_gguf(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
+pub fn write_gguf(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
+    write_gguf_gqa(dir, n_layer, seed, 1)
+}
+
+/// The same writer with the K/V head count chosen, so a test can build a multi-head file the training stack accepts
+/// as well as the grouped-query one it refuses.
+pub fn write_gguf_gqa(dir: &Path, n_layer: usize, seed: u32, n_head_kv: usize) -> PathBuf {
     let (n_embd, n_head, head_dim, n_ffn, vocab) = (256usize, 4usize, 64usize, 512usize, 256usize);
 
     fn noise(rows: usize, cols: usize, mut st: u32, amp: f32) -> Vec<f32> {
@@ -58,8 +64,8 @@ fn write_gguf(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
         let p = |n: &str| format!("blk.{i}.{n}");
         push(p("attn_norm.weight"), 1, n_embd, s, 0.05);
         push(p("attn_q.weight"), n_head * head_dim, n_embd, s + 1, 0.9);
-        push(p("attn_k.weight"), head_dim, n_embd, s + 2, 0.9);
-        push(p("attn_v.weight"), head_dim, n_embd, s + 3, 0.9);
+        push(p("attn_k.weight"), n_head_kv * head_dim, n_embd, s + 2, 0.9);
+        push(p("attn_v.weight"), n_head_kv * head_dim, n_embd, s + 3, 0.9);
         push(
             p("attn_output.weight"),
             n_embd,
@@ -134,7 +140,7 @@ fn write_gguf(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
         u("llama.embedding_length", n_embd as u32),
         u("llama.feed_forward_length", n_ffn as u32),
         u("llama.attention.head_count", n_head as u32),
-        u("llama.attention.head_count_kv", 1),
+        u("llama.attention.head_count_kv", n_head_kv as u32),
         f("llama.attention.layer_norm_rms_epsilon", 1e-6),
         f("llama.rope.freq_base", 10000.0),
         u("llama.context_length", 256),
