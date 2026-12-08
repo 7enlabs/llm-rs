@@ -188,6 +188,10 @@ pub enum Mat {
         rows: usize,
         cols: usize,
     },
+    /// NVFP4 packed the way NVIDIA's checkpoints pack it: nibbles and scales in separate tensors, plus one f32
+    /// scale for the whole matrix. Not the same container as the ggml 36-byte block, which is why it is its own
+    /// variant instead of a `Raw` kind string.
+    Nvfp4(crate::nvfp4::NvidiaMatrix),
     /// Any other block type: kept as raw bytes and dequantized per row.
     /// Correct for every type ggml defines, just slower than a native kernel.
     Raw {
@@ -213,6 +217,7 @@ impl Mat {
             Mat::Q6K(p) => p.ql.len() + p.qh.len() + p.sc.len() * 4,
             Mat::Q5K(p) => p.bytes(),
             Mat::F32 { data, .. } => data.len() * 4,
+            Mat::Nvfp4(m) => m.rows * m.cols.div_ceil(2),
             Mat::Raw { raw, .. } => raw.len(),
             Mat::File(f) => f.rows * f.row_bytes,
         }
@@ -427,6 +432,7 @@ impl Mat {
             Mat::Q6KV2(_) => "Q6KV2",
             Mat::Q6K(_) => "Q6K",
             Mat::Q5K(_) => "Q5K",
+            Mat::Nvfp4(_) => "NVFP4",
             Mat::F32 { .. } => "F32",
             Mat::Raw { .. } => "Raw",
             Mat::File(f) => {
@@ -459,6 +465,7 @@ impl Mat {
             Mat::Q5K(p) => p.rows,
             Mat::F32 { rows, .. } => *rows,
             Mat::Raw { rows, .. } => *rows,
+            Mat::Nvfp4(m) => m.rows,
             Mat::File(f) => f.rows,
         }
     }
@@ -474,6 +481,7 @@ impl Mat {
             Mat::Q5K(p) => p.cols,
             Mat::F32 { cols, .. } => *cols,
             Mat::Raw { cols, .. } => *cols,
+            Mat::Nvfp4(m) => m.cols,
             Mat::File(f) => f.cols,
         }
     }
@@ -487,6 +495,14 @@ impl Mat {
             Mat::Q6KV2(p) => crate::q6k_v2::gemv(p, act.wide()),
             Mat::Q6K(p) => gemv_q6k(p, act),
             Mat::Q5K(p) => crate::q5k::gemv(p, act.wide()),
+            Mat::Nvfp4(m) => {
+                let x = crate::quant::dequantize(act);
+                let mut out = vec![0f32; m.rows];
+                for (r, o) in out.iter_mut().enumerate() {
+                    *o = m.dot_row(r, &x).unwrap_or(0.0);
+                }
+                out
+            }
             Mat::F32 { data, rows, cols } => {
                 let x = crate::quant::dequantize(act);
                 let mut out = vec![0f32; *rows];
@@ -621,6 +637,11 @@ impl Mat {
     /// Dequantize a single row to f32. Only the embedding table needs this.
     pub fn row(&self, r: usize) -> Vec<f32> {
         match self {
+            Mat::Nvfp4(m) => {
+                let mut out = vec![0f32; m.cols];
+                m.dequant_row(r, &mut out);
+                out
+            }
             Mat::File(f) => f.row(r),
             Mat::Q5K(p) => {
                 let bpr = p.cols / 256;
