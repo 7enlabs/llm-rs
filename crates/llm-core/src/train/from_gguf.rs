@@ -211,3 +211,139 @@ mod tests {
         assert_eq!(again.flatten(), flat);
     }
 }
+
+/// Write a trained model back as an f32 gguf that the inference engine can load.
+///
+/// This is the missing half of issue #99 step 4: without it, `llm-train --eval` reads the file on disk and measures
+/// the base model, so a "before and after" compares two different models. With it, the two numbers describe the
+/// same weights.
+///
+/// The metadata is **copied from the source file**, because a checkpoint carries its tokenizer, its rope base and
+/// its architecture name there, and a training loop does not produce any of those. Only the tensors are replaced,
+/// and only with f32: the file is larger than the quantised original by design.
+///
+/// `nn.` layers are written, where `nn` is the number of layers the model holds. A model truncated with
+/// `max_layers` produces a file with that many layers, which is not the same model as the original; the caller
+/// asked for a smaller one.
+pub fn save(m: &Model<Layer>, source: &str, out: &str) -> Result<u64, String> {
+    let g = Gguf::open(source).map_err(|e| format!("open {source}: {e}"))?;
+    let a = arch(&g);
+    let p = |s: &str| format!("{a}.{s}");
+
+    // copy every metadata pair, then override the ones a truncation or a reshape would make wrong
+    let mut metadata: Vec<(String, Value)> = Vec::new();
+    for (k, v) in &g.kv {
+        metadata.push((k.clone(), v.clone()));
+    }
+    let set = |metadata: &mut Vec<(String, Value)>, key: &str, v: Value| match metadata
+        .iter_mut()
+        .find(|(k, _)| k == key)
+    {
+        Some(slot) => slot.1 = v,
+        None => metadata.push((key.to_string(), v)),
+    };
+    set(
+        &mut metadata,
+        &p("block_count"),
+        Value::U(m.layers.len() as u64),
+    );
+    set(&mut metadata, &p("embedding_length"), Value::U(m.d as u64));
+    if let Some(first) = m.layers.first() {
+        set(
+            &mut metadata,
+            &p("feed_forward_length"),
+            Value::U(first.d_hid as u64),
+        );
+        set(
+            &mut metadata,
+            &p("attention.head_count"),
+            Value::U(first.attn.n_head as u64),
+        );
+        set(
+            &mut metadata,
+            &p("attention.head_count_kv"),
+            Value::U(first.attn.n_head_kv as u64),
+        );
+    }
+
+    // tensor list, in the order the engine reads them
+    let d = m.d;
+    let vocab = m.vocab;
+    let mut named: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    named.push((
+        "token_embd.weight".into(),
+        vec![d as u64, vocab as u64],
+        m.embed.clone(),
+    ));
+    // 1-D, not `(d, 1)`: the reader sends a rank-2 tensor to the matrix map and only a rank-1 tensor to the vector
+    // map the norms are read from. Writing `(d, 1)` produced a file that opened and then failed with
+    // "no tensor output_norm.weight", which is what the save-then-eval test caught.
+    named.push((
+        "output_norm.weight".into(),
+        vec![d as u64],
+        m.norm_f.clone(),
+    ));
+    named.push((
+        "output.weight".into(),
+        vec![d as u64, vocab as u64],
+        m.head.clone(),
+    ));
+    for (il, layer) in m.layers.iter().enumerate() {
+        let b = |s: &str| format!("blk.{il}.{s}");
+        let hd = layer.attn.head_dim();
+        named.push((b("attn_norm.weight"), vec![d as u64], layer.norm1.clone()));
+        named.push((b("ffn_norm.weight"), vec![d as u64], layer.norm2.clone()));
+        named.push((
+            b("attn_q.weight"),
+            vec![d as u64, d as u64],
+            layer.attn.wq.clone(),
+        ));
+        let kvw = layer.attn.n_head_kv * hd;
+        named.push((
+            b("attn_k.weight"),
+            vec![d as u64, kvw as u64],
+            layer.attn.wk.clone(),
+        ));
+        named.push((
+            b("attn_v.weight"),
+            vec![d as u64, kvw as u64],
+            layer.attn.wv.clone(),
+        ));
+        named.push((
+            b("attn_output.weight"),
+            vec![d as u64, d as u64],
+            layer.attn.wo.clone(),
+        ));
+        // the training layer holds one expert, which is the dense FFN
+        let e = &layer.experts[0];
+        let hid = layer.d_hid;
+        named.push((
+            b("ffn_gate.weight"),
+            vec![d as u64, hid as u64],
+            e.gate.clone(),
+        ));
+        named.push((b("ffn_up.weight"), vec![d as u64, hid as u64], e.up.clone()));
+        named.push((
+            b("ffn_down.weight"),
+            vec![hid as u64, d as u64],
+            e.down.clone(),
+        ));
+    }
+
+    let tensors: Vec<crate::gguf_write::Tensor> = named
+        .iter()
+        .map(|(name, dims, data)| crate::gguf_write::Tensor { name, dims, data })
+        .collect();
+    let meta_refs: Vec<(&str, Value)> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    crate::gguf_write::write(
+        out,
+        &crate::gguf_write::File_ {
+            metadata: &meta_refs,
+            tensors: &tensors,
+        },
+    )
+    .map_err(|e| format!("write {out}: {e}"))
+}
