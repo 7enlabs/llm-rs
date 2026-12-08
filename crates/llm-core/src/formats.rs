@@ -304,6 +304,8 @@ pub fn block_size(kind: &str) -> Option<usize> {
         "Q5_K" => Q5_K_SIZE,
         "Q6_K" => Q6_K_SIZE,
         "Q8_K" => Q8_K_SIZE,
+        // 17 bytes: one unsigned exponent scale plus 16 packed nibbles. See `crate::mxfp4`.
+        "MXFP4" => crate::mxfp4::BLOCK_SIZE,
         _ => return None,
     })
 }
@@ -345,6 +347,7 @@ pub fn decodable(kind: &str) -> bool {
 /// Dequantize a whole buffer of the given type.
 pub fn dequant_by_name(kind: &str, data: &[u8]) -> Option<Vec<f32>> {
     match kind {
+        "MXFP4" => crate::mxfp4::dequantize(data),
         "F32" => {
             let mut out = Vec::with_capacity(data.len() / 4);
             for c in data.as_chunks::<4>().0 {
