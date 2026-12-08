@@ -820,3 +820,41 @@ fn a_model_without_layers_refuses_to_be_a_slice_draft() {
     );
     assert!(SliceDraft::new(&empty, 0).is_none());
 }
+
+/// The prepared distribution must draw exactly what the linear scan draws.
+///
+/// Compared over a grid of uniforms on three distributions: uniform, skewed, and one with a zero in the middle.
+/// A binary search that returned the index **at** the boundary instead of the one after it would shift every
+/// draw by one slot and still look like a working sampler.
+#[test]
+fn a_categorical_draws_what_the_linear_one_does() {
+    let cases: [&[f64]; 4] = [
+        &[0.25, 0.25, 0.25, 0.25],
+        &[0.7, 0.2, 0.05, 0.05],
+        &[0.0, 0.5, 0.0, 0.5],
+        &[1.0],
+    ];
+    for dist in cases {
+        let cat = Categorical::new(dist).expect("categorical");
+        assert_eq!(cat.len(), dist.len());
+        for k in 0..2000 {
+            let u = (k as f64 + 0.5) / 2000.0;
+            let a = draw(dist, u).expect("linear");
+            let b = cat.draw(u);
+            assert_eq!(a, b, "dist {dist:?} at u {u}");
+        }
+    }
+}
+
+/// A distribution that is not a distribution is refused before it is used.
+#[test]
+fn a_categorical_refuses_a_bad_distribution() {
+    assert!(Categorical::new(&[]).is_err(), "empty");
+    assert!(Categorical::new(&[0.0, 0.0]).is_err(), "no mass");
+    assert!(Categorical::new(&[-0.1, 1.1]).is_err(), "negative");
+    assert!(Categorical::new(&[f64::NAN, 1.0]).is_err(), "NaN");
+    // and it is a real distribution after normalising
+    let c = Categorical::new(&[0.5, 0.5]).expect("categorical");
+    assert_eq!(c.len(), 2);
+    assert!(!c.is_empty());
+}
