@@ -45,7 +45,7 @@ pub fn supported_arch(arch: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub n_layer: usize,
     pub n_head: usize,
@@ -66,6 +66,10 @@ pub struct Config {
     /// Mistral 7B v0.1 and v0.2 set 4096 on every layer; a model built from a checkpoint with this field set
     /// and not applied attends further back than it was trained to, and nothing about the shapes says so.
     pub sliding_window: usize,
+    /// Per layer: does this layer use the window? Empty means every layer does, which is the v0.1/v0.2 and
+    /// tiny-checkpoint case. A model that alternates says which layers where, because the parity rule is not
+    /// the field's meaning: `MinistralConfig` fills `layer_types` uniformly when a window is set.
+    pub windowed: Vec<bool>,
 }
 
 /// The parts of a Phi-2 block that the Llama block does not have: a bias on every normalisation
@@ -1932,6 +1936,9 @@ impl Model {
                 Some(Value::U(v)) => *v as usize,
                 _ => 0,
             },
+            // A gguf has no `layer_types` list; Gemma's alternation lives in its own block. A file that wants
+            // per-layer windows through this path has to say so elsewhere, and none does today.
+            windowed: Vec::new(),
         };
 
         if arch == "deepseek2" {
