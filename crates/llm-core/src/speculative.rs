@@ -328,6 +328,59 @@ impl<'a> SliceDraft<'a> {
         self.n_layer
     }
 
+    /// Draft `k` tokens **and their logits**, which is what a sampled round needs.
+    ///
+    /// `propose` returns only the tokens, so it cannot feed [`verify_sampled`]: acceptance is `min(1, q/p)` and
+    /// the draft's probability of the token it proposed is not recoverable from the token. This returns one row
+    /// per drafted token, in the same order, from the same passes: a second method that re-ran the model would
+    /// double the draft cost and could disagree with the tokens by a rounding.
+    pub fn propose_with_logits(
+        &self,
+        prefix: &[u32],
+        k: usize,
+        cache: &mut crate::model::KvCache,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), Mismatch> {
+        if self.n_layer == 0 {
+            return Err(Mismatch {
+                why: "a draft of zero layers would copy the embedding lookup".into(),
+            });
+        }
+        if prefix.is_empty() {
+            return Err(Mismatch {
+                why: "the prefix is empty, so there is nothing to draft from".into(),
+            });
+        }
+        if k == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let pos0 = cache.len;
+        if prefix.len() != pos0 + 1 {
+            return Err(Mismatch {
+                why: format!(
+                    "the cache holds {pos0} positions and the prefix is {}; a draft expects every prefix token \
+                     except the last",
+                    prefix.len()
+                ),
+            });
+        }
+        let mut tokens = Vec::with_capacity(k);
+        let mut logits = Vec::with_capacity(k);
+        let mut pos = pos0;
+        let mut next = prefix[pos];
+        loop {
+            let lg = self.model.forward_layers(next, pos, self.n_layer, cache);
+            let token = argmax(&lg);
+            pos += 1;
+            tokens.push(token);
+            logits.push(lg);
+            if tokens.len() == k {
+                break;
+            }
+            next = token;
+        }
+        Ok((tokens, logits))
+    }
+
     /// Draft `k` tokens from a prefix, Greedily, in one pass over the prefix.
     ///
     /// The cache is scratch space the caller owns; it is truncated to the start of the prefix on entry so a

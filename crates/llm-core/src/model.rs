@@ -562,7 +562,9 @@ impl Mat {
                         continue;
                     }
                     if fused {
-                        *o = crate::mxfp4::dot_row(&buf, &x).unwrap_or(0.0);
+                        // the vector path falls back to the scalar one when the host has no AVX-512, so this is
+                        // safe on any x86_64 and on any other target
+                        *o = crate::mxfp4::dot_row_simd(&buf, &x).unwrap_or(0.0);
                         continue;
                     }
                     let w = crate::formats::dequant_by_name(&f.kind, &buf)
@@ -593,7 +595,7 @@ impl Mat {
                 if kind == "MXFP4" {
                     for r in 0..*rows {
                         let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
-                        out[r] = crate::mxfp4::dot_row(bytes, &x).unwrap_or(0.0);
+                        out[r] = crate::mxfp4::dot_row_simd(bytes, &x).unwrap_or(0.0);
                     }
                     return out;
                 }
