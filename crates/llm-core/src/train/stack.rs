@@ -208,6 +208,7 @@ mod stack_tests {
                     attn: AttnBlock {
                         d,
                         n_head,
+                        n_head_kv: n_head,
                         wq: vals(d * d, 510 + l as u64, -0.5, 0.5),
                         wk: vals(d * d, 520 + l as u64, -0.5, 0.5),
                         wv: vals(d * d, 530 + l as u64, -0.5, 0.5),

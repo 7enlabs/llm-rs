@@ -77,19 +77,16 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
     let n_head_kv = u_or(&g, &p("attention.head_count_kv"), n_head);
     // `AttnBlock` in the training stack is multi-head: one K and one V head per query head. A grouped-query file
     // stores a narrower K/V and shares it, which that struct cannot express. Replicating the shared head would
-    // compile and run and be wrong for training: the copies would each get a share of the gradient and drift apart,
-    // which is not what the base model does. So this refuses rather than approximates.
-    if n_head_kv != n_head {
-        return Err(format!(
-            "head_count_kv is {n_head_kv} but head_count is {n_head}: grouped-query attention needs a training \
-             layer with a separate kv head count, which train::Layer does not have yet (issue #99 step 3)"
-        ));
-    }
     let d_hid = u_or(&g, &p("feed_forward_length"), 4 * d);
     let eps = f_or(&g, &p("attention.layer_norm_rms_epsilon"), 1e-6);
     let rope_base = f_or(&g, &p("rope.freq_base"), 10_000.0);
     if !d.is_multiple_of(n_head) {
         return Err(format!("embedding {d} is not divisible by {n_head} heads"));
+    }
+    if n_head_kv == 0 || !n_head.is_multiple_of(n_head_kv) {
+        return Err(format!(
+            "head_count {n_head} is not a multiple of head_count_kv {n_head_kv}"
+        ));
     }
     let vocab =
         g.kv.get("tokenizer.ggml.tokens")
@@ -126,8 +123,10 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
         let norm1 = dense(&g, path, &b("attn_norm.weight"), 1, d)?;
         let norm2 = dense(&g, path, &b("ffn_norm.weight"), 1, d)?;
         let wq = dense(&g, path, &b("attn_q.weight"), d, d)?;
-        let wk = dense(&g, path, &b("attn_k.weight"), d, d)?;
-        let wv = dense(&g, path, &b("attn_v.weight"), d, d)?;
+        // A grouped file stores one K and one V head per `n_head_kv`, not per query head.
+        let kvw = n_head_kv * (d / n_head);
+        let wk = dense(&g, path, &b("attn_k.weight"), kvw, d)?;
+        let wv = dense(&g, path, &b("attn_v.weight"), kvw, d)?;
         let wo = dense(&g, path, &b("attn_output.weight"), d, d)?;
         // `ffn_gate`/`ffn_up`/`ffn_down` are llama's SwiGLU names; the training `Layer` holds one expert with the
         // gate and up sides, and a one-row router, so the mixture arithmetic reduces to the dense case.
@@ -141,6 +140,7 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
             attn: AttnBlock {
                 d,
                 n_head,
+                n_head_kv,
                 wq,
                 wk,
                 wv,
