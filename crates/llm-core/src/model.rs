@@ -537,8 +537,16 @@ impl Mat {
                     return out;
                 }
                 let mut buf = Vec::new();
+                // MXFP4 gets the fused row kernel here too. This is the path a mixture actually uses: the experts
+                // are read from the file one row at a time, so the per-row allocation the kernel avoids is paid
+                // once per row per expert rather than once per matrix.
+                let fused = f.kind == "MXFP4";
                 for (r, o) in out.iter_mut().enumerate() {
                     if f.read_row(r, &mut buf).is_err() {
+                        continue;
+                    }
+                    if fused {
+                        *o = crate::mxfp4::dot_row(&buf, &x).unwrap_or(0.0);
                         continue;
                     }
                     let w = crate::formats::dequant_by_name(&f.kind, &buf)
