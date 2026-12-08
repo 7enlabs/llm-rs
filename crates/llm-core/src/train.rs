@@ -576,6 +576,6 @@ pub use lora_freeze::{
     step_lora_grads, Adapter, LoraConfig, Target,
 };
 mod runner;
-pub use from_gguf::load as load_for_training;
+pub use from_gguf::{load as load_for_training, save as save_for_training};
 pub use runner::{run, RunReport, TrainConfig};
 pub use stack::{Model, ModelCache, ModelGrads};
