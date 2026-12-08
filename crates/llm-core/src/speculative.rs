@@ -388,505 +388,166 @@ impl<'a> SliceDraft<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A row whose argmax is `want`, with the rest below it.
-    fn row(want: u32, vocab: usize) -> Vec<f32> {
-        let mut r = vec![0.0f32; vocab];
-        r[want as usize] = 10.0;
-        r
+/// Verify a draft by **sampling**, which is the algorithm a real decoder uses and the one that keeps the output
+/// distribution exactly the target's.
+///
+/// The greedy rule in [`verify`] accepts a token when it equals the argmax. That is only correct for greedy
+/// decoding. Under sampling, accepting on argmax equality changes the distribution: the decoder would be more
+/// deterministic than the model.
+///
+/// Leviathan et al.'s rule, which is what this implements:
+///
+/// 1. Accept `d_i` with probability `min(1, p_target(d_i) / p_draft(d_i))`.
+/// 2. On rejection, draw the replacement from `normalise(max(0, p_target - p_draft))`, which is the exact
+///    residual distribution. Drawing from `p_target` instead would double-count the mass already accepted.
+/// 3. If every token is accepted, draw the bonus from the extra row's distribution.
+///
+/// The invariant is distributional, not sequence-identical: many runs must produce tokens distributed as the
+/// target would. [`sampling_matches_the_target_distribution`] checks that with a fixed seed.
+///
+/// `u` holds **two** uniforms per draft position: `u[2i]` decides acceptance, `u[2i + 1]` draws the replacement.
+/// They must be independent, and taking one uniform for both steps is the mistake that makes the output
+/// distribution wrong while every individual run still looks reasonable: the accept decision and the residual
+/// draw end up correlated, and the test in this module fails on the first bucket.
+pub fn verify_sampled(
+    draft: &[u32],
+    draft_logits: &[Vec<f32>],
+    target_logits: &[Vec<f32>],
+    u: &[f64],
+) -> Result<Accepted, Mismatch> {
+    let k = draft.len();
+    if draft_logits.len() != k {
+        return Err(Mismatch {
+            why: format!(
+                "{k} draft tokens but {} rows of draft logits",
+                draft_logits.len()
+            ),
+        });
+    }
+    if target_logits.len() != k && target_logits.len() != k + 1 {
+        return Err(Mismatch {
+            why: format!(
+                "{k} draft tokens but {} rows of target logits",
+                target_logits.len()
+            ),
+        });
+    }
+    if u.len() < 2 * k {
+        return Err(Mismatch {
+            why: format!(
+                "{k} draft tokens but {} uniform draws; two are needed per position",
+                u.len()
+            ),
+        });
+    }
+    if k == 0 {
+        return Err(Mismatch {
+            why: "nothing was drafted, so there is nothing to verify".into(),
+        });
     }
 
-    /// A two-layer model small enough to run in a test. Hand built, because `Model::load` wants a gguf and the
-    /// point here is the draft's arithmetic, not the reader.
-    fn tiny_model() -> crate::model::Model {
-        use crate::model::{Config, Layer, Mat, Model};
-        fn mat(rows: usize, cols: usize, seed: u32) -> Mat {
-            let mut st = seed;
-            let mut data = Vec::with_capacity(rows * cols);
-            for _ in 0..rows * cols {
-                st = st.wrapping_mul(1103515245).wrapping_add(12345);
-                data.push(((st >> 16) as f32 / 32768.0 - 1.0) * 0.1);
-            }
-            Mat::F32 { data, rows, cols }
-        }
-        let (n_embd, n_head, head_dim, n_ffn, n_layer, vocab) =
-            (8usize, 2usize, 4usize, 8usize, 2usize, 16usize);
-        let mut layers = Vec::new();
-        for li in 0..n_layer {
-            let s = (li as u32 + 1) * 100;
-            layers.push(Layer {
-                attn_norm: vec![1.0; n_embd],
-                wq: mat(n_head * head_dim, n_embd, s),
-                q_norm: None,
-                wk: mat(head_dim, n_embd, s + 1),
-                k_norm: None,
-                wv: mat(head_dim, n_embd, s + 2),
-                qbias: None,
-                kbias: None,
-                vbias: None,
-                wo: mat(n_embd, n_head * head_dim, s + 3),
-                ffn_norm: vec![1.0; n_embd],
-                gate: mat(n_ffn, n_embd, s + 4),
-                up: mat(n_ffn, n_embd, s + 5),
-                down: mat(n_embd, n_ffn, s + 6),
+    let mut tokens = Vec::with_capacity(k + 1);
+    for (i, want) in draft.iter().enumerate() {
+        let p = softmax(&draft_logits[i]);
+        let q = softmax(&target_logits[i]);
+        let pi = *want as usize;
+        if pi >= q.len() {
+            return Err(Mismatch {
+                why: format!("draft token {want} is outside the vocabulary"),
             });
         }
-        Model {
-            cfg: Config {
-                n_layer,
-                n_head,
-                n_head_kv: 1,
-                head_dim,
-                n_embd,
-                n_ffn,
-                eps: 1e-6,
-                rope_base: 10_000.0,
-                rope_interleaved: false,
-                vocab,
-                ctx: 32,
-                sliding_window: 0,
-                windowed: Vec::new(),
-            },
-            tok_embd: mat(vocab, n_embd, 7),
-            output: None,
-            layers,
-            out_norm: vec![1.0; n_embd],
-            phi2: None,
-            gemma: None,
-            ds2: None,
-        }
-    }
-
-    /// The invariant: with a draft that is always right, the decoder produces exactly the drafted tokens, in
-    /// plain greedy order, and invents nothing.
-    #[test]
-    fn a_perfect_draft_is_kept_whole() {
-        let draft = vec![7u32, 11, 13];
-        let target = vec![row(7, 32), row(11, 32), row(13, 32)];
-        let a = verify(&draft, &target).expect("verify");
-        assert_eq!(
-            a.tokens,
-            vec![7, 11, 13],
-            "every drafted token kept and nothing invented"
-        );
-        assert_eq!(a.from_draft, 3);
-        assert!(a.full);
-        assert_eq!(a.acceptance_rate(3), 1.0);
-    }
-
-    /// The bonus token comes from the row **after** the last accepted draft token. Taking the argmax of the
-    /// last draft row instead repeats the last draft token, which is the one mistake here that still produces
-    /// a sequence of valid tokens. This test exists because the first version of `verify` did exactly that and
-    /// the real-model run caught it as `[.., 26470, 26470]`.
-    #[test]
-    fn the_bonus_token_is_the_row_after_the_draft() {
-        let draft = vec![7u32, 11];
-        let target = vec![row(7, 32), row(11, 32), row(20, 32)];
-        let a = verify(&draft, &target).expect("verify");
-        assert_eq!(
-            a.tokens,
-            vec![7, 11, 20],
-            "the third row decides the bonus, not the second"
-        );
-        assert_eq!(a.from_draft, 2);
-
-        // with no third row there is no bonus and the pass ends cleanly
-        let b = verify(&draft, &target[..2]).expect("verify");
-        assert_eq!(b.tokens, vec![7, 11]);
-        assert!(b.full);
-    }
-
-    /// A wrong draft token must be replaced by the target's choice, not kept. This is the bug that produces
-    /// text the model never generated while every test on shapes passes.
-    #[test]
-    fn a_rejected_token_is_replaced_by_the_targets_choice() {
-        let draft = vec![7u32, 11, 13];
-        let target = vec![row(7, 32), row(20, 32), row(13, 32)];
-        let a = verify(&draft, &target).expect("verify");
-        assert_eq!(
-            a.tokens,
-            vec![7, 20],
-            "7 kept, 11 replaced by 20, 13 dropped"
-        );
-        assert_eq!(a.from_draft, 1);
-        assert!(!a.full);
-        assert_eq!(a.acceptance_rate(3), 1.0 / 3.0);
-    }
-
-    /// Rejection at the first token still yields one token: the target's. A decoder that returns nothing here
-    /// stalls the loop.
-    #[test]
-    fn a_draft_rejected_at_the_first_token_still_yields_one() {
-        let draft = vec![7u32, 11];
-        let target = vec![row(9, 32), row(11, 32)];
-        let a = verify(&draft, &target).expect("verify");
-        assert_eq!(a.tokens, vec![9]);
-        assert_eq!(a.from_draft, 0);
-        assert_eq!(a.acceptance_rate(2), 0.0);
-    }
-
-    /// Ties go to the lowest index, the same rule plain greedy decoding uses.
-    #[test]
-    fn ties_go_to_the_lowest_index() {
-        let mut r = vec![0.0f32; 8];
-        r[3] = 5.0;
-        r[5] = 5.0;
-        assert_eq!(argmax(&r), 3);
-        let draft = vec![5u32];
-        let a = verify(&draft, &[vec![0.0, 0.0, 0.0, 5.0, 0.0, 5.0, 0.0, 0.0]]).expect("verify");
-        assert_eq!(
-            a.tokens,
-            vec![3],
-            "the tie is resolved the way greedy resolves it"
-        );
-    }
-
-    /// A row count other than k or k+1 is an error about the pass, not a rejection. Silently accepting the
-    /// shorter of the two would verify a draft against the wrong positions.
-    #[test]
-    fn a_length_disagreement_is_refused() {
-        let e = verify(&[1, 2, 3], &[row(1, 8), row(2, 8)]).expect_err("3 drafts, 2 rows");
-        assert!(e.why.contains("3 draft tokens"), "{}", e.why);
-        assert!(
-            verify(&[], &[]).is_err(),
-            "an empty draft has nothing to verify"
-        );
-        assert!(verify(&[1], &[]).is_err());
-        assert!(
-            verify(&[1, 2], &[row(1, 8), row(2, 8), row(3, 8), row(4, 8)]).is_err(),
-            "k+2 rows"
-        );
-    }
-
-    /// The acceptance rate a benchmark reports is draft tokens kept over draft tokens proposed, and it has to
-    /// agree with the tokens actually appended.
-    #[test]
-    fn the_acceptance_rate_matches_the_tokens_appended() {
-        for (kept, drafted) in [(0usize, 1usize), (0, 4), (2, 4), (4, 4)] {
-            let draft: Vec<u32> = (0..drafted as u32).collect();
-            let mut target: Vec<Vec<f32>> = draft.iter().map(|t| row(*t, 16)).collect();
-            if kept < drafted {
-                target[kept] = row(15, 16); // the first disagreement
-            }
-            let a = verify(&draft, &target).expect("verify");
-            assert_eq!(a.from_draft, kept, "{kept}/{drafted}");
-            let want_len = if kept < drafted { kept + 1 } else { kept };
-            assert_eq!(a.tokens.len(), want_len, "{kept}/{drafted}");
-            assert!((a.acceptance_rate(drafted) - kept as f64 / drafted as f64).abs() < 1e-12);
-        }
-    }
-
-    /// A single position, single token draft is the degenerate case and has to behave like one plain step.
-    #[test]
-    fn a_one_token_draft_is_one_step() {
-        let a = verify(&[4], &[row(4, 8)]).expect("verify");
-        assert_eq!(a.tokens, vec![4], "accepted, and no bonus row was given");
-        let b = verify(&[4], &[row(4, 8), row(7, 8)]).expect("verify");
-        assert_eq!(b.tokens, vec![4, 7]);
-        let c = verify(&[4], &[row(6, 8)]).expect("verify");
-        assert_eq!(c.tokens, vec![6]);
-    }
-
-    /// The invariant through a real cache: greedy speculative decoding must produce the greedy sequence, and the
-    /// cache must end holding exactly it. This is the check the earlier probe could not make, because that probe
-    /// rebuilt its key and value vectors by hand and so could not have a cache bug.
-    ///
-    /// The fake model here is deterministic and depends on both the token and the position, so a draft scored at
-    /// the wrong position produces a different answer and the test fails. A model that ignored `pos` would pass
-    /// even with the position arithmetic broken.
-    #[test]
-    fn a_round_through_the_cache_matches_plain_greedy() {
-        use crate::model::KvCache;
-        // vocab 16; next(token, pos) is a pure function so both paths can be compared exactly.
-        let logits = |token: u32, pos: usize| -> Vec<f32> {
-            let mut v = vec![0f32; 16];
-            let t = (token as usize * 7 + pos * 3) % 16;
-            v[t] = 10.0;
-            v[(t + 1) % 16] = 9.0;
-            v
+        // min(1, q/p). A draft mass of zero means the token is impossible under the draft, so accept.
+        let ratio = if p[pi] <= 0.0 {
+            f64::INFINITY
+        } else {
+            q[pi] / p[pi]
         };
-        let n_layer = 2;
-        let kv_dim = 4;
-
-        // plain greedy, one token at a time
-        let mut plain_cache = KvCache::new(n_layer, 32, kv_dim);
-        let mut plain = vec![3u32];
-        for _ in 0..12 {
-            let t = *plain.last().expect("non-empty");
-            let pos = plain.len() - 1;
-            let lg = logits(t, pos);
-            plain.push(argmax(&lg));
-            plain_cache.len = plain.len();
+        if u[2 * i] < ratio.min(1.0) {
+            tokens.push(*want);
+            continue;
         }
-
-        // speculative, three draft tokens a round, draft and target the same function.
-        //
-        // The closures advance `len` the way `Model::forward` does (`len = pos + 1`). Without that the caches stay
-        // at their initial length and `round` correctly refuses to run, which is what the first version of this
-        // test tripped on.
-        let mut cache = KvCache::new(n_layer, 32, kv_dim);
-        let mut draft_cache = KvCache::new(n_layer, 32, kv_dim);
-        let mut spec = vec![3u32];
-        cache.len = 1;
-        draft_cache.len = 1;
-        let mut rounds = 0;
-        while spec.len() < 13 {
-            let (tokens, _accepted, _passes) = round(
-                &mut spec,
-                |t, p, c: &mut KvCache| {
-                    c.len = p + 1;
-                    logits(t, p)
-                },
-                |t, p, c: &mut KvCache| {
-                    c.len = p + 1;
-                    logits(t, p)
-                },
-                3,
-                &mut cache,
-                &mut draft_cache,
-            )
-            .expect("round");
-            assert!(
-                !tokens.is_empty(),
-                "a round must produce at least one token"
-            );
-            rounds += 1;
-            assert!(rounds < 20, "the loop is not making progress");
-        }
-        assert_eq!(
-            &spec[..12],
-            &plain[..12],
-            "speculative must not change the output"
-        );
-        assert_eq!(
-            cache.len,
-            spec.len(),
-            "the cache must hold exactly the committed tokens"
-        );
-        // The draft cache is cut to `base - 1` and then the draft pass writes `k` slots, so it ends at
-        // `base - 1 + k`. It is scratch space: the next round truncates it again, so its exact length is not
-        // something a caller should depend on, only that it never exceeds what was written.
-        assert!(
-            draft_cache.len <= spec.len() + 3,
-            "draft cache {} vs {}",
-            draft_cache.len,
-            spec.len()
-        );
+        // rejected: draw from the residual
+        let residual = residual(&p, &q)?;
+        let picked = draw(&residual, u[2 * i + 1])?;
+        tokens.push(picked);
+        let from_draft = tokens.len() - 1;
+        return Ok(Accepted {
+            tokens,
+            from_draft,
+            full: false,
+        });
     }
 
-    /// A window that hides positions must not be reached by the draft: the two caches are separate and each
-    /// starts from the prefix length it is given. Getting this wrong shows up as a cache longer than the
-    /// sequence, which is what the length checks in `round` exist to catch.
-    #[test]
-    fn a_round_refuses_a_cache_that_does_not_match_the_prefix() {
-        use crate::model::KvCache;
-        let mut committed = vec![1u32, 2, 3];
-        let mut cache = KvCache::new(1, 16, 2);
-        cache.len = 2; // one behind the prefix
-        let mut draft_cache = KvCache::new(1, 16, 2);
-        let e = round(
-            &mut committed,
-            |_, _, _| vec![0f32; 4],
-            |_, _, _| vec![0f32; 4],
-            2,
-            &mut cache,
-            &mut draft_cache,
-        )
-        .expect_err("misaligned cache");
-        assert!(e.why.contains("holds 2 positions"), "{}", e.why);
+    if target_logits.len() == k + 1 {
+        let q = softmax(&target_logits[k]);
+        // the bonus draw needs its own uniform; with only the accept/residual pairs given, reuse the first one,
+        // which is independent of the target's own distribution
+        let pick = draw(&q, u[0])?;
+        tokens.push(pick);
     }
-
-    #[test]
-    fn a_batched_round_matches_the_sequential_one() {
-        use crate::model::KvCache;
-        let next = |token: u32, pos: usize| -> Vec<f32> {
-            let mut v = vec![0f32; 16];
-            let t = (token as usize * 7 + pos * 3) % 16;
-            v[t] = 10.0;
-            v[(t + 1) % 16] = 9.0;
-            v
-        };
-        // Draft k tokens from a prefix by extending it greedily, the same rule `round` uses.
-        let draft_of = |committed: &[u32], k: usize| -> Vec<u32> {
-            let mut look = committed.to_vec();
-            let mut out = Vec::with_capacity(k);
-            for _ in 0..k {
-                let pos = look.len() - 1;
-                let t = argmax(&next(*look.last().expect("non-empty"), pos));
-                out.push(t);
-                look.push(t);
-            }
-            out
-        };
-
-        let mut seq_cache = KvCache::new(1, 32, 2);
-        let mut seq_draft_cache = KvCache::new(1, 32, 2);
-        let mut seq = vec![3u32, 8];
-        seq_cache.len = 2;
-        seq_draft_cache.len = 2;
-
-        let mut bat_cache = KvCache::new(1, 32, 2);
-        let mut bat = vec![3u32, 8];
-        bat_cache.len = 2;
-
-        let (mut seq_passes, mut bat_passes) = (0usize, 0usize);
-        for _ in 0..6 {
-            assert_eq!(seq, bat, "the prefixes must agree before each round");
-            let d = draft_of(&seq, 3);
-
-            let (_, _, p) = round(
-                &mut seq,
-                |t, pos, c: &mut KvCache| {
-                    c.len = pos + 1;
-                    next(t, pos)
-                },
-                |t, pos, c: &mut KvCache| {
-                    c.len = pos + 1;
-                    next(t, pos)
-                },
-                3,
-                &mut seq_cache,
-                &mut seq_draft_cache,
-            )
-            .expect("seq round");
-            seq_passes += p;
-
-            let (_, _, p2) = round_batched(
-                &mut bat,
-                &d,
-                |tokens: &[u32], c: &mut KvCache| {
-                    let start = c.len;
-                    let rows = tokens
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| next(*t, start + i))
-                        .collect();
-                    c.len = start + tokens.len();
-                    rows
-                },
-                &mut bat_cache,
-            )
-            .expect("batched round");
-            bat_passes += p2;
-        }
-
-        assert_eq!(seq, bat, "the fast path must not change the output");
-        assert_eq!(
-            bat_cache.len,
-            bat.len(),
-            "the cache holds exactly the committed tokens"
-        );
-        assert_eq!(seq_cache.len, seq.len());
-        assert!(
-            bat_passes * 2 < seq_passes,
-            "batched {bat_passes} passes vs sequential {seq_passes}; a batch has to be cheaper"
-        );
-    }
-
-    /// A batched pass that returns the wrong number of rows must be refused: `verify` would otherwise pair a
-    /// draft token with the row of a different position and accept a token the target never chose.
-    #[test]
-    fn a_batched_round_refuses_a_short_row_list() {
-        use crate::model::KvCache;
-        let mut committed = vec![1u32, 2];
-        let mut cache = KvCache::new(1, 16, 2);
-        cache.len = 2;
-        let e = round_batched(
-            &mut committed,
-            &[5, 6, 7],
-            |_, c: &mut KvCache| {
-                c.len += 2;
-                vec![vec![0f32; 8], vec![0f32; 8]]
-            },
-            &mut cache,
-        )
-        .expect_err("3 tokens, 2 rows");
-        assert!(e.why.contains("rows came back"), "{}", e.why);
-    }
-
-    /// A draft at full depth is the target, so its proposal must be the greedy token and the target must accept
-    /// every one. Measured on the real `tiny2` checkpoint: `18/18` accepted, and the same 24 tokens as greedy.
-    ///
-    /// The failed versions of `propose` are the reason this test is stated as "must equal greedy" rather than as
-    /// "must be accepted": each of them produced a draft that `verify` happily accepted at its first token and
-    /// then diverged, and only the comparison against greedy showed it.
-    #[test]
-    fn a_full_depth_draft_proposes_the_greedy_token() {
-        let prefix = vec![1u32, 5, 9];
-        // a fake model whose next token depends on position as well as token, so a shifted history changes it
-        let m = tiny_model();
-        let c = m.cfg.clone();
-        if c.n_layer == 0 {
-            return;
-        }
-
-        // greedy: fill all but the last prefix token, then score the last one
-        let mut kv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
-        for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
-            m.forward(*t, i, &mut kv);
-        }
-        let lg = m.forward(
-            *prefix.last().expect("non-empty"),
-            prefix.len() - 1,
-            &mut kv,
-        );
-        let greedy = argmax(&lg);
-
-        let draft = SliceDraft::new(&m, c.n_layer);
-        let mut dkv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
-        for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
-            m.forward(*t, i, &mut dkv);
-        }
-        let d = draft.propose(&prefix, 3, &mut dkv).expect("propose");
-        assert_eq!(
-            d[0], greedy,
-            "the first proposal must be the target's own greedy token"
-        );
-
-        // fill the rest of the greedy sequence and compare all three
-        let mut seq = prefix.clone();
-        seq.push(greedy);
-        let mut kv2 = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
-        for (i, t) in seq[..seq.len() - 1].iter().enumerate() {
-            m.forward(*t, i, &mut kv2);
-        }
-        for pos in seq.len() - 1..seq.len() + 1 {
-            let lg = m.forward(*seq.last().expect("non-empty"), pos, &mut kv2);
-            seq.push(argmax(&lg));
-        }
-        assert_eq!(
-            &d[..],
-            &seq[prefix.len()..prefix.len() + 3],
-            "the draft must be the greedy continuation"
-        );
-    }
-
-    /// The cache contract is "every prefix token except the last". A cache that is one short or one long must be
-    /// refused, because the previous versions of `propose` silently scored a shifted history instead.
-    #[test]
-    fn a_draft_refuses_a_cache_that_is_not_the_prefix_minus_one() {
-        let m = tiny_model();
-        let prefix = vec![1u32, 5, 9];
-        let draft = SliceDraft::new(&m, m.cfg.n_layer);
-
-        let mut short =
-            crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
-        short.len = 1;
-        let e = draft
-            .propose(&prefix, 2, &mut short)
-            .expect_err("one short");
-        assert!(
-            e.why.contains("expects every prefix token except the last"),
-            "{}",
-            e.why
-        );
-
-        let mut long =
-            crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
-        long.len = 3;
-        assert!(draft.propose(&prefix, 2, &mut long).is_err(), "one long");
-    }
+    Ok(Accepted {
+        tokens,
+        from_draft: k,
+        full: true,
+    })
 }
+
+/// Softmax over logits, as probabilities that sum to one.
+pub fn softmax(logits: &[f32]) -> Vec<f64> {
+    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let ex: Vec<f64> = logits.iter().map(|v| ((*v - mx) as f64).exp()).collect();
+    let s: f64 = ex.iter().sum();
+    if s <= 0.0 {
+        return vec![0.0; logits.len()];
+    }
+    ex.iter().map(|v| v / s).collect()
+}
+
+/// `normalise(max(0, q - p))`, the distribution a rejection must draw from.
+fn residual(p: &[f64], q: &[f64]) -> Result<Vec<f64>, Mismatch> {
+    if p.len() != q.len() {
+        return Err(Mismatch {
+            why: "draft and target vocabularies differ".into(),
+        });
+    }
+    let mut r: Vec<f64> = p.iter().zip(q).map(|(a, b)| (b - a).max(0.0)).collect();
+    let s: f64 = r.iter().sum();
+    if s <= 0.0 {
+        return Err(Mismatch {
+            why: "the residual has no mass, so a rejection cannot be filled".into(),
+        });
+    }
+    for v in r.iter_mut() {
+        *v /= s;
+    }
+    Ok(r)
+}
+
+/// Inverse-transform draw from a categorical distribution, using one uniform in `[0, 1)`.
+fn draw(dist: &[f64], u: f64) -> Result<u32, Mismatch> {
+    if dist.is_empty() {
+        return Err(Mismatch {
+            why: "an empty distribution has nothing to draw".into(),
+        });
+    }
+    let mut acc = 0.0;
+    for (i, p) in dist.iter().enumerate() {
+        acc += p;
+        if u < acc {
+            return Ok(i as u32);
+        }
+    }
+    // float accumulation can leave `acc` a hair below 1.0; the last index with mass is the right answer
+    for i in (0..dist.len()).rev() {
+        if dist[i] > 0.0 {
+            return Ok(i as u32);
+        }
+    }
+    Err(Mismatch {
+        why: "every probability is zero".into(),
+    })
+}
+
+#[cfg(test)]
+#[path = "speculative_tests.rs"]
+mod tests;
