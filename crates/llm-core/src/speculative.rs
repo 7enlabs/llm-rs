@@ -130,6 +130,100 @@ impl fmt::Display for Mismatch {
 
 impl std::error::Error for Mismatch {}
 
+/// Drive one speculative round against a real cache, and leave the cache holding exactly the committed prefix.
+///
+/// This is the part that has to be right for the speedup to exist and usually the part that is wrong: the
+/// draft tokens are written into the cache while being scored, and the ones that the target rejects have to
+/// come back out. `KvCache::truncate` sets the length and nothing else, so truncating to the accepted prefix is
+/// enough to drop them.
+///
+/// The draft model is passed as a closure rather than a `Model`, because a draft is usually a smaller model or
+/// a smaller number of layers of the same one, and this function only needs "given the token just committed and
+/// a position, what comes next". `target_step` has the same shape for the target.
+///
+/// Returns the tokens to append, the acceptance count for the round, and the number of target passes spent:
+/// one per draft token plus one for the bonus, which is the whole accounting a speedup claim needs.
+pub fn round<D, T>(
+    committed: &mut Vec<u32>,
+    draft: D,
+    target: T,
+    k: usize,
+    cache: &mut crate::model::KvCache,
+    draft_cache: &mut crate::model::KvCache,
+) -> Result<(Vec<u32>, usize, usize), Mismatch>
+where
+    D: Fn(u32, usize, &mut crate::model::KvCache) -> Vec<f32>,
+    T: Fn(u32, usize, &mut crate::model::KvCache) -> Vec<f32>,
+{
+    if k == 0 {
+        return Err(Mismatch {
+            why: "a round of zero draft tokens is a plain decode".into(),
+        });
+    }
+    let base = committed.len();
+    if cache.len != base {
+        return Err(Mismatch {
+            why: format!(
+                "the cache holds {} positions but the prefix is {base}",
+                cache.len
+            ),
+        });
+    }
+
+    // Draft: score the last committed token, take its argmax, then keep going on the draft's own output.
+    draft_cache.truncate(base.saturating_sub(1));
+    let mut last = *committed.last().ok_or_else(|| Mismatch {
+        why: "the prefix is empty, so there is no token to start the draft from".into(),
+    })?;
+    let mut drafted = Vec::with_capacity(k);
+    for step in 0..k {
+        let pos = base - 1 + step;
+        let lg = draft(last, pos, draft_cache);
+        let t = argmax(&lg);
+        drafted.push(t);
+        last = t;
+    }
+
+    // Target: score the prefix token and then each draft token, keeping one row per position plus the bonus.
+    let mut rows = Vec::with_capacity(k + 1);
+    let mut last = *committed.last().expect("checked above");
+    // k + 1 rows: the prefix token, then each draft token. The last row is the bonus when everything is kept.
+    for (i, next) in drafted
+        .iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .enumerate()
+    {
+        let pos = base - 1 + i;
+        let lg = target(last, pos, cache);
+        rows.push(lg);
+        if let Some(t) = next {
+            last = *t;
+        }
+    }
+    let a = verify(&drafted, &rows)?;
+
+    // The cache must end holding exactly the tokens that are now committed.
+    //
+    // The target pass scored positions `base - 1 ..= base - 1 + k`, so `forward` left `len = base + k`. The new
+    // prefix is `base + tokens.len()`, and `tokens.len()` is at most `k + 1` (every draft kept plus the bonus)
+    // and at least 1 (rejected at the first). Truncating only ever shrinks here, which `KvCache::truncate`
+    // enforces anyway, so the path that keeps the whole draft plus the bonus leaves the cache one short: that
+    // bonus token was never scored, so its slot is written by the next round. Advancing the length by hand is
+    // what makes "the cache holds exactly the prefix" true in that case.
+    for t in &a.tokens {
+        committed.push(*t);
+    }
+    let want = committed.len();
+    if want > cache.len {
+        // The bonus token was not part of the pass; reserve its slot so the next round sees a coherent length.
+        cache.len = want.min(cache.ctx);
+    } else {
+        cache.truncate(want);
+    }
+    Ok((a.tokens.clone(), a.from_draft, drafted.len() + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +363,114 @@ mod tests {
         assert_eq!(b.tokens, vec![4, 7]);
         let c = verify(&[4], &[row(6, 8)]).expect("verify");
         assert_eq!(c.tokens, vec![6]);
+    }
+
+    /// The invariant through a real cache: greedy speculative decoding must produce the greedy sequence, and the
+    /// cache must end holding exactly it. This is the check the earlier probe could not make, because that probe
+    /// rebuilt its key and value vectors by hand and so could not have a cache bug.
+    ///
+    /// The fake model here is deterministic and depends on both the token and the position, so a draft scored at
+    /// the wrong position produces a different answer and the test fails. A model that ignored `pos` would pass
+    /// even with the position arithmetic broken.
+    #[test]
+    fn a_round_through_the_cache_matches_plain_greedy() {
+        use crate::model::KvCache;
+        // vocab 16; next(token, pos) is a pure function so both paths can be compared exactly.
+        let logits = |token: u32, pos: usize| -> Vec<f32> {
+            let mut v = vec![0f32; 16];
+            let t = (token as usize * 7 + pos * 3) % 16;
+            v[t] = 10.0;
+            v[(t + 1) % 16] = 9.0;
+            v
+        };
+        let n_layer = 2;
+        let kv_dim = 4;
+
+        // plain greedy, one token at a time
+        let mut plain_cache = KvCache::new(n_layer, 32, kv_dim);
+        let mut plain = vec![3u32];
+        for _ in 0..12 {
+            let t = *plain.last().expect("non-empty");
+            let pos = plain.len() - 1;
+            let lg = logits(t, pos);
+            plain.push(argmax(&lg));
+            plain_cache.len = plain.len();
+        }
+
+        // speculative, three draft tokens a round, draft and target the same function.
+        //
+        // The closures advance `len` the way `Model::forward` does (`len = pos + 1`). Without that the caches stay
+        // at their initial length and `round` correctly refuses to run, which is what the first version of this
+        // test tripped on.
+        let mut cache = KvCache::new(n_layer, 32, kv_dim);
+        let mut draft_cache = KvCache::new(n_layer, 32, kv_dim);
+        let mut spec = vec![3u32];
+        cache.len = 1;
+        draft_cache.len = 1;
+        let mut rounds = 0;
+        while spec.len() < 13 {
+            let (tokens, _accepted, _passes) = round(
+                &mut spec,
+                |t, p, c: &mut KvCache| {
+                    c.len = p + 1;
+                    logits(t, p)
+                },
+                |t, p, c: &mut KvCache| {
+                    c.len = p + 1;
+                    logits(t, p)
+                },
+                3,
+                &mut cache,
+                &mut draft_cache,
+            )
+            .expect("round");
+            assert!(
+                !tokens.is_empty(),
+                "a round must produce at least one token"
+            );
+            rounds += 1;
+            assert!(rounds < 20, "the loop is not making progress");
+        }
+        assert_eq!(
+            &spec[..12],
+            &plain[..12],
+            "speculative must not change the output"
+        );
+        assert_eq!(
+            cache.len,
+            spec.len(),
+            "the cache must hold exactly the committed tokens"
+        );
+        // The draft cache is cut to `base - 1` and then the draft pass writes `k` slots, so it ends at
+        // `base - 1 + k`. It is scratch space: the next round truncates it again, so its exact length is not
+        // something a caller should depend on, only that it never exceeds what was written.
+        assert!(
+            draft_cache.len <= spec.len() + 3,
+            "draft cache {} vs {}",
+            draft_cache.len,
+            spec.len()
+        );
+    }
+
+    /// A window that hides positions must not be reached by the draft: the two caches are separate and each
+    /// starts from the prefix length it is given. Getting this wrong shows up as a cache longer than the
+    /// sequence, which is what the length checks in `round` exist to catch.
+    #[test]
+    fn a_round_refuses_a_cache_that_does_not_match_the_prefix() {
+        use crate::model::KvCache;
+        let mut committed = vec![1u32, 2, 3];
+        let mut cache = KvCache::new(1, 16, 2);
+        cache.len = 2; // one behind the prefix
+        let mut draft_cache = KvCache::new(1, 16, 2);
+        let e = round(
+            &mut committed,
+            |_, _, _| vec![0f32; 4],
+            |_, _, _| vec![0f32; 4],
+            2,
+            &mut cache,
+            &mut draft_cache,
+        )
+        .expect_err("misaligned cache");
+        assert!(e.why.contains("holds 2 positions"), "{}", e.why);
     }
 }
