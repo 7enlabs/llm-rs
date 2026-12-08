@@ -146,6 +146,11 @@ fn main() {
         },
         None => 0,
     };
+    // `--spec-floor <0..1>`: acceptance below which speculation is turned off. 0 keeps it on forever.
+    let spec_floor: f64 = match args.iter().position(|a| a == "--spec-floor") {
+        Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0.4),
+        None => 0.4,
+    };
     let spec_depth: usize = match args.iter().position(|a| a == "--draft-layers") {
         Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0),
         None => (cfg.n_layer / 2).max(1),
@@ -217,7 +222,7 @@ fn main() {
         Some(w) => model.prefill_i8(w, &ids[start..], &mut kv, batch.max(1)),
         None => model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch),
     };
-    let logits = match ran {
+    let mut logits = match ran {
         Ok(v) => v,
         Err(e) => {
             // A prompt the engine cannot take is a user error, not a crash: say what is wrong
@@ -260,7 +265,7 @@ fn main() {
     if spec_k > 0 && forced.is_empty() && routing_path.is_none() {
         // Speculative path: the draft is the first `spec_depth` layers of this model, verification is one
         // `prefill` pass over the draft, and the accepted tokens are committed to `out_ids` in order.
-        use llm_core::speculative::SliceDraft;
+        use llm_core::speculative::{SliceDraft, SpeculationGate};
         let draft = match SliceDraft::new(&model, spec_depth) {
             Some(d) => d,
             None => {
@@ -276,6 +281,11 @@ fn main() {
         let mut draft_kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
         let mut committed: Vec<u32> = ids.clone();
         let (mut accepted, mut drafted, mut rounds) = (0usize, 0usize, 0usize);
+        // The gate watches acceptance and gives up when the draft stops paying. Measured on this box, a draft
+        // the same size as the target ran 812 tok/s against 2112 for greedy, so a run that keeps drafting past
+        // a collapsed acceptance is spending what it hoped to save. `--spec-floor 0` never turns it off.
+        let mut gate = SpeculationGate::new(spec_floor, 3);
+        let mut fell_back = false;
         // `kv` holds every prompt position; the draft scores the last one itself
 
         while committed.len() < ids.len() + n_predict {
@@ -351,14 +361,32 @@ fn main() {
             kv.truncate(committed.len());
             accepted += a.from_draft;
             rounds += 1;
+            if !gate.record(draft_tokens.len(), a.from_draft) {
+                fell_back = true;
+                break;
+            }
             let _ = start;
             if committed.last().copied() == Some(tok.eos) {
                 break;
             }
         }
+        if fell_back {
+            // the gate closed before the budget was spent, so finish the run the plain way on the same cache
+            while out_ids.len() < n_predict && committed.len() < ids.len() + n_predict {
+                let last = *committed.last().expect("non-empty");
+                let row = model.forward_pooled(last, committed.len() - 1, &mut kv, pool.as_ref());
+                let t = llm_core::speculative::argmax(&row);
+                committed.push(t);
+                out_ids.push(t);
+                if t == tok.eos {
+                    break;
+                }
+            }
+        }
         eprintln!(
-            "speculative: {rounds} rounds, {accepted}/{drafted} draft tokens accepted = {:.2}, depth {spec_depth}",
-            accepted as f64 / drafted.max(1) as f64
+            "speculative: {rounds} rounds, {accepted}/{drafted} draft tokens accepted = {:.2}, depth {spec_depth}{}",
+            accepted as f64 / drafted.max(1) as f64,
+            if fell_back { ", gate turned speculation off" } else { "" }
         );
     } else {
         for step in 0..n_predict {
@@ -384,7 +412,11 @@ fn main() {
             // `--routing <file>` writes every routing decision of the run, which is what
             // `expert_cache::simulate` needs: a hit rate for a cache that was never asked to hold anything is
             // not a measurement.
-            if routing_path.is_some() {
+            // The step's logits have to be *kept*: without this assignment the loop decodes every position
+            // from the prompt's last row and emits the same token forever. Measured: greedy produced
+            // `20,20,20,20` on a four-layer model whose real continuation was `20,42,183,145`, and the
+            // speculative path — which does keep its rows — was blamed for the mismatch.
+            logits = if routing_path.is_some() {
                 let (l, mut log) = model.forward_routing(next, pos, &mut kv, pool.as_ref());
                 routing_log.append(&mut log);
                 l
