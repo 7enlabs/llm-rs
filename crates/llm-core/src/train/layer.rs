@@ -273,6 +273,7 @@ mod layer_tests {
                 wv: vals(d * d, 402, -0.5, 0.5),
                 wo: vals(d * d, 403, -0.5, 0.5),
                 rope_base: 10_000.0,
+                lora: None,
             },
             norm1: vals(d, 404, 1.0, 1.6),
             norm2: vals(d, 405, 1.0, 1.6),

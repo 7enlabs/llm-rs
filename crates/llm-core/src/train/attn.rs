@@ -248,6 +248,7 @@ mod attention_tests {
             wv: wv.clone(),
             wo: wo.clone(),
             rope_base: 10_000.0,
+            lora: None,
         };
 
         let group = n_head / n_head_kv;
@@ -267,6 +268,7 @@ mod attention_tests {
             wv: wv_split,
             wo: wo.clone(),
             rope_base: 10_000.0,
+            lora: None,
         };
 
         let g_out = grouped.forward(&xs).out;
@@ -331,6 +333,7 @@ mod attention_tests {
             wv: vals(kvw * d, 702, -0.5, 0.5),
             wo: vals(d * d, 703, -0.5, 0.5),
             rope_base: 10_000.0,
+            lora: None,
         };
         let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 710 + i as u64, -0.5, 0.5)).collect();
         let dout: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 730 + i as u64, -0.5, 0.5)).collect();
@@ -398,18 +401,6 @@ fn mat_rows(w: &[f32], x: &[f32], d: usize, rows: usize) -> Vec<f32> {
         .collect()
 }
 
-fn mat_vec(w: &[f32], x: &[f32], d: usize) -> Vec<f32> {
-    let mut out = vec![0f32; d];
-    for o in 0..d {
-        let mut acc = 0f32;
-        for c in 0..d {
-            acc += w[o * d + c] * x[c];
-        }
-        out[o] = acc;
-    }
-    out
-}
-
 /// One attention block over a short sequence: project to q, k, v, rotate per head at its own position,
 /// score with a causal mask, softmax, mix values, project out.
 ///
@@ -430,6 +421,11 @@ pub struct AttnBlock {
     pub wv: Vec<f32>,
     pub wo: Vec<f32>,
     pub rope_base: f32,
+    /// Adapters applied to `wq`, `wk`, `wv`, `wo`, in that order. `None` is a plain block.
+    ///
+    /// Kept next to the weights rather than in a map keyed by name: the forward pass runs this block millions of
+    /// times and a hash lookup per projection per token would cost more than the adapter maths.
+    pub lora: Option<Box<[crate::lora::Update; 4]>>,
 }
 
 /// What a backward pass needs to hand back to the caller.
@@ -456,6 +452,31 @@ impl AttnBlock {
         self.d / self.n_head
     }
 
+    /// `W x` with the adapter on projection `slot` added, if there is one.
+    fn proj(&self, slot: usize, w: &[f32], x: &[f32], rows: usize) -> Vec<f32> {
+        let mut y = mat_rows(w, x, self.d, rows);
+        if let Some(ads) = &self.lora {
+            let ad = &ads[slot];
+            // `apply_into` adds `s B A x`; it debug-asserts the shapes, and `fits` is checked when the adapter is
+            // attached so a mismatch is an error there rather than a panic here.
+            if ad.fits(x.len(), y.len()) {
+                ad.apply_into(x, &mut y);
+            }
+        }
+        y
+    }
+
+    fn proj_rows(&self, slot: usize, w: &[f32], x: &[f32], d: usize, rows: usize) -> Vec<f32> {
+        let mut y = mat_rows(w, x, d, rows);
+        if let Some(ads) = &self.lora {
+            let ad = &ads[slot];
+            if ad.fits(x.len(), y.len()) {
+                ad.apply_into(x, &mut y);
+            }
+        }
+        y
+    }
+
     /// How many query heads share one key/value head.
     fn group(&self) -> usize {
         (self.n_head / self.n_head_kv.max(1)).max(1)
@@ -470,9 +491,9 @@ impl AttnBlock {
         let mut k = Vec::with_capacity(t);
         let mut v = Vec::with_capacity(t);
         for (pos, x) in xs.iter().enumerate() {
-            let mut qh = mat_vec(&self.wq, x, self.d);
-            let mut kh = mat_rows(&self.wk, x, self.d, self.n_head_kv * hd);
-            let vh = mat_rows(&self.wv, x, self.d, self.n_head_kv * hd);
+            let mut qh = self.proj(0, &self.wq, x, self.d);
+            let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * hd);
+            let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * hd);
             let rope = |buf: &mut Vec<f32>, heads: usize| {
                 for h in 0..heads {
                     rope_head(&mut buf[h * hd..(h + 1) * hd], pos, self.rope_base);
@@ -514,7 +535,10 @@ impl AttnBlock {
                 }
             }
         }
-        let out: Vec<Vec<f32>> = att.iter().map(|a| mat_vec(&self.wo, a, self.d)).collect();
+        let out: Vec<Vec<f32>> = att
+            .iter()
+            .map(|a| self.proj(3, &self.wo, a, self.d))
+            .collect();
         AttnCache {
             xs: xs.to_vec(),
             att,
@@ -633,6 +657,7 @@ mod block_tests {
             wv: vals(d * d, 202, -0.5, 0.5),
             wo: vals(d * d, 203, -0.5, 0.5),
             rope_base: 10_000.0,
+            lora: None,
         }
     }
 

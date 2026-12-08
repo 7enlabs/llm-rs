@@ -214,6 +214,7 @@ mod stack_tests {
                         wv: vals(d * d, 530 + l as u64, -0.5, 0.5),
                         wo: vals(d * d, 540 + l as u64, -0.5, 0.5),
                         rope_base: 10_000.0,
+                        lora: None,
                     },
                     norm1: vals(d, 550, 1.0, 1.5),
                     norm2: vals(d, 551, 1.0, 1.5),
