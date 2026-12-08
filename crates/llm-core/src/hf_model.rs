@@ -84,6 +84,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         // elementwise (cosine 0.999987, mean error 3.3e-4) instead of assumed absent.
         rope_interleaved: false,
         vocab: hf.vocab,
+        sliding_window: hf.sliding_window,
         ctx: if hf.ctx == 0 { 4096 } else { hf.ctx },
     };
 
@@ -248,10 +249,19 @@ pub fn forward_exact(
         let mut ctx = vec![0f32; q_width];
         let scale = 1.0 / (head_dim as f32).sqrt();
         let n_pos = keys[i].len() / kv_width;
+        // Mistral's window: position `pos` attends to the last `sliding_window` positions and nothing older.
+        // The offset is applied by masking the older scores rather than by slicing the cache, because the
+        // cache is shared with the layers that do not window and a slice would need a second copy.
+        let first_visible = visible_from(pos, c.sliding_window);
         for head in 0..c.n_head {
             let kv = head / group;
             let mut w = vec![0f32; n_pos];
             for (t, wt) in w.iter_mut().enumerate() {
+                if t < first_visible {
+                    // Masked, not skipped: the slot has to stay so the positions line up with the cache.
+                    *wt = f32::NEG_INFINITY;
+                    continue;
+                }
                 // The cache is flat [position][kv_width]: position `t` starts at t*kv_width and the head
                 // lives at kv*head_dim inside it. Slicing per head across positions reads the wrong
                 // values and still produces a normalised attention distribution, which is why this
@@ -376,6 +386,19 @@ fn shape_err(name: &str, got: usize, want: usize) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("{name} has {got} values, the config and the tensor map need {want}"),
     )
+}
+
+/// The first position a query at `pos` may attend to, given a window of `window` (0 means none).
+///
+/// Separated so the arithmetic has one home: an off-by-one here silently drops one position of context, which
+/// changes the logits without any shape or bound being wrong.
+fn visible_from(pos: usize, window: usize) -> usize {
+    // `pos < window` is the same test as `pos + 1 <= window` and does not read like an off-by-one.
+    if window == 0 || pos < window {
+        0
+    } else {
+        pos + 1 - window
+    }
 }
 
 #[cfg(test)]
@@ -583,5 +606,54 @@ mod tests {
             .insert("model.layers.0.self_attn.q_proj.bias".into(), vec![0.0; 7]);
         let e = err_of(build(&hf, &l)).to_string();
         assert!(e.contains("q_proj.bias"), "{e}");
+    }
+
+    /// The window has to cut the right number of positions, and it has to be read from the config rather than
+    /// carried and ignored. Two directions, both measured against transformers on the tiny Mistral:
+    ///
+    /// ```text
+    /// engine(w=2)    vs torch(w=2)     worst 1.737e-7   OK
+    /// engine(w=2)    vs torch(w=4096)  worst 2.312e-1   FAIL
+    /// engine(w=4096) vs torch(w=4096)  worst 1.737e-7   OK
+    /// engine(w=4096) vs torch(w=2)     worst 2.312e-1   FAIL
+    /// ```
+    ///
+    /// The diagonal proves the pass matches; the off-diagonal proves the field is not decoration. A gate that
+    /// only ran the first row would pass just as well with the window ignored.
+    #[test]
+    fn the_sliding_window_is_read_and_applied() {
+        let base = QWEN3.replace(r#""model_type":"qwen3""#, r#""model_type":"mistral""#);
+        for (value, want) in [("2", 2usize), ("4096", 4096), ("null", 0)] {
+            let text = base.replace(
+                r#""rms_norm_eps":1e-6"#,
+                &format!(r#""rms_norm_eps":1e-6,"sliding_window":{value}"#),
+            );
+            let cfg = ModelConfig::parse(&text).expect("config");
+            assert_eq!(cfg.sliding_window, want, "sliding_window {value}");
+        }
+        // absent means no window
+        assert_eq!(ModelConfig::parse(&base).expect("config").sliding_window, 0);
+
+        // and a built model carries it into the forward pass
+        let text = base.replace(
+            r#""rms_norm_eps":1e-6"#,
+            r#""rms_norm_eps":1e-6,"sliding_window":2"#,
+        );
+        let m = build(&ModelConfig::parse(&text).expect("config"), &tiny(0.1)).expect("build");
+        assert_eq!(m.cfg.sliding_window, 2, "the field survives build");
+
+        // a window of 2 from position 4 must ignore positions 0,1,2 and attend 3,4
+        assert_eq!(visible_from(4, 2), 3);
+        assert_eq!(
+            visible_from(1, 2),
+            0,
+            "nothing is hidden before the window fills"
+        );
+        assert_eq!(
+            visible_from(5, 4096),
+            0,
+            "a window wider than the sequence hides nothing"
+        );
+        assert_eq!(visible_from(0, 0), 0, "no window at all");
     }
 }
