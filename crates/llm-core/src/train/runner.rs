@@ -167,6 +167,7 @@ mod tests {
                     wv: rnd(d * d),
                     wo: rnd(d * d),
                     rope_base: 10_000.0,
+                    lora: None,
                 },
                 norm1: vec![1.0; d],
                 norm2: vec![1.0; d],
