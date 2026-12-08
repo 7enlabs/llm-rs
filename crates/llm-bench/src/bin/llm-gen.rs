@@ -134,6 +134,22 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
     let mut routing_log: Vec<llm_core::expert_cache::ExpertId> = Vec::new();
+    // `--speculate <k>`: draft k tokens from a layer slice of this model and verify them in one pass. The flag
+    // takes a value, so it is parsed by name instead of position.
+    let spec_k: usize = match args.iter().position(|a| a == "--speculate") {
+        Some(i) => match args.get(i + 1).and_then(|v| v.parse().ok()) {
+            Some(k) => k,
+            None => {
+                eprintln!("llm-gen: --speculate needs a number of draft tokens");
+                std::process::exit(2);
+            }
+        },
+        None => 0,
+    };
+    let spec_depth: usize = match args.iter().position(|a| a == "--draft-layers") {
+        Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0),
+        None => (cfg.n_layer / 2).max(1),
+    };
     let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
     if llm_core::config::get().mem {
         // Budget the engine itself accounts for, so a gate can judge peak RSS against it.
@@ -241,36 +257,141 @@ fn main() {
     let mut out_ids = Vec::new();
     let mut rng = 0x9e3779b97f4a7c15u64;
     let t2 = Instant::now();
-    for step in 0..n_predict {
-        dump_step(&logits, &mut dump_file);
-        let next = if let Some(t) = forced.get(step) {
-            *t
-        } else if temp <= 0.0 {
-            argmax(&logits)
-        } else {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            sample(&logits, temp, rng)
+    if spec_k > 0 && forced.is_empty() && routing_path.is_none() {
+        // Speculative path: the draft is the first `spec_depth` layers of this model, verification is one
+        // `prefill` pass over the draft, and the accepted tokens are committed to `out_ids` in order.
+        use llm_core::speculative::SliceDraft;
+        let draft = match SliceDraft::new(&model, spec_depth) {
+            Some(d) => d,
+            None => {
+                // A model whose forward is not the Llama block has no layers to slice: its attention and mixture
+                // live in a block of their own. Say so instead of running a draft that proposes nothing useful.
+                eprintln!(
+                    "llm-gen: --speculate needs a model whose layers are sliceable; this one has {}",
+                    model.layers.len()
+                );
+                std::process::exit(2);
+            }
         };
-        if next == tok.eos {
-            break;
+        let mut draft_kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+        let mut committed: Vec<u32> = ids.clone();
+        let (mut accepted, mut drafted, mut rounds) = (0usize, 0usize, 0usize);
+        // `kv` holds every prompt position; the draft scores the last one itself
+
+        while committed.len() < ids.len() + n_predict {
+            // the first proposal comes from the row we already have; later ones from a forward pass
+            let draft_tokens: Vec<u32> = {
+                let want = (ids.len() + n_predict - committed.len()).min(spec_k);
+                draft_kv.truncate(committed.len() - 1);
+                let mut look = committed.clone();
+                let mut out = Vec::with_capacity(want);
+                // prime the draft cache with every committed token except the last
+                for (i, t) in committed[..committed.len() - 1].iter().enumerate() {
+                    model.forward_layers(*t, i, spec_depth, &mut draft_kv);
+                }
+                // The first proposal has to come from the draft's own pass. Taking the prefill's row instead
+                // mixes two different models: that row is the full stack's, and with `spec_depth < n_layer`
+                // the draft is a shorter function. Measured as `1/18` accepted at full depth before this.
+                let first = {
+                    let lg = model.forward_layers(
+                        *committed.last().expect("non-empty"),
+                        committed.len() - 1,
+                        spec_depth,
+                        &mut draft_kv,
+                    );
+                    llm_core::speculative::argmax(&lg)
+                };
+                out.push(first);
+                look.push(first);
+                while out.len() < want {
+                    let lg = model.forward_layers(
+                        *look.last().expect("non-empty"),
+                        look.len() - 1,
+                        spec_depth,
+                        &mut draft_kv,
+                    );
+                    let t = llm_core::speculative::argmax(&lg);
+                    out.push(t);
+                    look.push(t);
+                }
+                let _ = draft.depth();
+                out
+            };
+            drafted += draft_tokens.len();
+            // The verification pass has to score one position per draft token, and `prefill` returns only the
+            // last row. So this runs `forward` per draft position on the shared cache, which is the same
+            // arithmetic `prefill` does without the batching. `round_batched` exists for a caller whose target
+            // can score a batch; this binary's target cannot, and pretending otherwise would verify a draft
+            // against one row repeated.
+            let mut rows = Vec::with_capacity(draft_tokens.len() + 1);
+            let prefix_last = *committed.last().expect("non-empty");
+            kv.truncate(committed.len() - 1);
+            rows.push(model.forward_pooled(
+                prefix_last,
+                committed.len() - 1,
+                &mut kv,
+                pool.as_ref(),
+            ));
+            for (i, t) in draft_tokens.iter().enumerate() {
+                rows.push(model.forward_pooled(*t, committed.len() + i, &mut kv, pool.as_ref()));
+            }
+            let a = match llm_core::speculative::verify(&draft_tokens, &rows) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("llm-gen: verify failed: {e}");
+                    std::process::exit(2);
+                }
+            };
+            for t in a.tokens {
+                if committed.len() < ids.len() + n_predict {
+                    committed.push(t);
+                    out_ids.push(t);
+                }
+            }
+            kv.truncate(committed.len());
+            accepted += a.from_draft;
+            rounds += 1;
+            let _ = start;
+            if committed.last().copied() == Some(tok.eos) {
+                break;
+            }
         }
-        out_ids.push(next);
-        let pos = ids.len() + step;
-        if pos >= ctx {
-            break;
+        eprintln!(
+            "speculative: {rounds} rounds, {accepted}/{drafted} draft tokens accepted = {:.2}, depth {spec_depth}",
+            accepted as f64 / drafted.max(1) as f64
+        );
+    } else {
+        for step in 0..n_predict {
+            dump_step(&logits, &mut dump_file);
+            let next = if let Some(t) = forced.get(step) {
+                *t
+            } else if temp <= 0.0 {
+                argmax(&logits)
+            } else {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                sample(&logits, temp, rng)
+            };
+            if next == tok.eos {
+                break;
+            }
+            out_ids.push(next);
+            let pos = ids.len() + step;
+            if pos >= ctx {
+                break;
+            }
+            // `--routing <file>` writes every routing decision of the run, which is what
+            // `expert_cache::simulate` needs: a hit rate for a cache that was never asked to hold anything is
+            // not a measurement.
+            if routing_path.is_some() {
+                let (l, mut log) = model.forward_routing(next, pos, &mut kv, pool.as_ref());
+                routing_log.append(&mut log);
+                l
+            } else {
+                model.forward_pooled(next, pos, &mut kv, pool.as_ref())
+            };
         }
-        // `--routing <file>` writes every routing decision of the run, which is what
-        // `expert_cache::simulate` needs: a hit rate for a cache that was never asked to hold anything is
-        // not a measurement.
-        if routing_path.is_some() {
-            let (l, mut log) = model.forward_routing(next, pos, &mut kv, pool.as_ref());
-            routing_log.append(&mut log);
-            l
-        } else {
-            model.forward_pooled(next, pos, &mut kv, pool.as_ref())
-        };
     }
     let gen_s = t2.elapsed().as_secs_f64();
 
