@@ -201,7 +201,7 @@ fn main() {
         Some(w) => model.prefill_i8(w, &ids[start..], &mut kv, batch.max(1)),
         None => model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch),
     };
-    let mut logits = match ran {
+    let logits = match ran {
         Ok(v) => v,
         Err(e) => {
             // A prompt the engine cannot take is a user error, not a crash: say what is wrong
