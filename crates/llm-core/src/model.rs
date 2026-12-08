@@ -2568,10 +2568,9 @@ impl Model {
                     axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
                     t += 8;
                 }
-                while t <= pos {
+                for (t, wt) in scores.iter().enumerate().take(pos + 1).skip(t) {
                     let vb = layer_base + t * kv_dim;
-                    axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
-                    t += 1;
+                    axpy_f16(out, *wt, &kv.v[vb..vb + hd]);
                 }
             }
 
@@ -2636,6 +2635,111 @@ impl Model {
     /// The matrix the logits come from: a separate `output.weight` when the file has one, and the
     /// tied embedding otherwise.
     #[inline]
+    /// Run the first `n_layer` layers and then the head, for a draft model that is a slice of this one.
+    ///
+    /// This is `forward` with the layer loop stopped early. It is its own method rather than a flag because a
+    /// slice draft shares the cache with the target: it must write only the rows of the layers it ran, and a
+    /// slice that filled every entry would leave the target reading keys it never computed.
+    ///
+    /// `n_layer` is clamped to the model's depth. The head is the target's own `out_norm` and `lm_head`, because
+    /// a truncated stack has no head and inventing one would change the distribution the draft is approximating.
+    pub fn forward_layers(
+        &self,
+        token: u32,
+        pos: usize,
+        n_layer: usize,
+        kv: &mut KvCache,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let n = n_layer.min(self.layers.len());
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let inv = 1.0 / (c.head_dim as f32).sqrt();
+        let group = c.n_head / c.n_head_kv;
+
+        let mut x = self.tok_embd.row(token as usize);
+        let mut scores = Vec::new();
+        let mut attn = vec![0f32; q_dim];
+        let mut head_buf = Vec::new();
+
+        for (li, layer) in self.layers.iter().enumerate().take(n) {
+            let h = rmsnorm(&x, &layer.attn_norm, c.eps);
+            let ha = quantize(&h);
+            let mut q = layer.wq.gemv(&ha);
+            let mut k = layer.wk.gemv(&ha);
+            let mut v = layer.wv.gemv(&ha);
+            add_bias(&mut q, &layer.qbias);
+            add_bias(&mut k, &layer.kbias);
+            add_bias(&mut v, &layer.vbias);
+
+            for hh in 0..c.n_head {
+                let s = hh * c.head_dim;
+                let head = &mut q[s..s + c.head_dim];
+                if let Some(nb) = &layer.q_norm {
+                    rmsnorm_into(head, nb, c.eps, &mut head_buf);
+                    head.copy_from_slice(&head_buf);
+                }
+                rope_style(head, pos, c.rope_base, c.rope_interleaved);
+            }
+            for hh in 0..c.n_head_kv {
+                let s = hh * c.head_dim;
+                let head = &mut k[s..s + c.head_dim];
+                if let Some(nb) = &layer.k_norm {
+                    rmsnorm_into(head, nb, c.eps, &mut head_buf);
+                    head.copy_from_slice(&head_buf);
+                }
+                rope_style(head, pos, c.rope_base, c.rope_interleaved);
+            }
+
+            let base = li * kv.ctx * kv_dim + pos * kv_dim;
+            store_f16(&mut kv.k[base..base + kv_dim], &k);
+            store_f16(&mut kv.v[base..base + kv_dim], &v);
+            // Only the last layer this slice runs advances the cache, and only to `pos + 1`, so the target's
+            // next pass starts where this one stopped.
+            if li + 1 == n {
+                kv.len = pos + 1;
+            }
+
+            attn.iter_mut().for_each(|v| *v = 0.0);
+            if scores.len() < pos + 1 {
+                scores.resize(pos + 1, 0.0);
+            }
+            for hh in 0..c.n_head {
+                let kvh = hh / group;
+                let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
+                let hd = c.head_dim;
+                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                for (t, sc) in scores.iter_mut().enumerate().take(pos + 1) {
+                    let kb = layer_base + t * kv_dim;
+                    *sc = dot_f16(qh, &kv.k[kb..kb + hd]) * inv;
+                }
+                softmax_inplace(&mut scores[..pos + 1]);
+                let out = &mut attn[hh * hd..(hh + 1) * hd];
+                for (t, wt) in scores.iter().enumerate().take(pos + 1) {
+                    let vb = layer_base + t * kv_dim;
+                    axpy_f16(out, *wt, &kv.v[vb..vb + hd]);
+                }
+            }
+
+            let attn_out = layer.wo.gemv(&quantize(&attn));
+            for i in 0..c.n_embd {
+                x[i] += attn_out[i];
+            }
+
+            let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
+            let ha2 = quantize(&h2);
+            let (gate, up) = (layer.gate.gemv(&ha2), layer.up.gemv(&ha2));
+            let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+            let down = layer.down.gemv(&quantize(&act));
+            for i in 0..c.n_embd {
+                x[i] += down[i];
+            }
+        }
+
+        let xf = rmsnorm(&x, &self.out_norm, c.eps);
+        self.lm().gemv(&quantize(&xf))
+    }
+
     pub fn lm(&self) -> &Mat {
         self.output.as_ref().unwrap_or(&self.tok_embd)
     }
@@ -3574,6 +3678,130 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
+    /// A two-layer Llama small enough to run in a test, built by hand so the slice tests do not need a file.
+    fn tiny_llama() -> Model {
+        fn mat(rows: usize, cols: usize, seed: u32) -> Mat {
+            let mut st = seed;
+            let mut data = Vec::with_capacity(rows * cols);
+            for _ in 0..rows * cols {
+                st = st.wrapping_mul(1103515245).wrapping_add(12345);
+                data.push(((st >> 16) as f32 / 32768.0 - 1.0) * 0.1);
+            }
+            Mat::F32 { data, rows, cols }
+        }
+        let n_embd = 8usize;
+        let n_head = 2usize;
+        let head_dim = 4usize;
+        let n_ffn = 8usize;
+        let n_layer = 2usize;
+        let vocab = 16usize;
+        let mut layers = Vec::new();
+        for li in 0..n_layer {
+            let s = (li as u32 + 1) * 100;
+            layers.push(Layer {
+                attn_norm: vec![1.0; n_embd],
+                wq: mat(n_head * head_dim, n_embd, s),
+                q_norm: None,
+                wk: mat(head_dim, n_embd, s + 1),
+                k_norm: None,
+                wv: mat(head_dim, n_embd, s + 2),
+                qbias: None,
+                kbias: None,
+                vbias: None,
+                wo: mat(n_embd, n_head * head_dim, s + 3),
+                ffn_norm: vec![1.0; n_embd],
+                gate: mat(n_ffn, n_embd, s + 4),
+                up: mat(n_ffn, n_embd, s + 5),
+                down: mat(n_embd, n_ffn, s + 6),
+            });
+        }
+        Model {
+            cfg: Config {
+                n_layer,
+                n_head,
+                n_head_kv: 1,
+                head_dim,
+                n_embd,
+                n_ffn,
+                eps: 1e-6,
+                rope_base: 10_000.0,
+                rope_interleaved: false,
+                vocab,
+                ctx: 16,
+                sliding_window: 0,
+                windowed: Vec::new(),
+            },
+            tok_embd: mat(vocab, n_embd, 7),
+            output: None,
+            layers,
+            out_norm: vec![1.0; n_embd],
+            phi2: None,
+            gemma: None,
+            ds2: None,
+        }
+    }
+
+    /// `forward_layers` with the model's full depth must be `forward`, bit for bit. Anything less means the two
+    /// passes disagree and a draft is approximating a different function than the target verifies against.
+    #[test]
+    fn a_slice_at_full_depth_is_the_whole_forward() {
+        let m = tiny_llama();
+        let c = &m.cfg;
+        for pos in 0..4 {
+            let full = {
+                let mut kv = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+                // fill the prefix so attention has something to read
+                for p in 0..pos {
+                    m.forward(7, p, &mut kv);
+                }
+                m.forward(7, pos, &mut kv)
+            };
+            let sliced = {
+                let mut kv = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+                for p in 0..pos {
+                    m.forward(7, p, &mut kv);
+                }
+                m.forward_layers(7, pos, c.n_layer, &mut kv)
+            };
+            assert_eq!(full.len(), sliced.len());
+            let worst = full
+                .iter()
+                .zip(&sliced)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst == 0.0,
+                "pos {pos}: slice at full depth differs by {worst:e}"
+            );
+        }
+    }
+
+    /// A shallower slice must actually be shallower: same shapes, different numbers. A slice that ignored
+    /// `n_layer` would pass the test above and fail this one.
+    #[test]
+    fn a_shallower_slice_is_a_different_function() {
+        let m = tiny_llama();
+        let c = &m.cfg;
+        if c.n_layer < 2 {
+            return;
+        }
+        let mut kv1 = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let a = m.forward_layers(7, 0, 1, &mut kv1);
+        let mut kv2 = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let b = m.forward_layers(7, 0, c.n_layer, &mut kv2);
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst > 1e-4,
+            "one layer and {} layers gave the same logits",
+            c.n_layer
+        );
+        // and the cache only advanced for the layers it ran
+        assert_eq!(kv1.len, 1, "the cache advances to pos + 1");
+    }
     /// A tiny deterministic source, so the two kernels see the same numbers without a crate.
     /// Every caller is an aarch64 test, so on x86 it would be dead code.
     #[cfg(target_arch = "aarch64")]
