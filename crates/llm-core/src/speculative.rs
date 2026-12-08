@@ -224,6 +224,78 @@ where
     Ok((a.tokens.clone(), a.from_draft, drafted.len() + 1))
 }
 
+/// Verify a whole draft in **one** target pass, which is what makes speculative decoding faster instead of
+/// slower.
+///
+/// [`round`] scores one token per call. That is correct and it costs `k + 1` sequential passes, so it cannot be
+/// faster than plain decoding: it does the same work plus a draft. The speedup comes from the target scoring
+/// all `k + 1` positions at once, which `Model::prefill` already does for a prompt.
+///
+/// The order matters. `prefill` writes every token into the cache before any logit is read, so the cache ends
+/// holding `base + k`, and the truncate afterwards is what removes the rejected draft tokens.
+///
+/// `target_many` takes the tokens to score and returns one row of logits per token, which is the shape
+/// `prefill` has.
+pub fn round_batched<P>(
+    committed: &mut Vec<u32>,
+    drafted: &[u32],
+    target_many: P,
+    cache: &mut crate::model::KvCache,
+) -> Result<(Vec<u32>, usize, usize), Mismatch>
+where
+    P: Fn(&[u32], &mut crate::model::KvCache) -> Vec<Vec<f32>>,
+{
+    if drafted.is_empty() {
+        return Err(Mismatch {
+            why: "an empty draft has nothing to verify".into(),
+        });
+    }
+    let base = committed.len();
+    if cache.len != base.saturating_sub(1) && cache.len != base {
+        return Err(Mismatch {
+            why: format!(
+                "the cache holds {} positions, the prefix is {base}; a batched pass starts at base - 1",
+                cache.len
+            ),
+        });
+    }
+    let last = *committed.last().ok_or_else(|| Mismatch {
+        why: "the prefix is empty, so there is no token to score the draft against".into(),
+    })?;
+
+    // The pass scores positions `base - 1 ..= base - 1 + k`: the prefix token, then each draft token. The cache
+    // length is moved to `base - 1` first so a scorer that reads `cache.len + i` lands on those positions. That
+    // is the bug this line fixes: leaving `len` at `base` scored the prefix token at the position of the first
+    // draft token, which `verify` then compared against the wrong draft entry.
+    cache.truncate(base - 1);
+    let mut batch = Vec::with_capacity(drafted.len() + 1);
+    batch.push(last);
+    batch.extend_from_slice(drafted);
+    let rows = target_many(&batch, cache);
+    if rows.len() != batch.len() {
+        return Err(Mismatch {
+            why: format!(
+                "{} tokens scored but {} rows came back",
+                batch.len(),
+                rows.len()
+            ),
+        });
+    }
+
+    let a = verify(drafted, &rows)?;
+    let passes = 1;
+    for t in &a.tokens {
+        committed.push(*t);
+    }
+    let want = committed.len();
+    if want > cache.len {
+        cache.len = want.min(cache.ctx);
+    } else {
+        cache.truncate(want);
+    }
+    Ok((a.tokens, a.from_draft, passes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +544,113 @@ mod tests {
         )
         .expect_err("misaligned cache");
         assert!(e.why.contains("holds 2 positions"), "{}", e.why);
+    }
+
+    #[test]
+    fn a_batched_round_matches_the_sequential_one() {
+        use crate::model::KvCache;
+        let next = |token: u32, pos: usize| -> Vec<f32> {
+            let mut v = vec![0f32; 16];
+            let t = (token as usize * 7 + pos * 3) % 16;
+            v[t] = 10.0;
+            v[(t + 1) % 16] = 9.0;
+            v
+        };
+        // Draft k tokens from a prefix by extending it greedily, the same rule `round` uses.
+        let draft_of = |committed: &[u32], k: usize| -> Vec<u32> {
+            let mut look = committed.to_vec();
+            let mut out = Vec::with_capacity(k);
+            for _ in 0..k {
+                let pos = look.len() - 1;
+                let t = argmax(&next(*look.last().expect("non-empty"), pos));
+                out.push(t);
+                look.push(t);
+            }
+            out
+        };
+
+        let mut seq_cache = KvCache::new(1, 32, 2);
+        let mut seq_draft_cache = KvCache::new(1, 32, 2);
+        let mut seq = vec![3u32, 8];
+        seq_cache.len = 2;
+        seq_draft_cache.len = 2;
+
+        let mut bat_cache = KvCache::new(1, 32, 2);
+        let mut bat = vec![3u32, 8];
+        bat_cache.len = 2;
+
+        let (mut seq_passes, mut bat_passes) = (0usize, 0usize);
+        for _ in 0..6 {
+            assert_eq!(seq, bat, "the prefixes must agree before each round");
+            let d = draft_of(&seq, 3);
+
+            let (_, _, p) = round(
+                &mut seq,
+                |t, pos, c: &mut KvCache| {
+                    c.len = pos + 1;
+                    next(t, pos)
+                },
+                |t, pos, c: &mut KvCache| {
+                    c.len = pos + 1;
+                    next(t, pos)
+                },
+                3,
+                &mut seq_cache,
+                &mut seq_draft_cache,
+            )
+            .expect("seq round");
+            seq_passes += p;
+
+            let (_, _, p2) = round_batched(
+                &mut bat,
+                &d,
+                |tokens: &[u32], c: &mut KvCache| {
+                    let start = c.len;
+                    let rows = tokens
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| next(*t, start + i))
+                        .collect();
+                    c.len = start + tokens.len();
+                    rows
+                },
+                &mut bat_cache,
+            )
+            .expect("batched round");
+            bat_passes += p2;
+        }
+
+        assert_eq!(seq, bat, "the fast path must not change the output");
+        assert_eq!(
+            bat_cache.len,
+            bat.len(),
+            "the cache holds exactly the committed tokens"
+        );
+        assert_eq!(seq_cache.len, seq.len());
+        assert!(
+            bat_passes * 2 < seq_passes,
+            "batched {bat_passes} passes vs sequential {seq_passes}; a batch has to be cheaper"
+        );
+    }
+
+    /// A batched pass that returns the wrong number of rows must be refused: `verify` would otherwise pair a
+    /// draft token with the row of a different position and accept a token the target never chose.
+    #[test]
+    fn a_batched_round_refuses_a_short_row_list() {
+        use crate::model::KvCache;
+        let mut committed = vec![1u32, 2];
+        let mut cache = KvCache::new(1, 16, 2);
+        cache.len = 2;
+        let e = round_batched(
+            &mut committed,
+            &[5, 6, 7],
+            |_, c: &mut KvCache| {
+                c.len += 2;
+                vec![vec![0f32; 8], vec![0f32; 8]]
+            },
+            &mut cache,
+        )
+        .expect_err("3 tokens, 2 rows");
+        assert!(e.why.contains("rows came back"), "{}", e.why);
     }
 }
