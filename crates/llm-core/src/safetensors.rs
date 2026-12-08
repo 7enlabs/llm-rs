@@ -266,68 +266,24 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-// ---------------------------------------------------------------- a small JSON reader
+// ---------------------------------------------------------------- header parsing
 
-/// The subset of JSON a safetensors header uses: one object whose values are objects holding
-/// strings, arrays of integers, and integer pairs. Anything else is refused rather than skipped,
-/// because a header shape this reader does not understand is a header it cannot validate.
-enum Json {
-    Null,
-    Bool,
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        match self {
-            Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
-            _ => None,
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
+/// Turn the JSON index into the tensor list.
+///
+/// The JSON itself is read by [`crate::json`], one parser for the three files in this crate that need
+/// one. What is left here is the part specific to safetensors: which keys a tensor entry has, and that
+/// `__metadata__` is a sibling of the tensors rather than one of them.
 fn parse_header(raw: &[u8]) -> io::Result<Safetensors> {
-    let mut p = Parser { b: raw, i: 0 };
-    let v = p.value()?;
-    p.ws();
-    if p.i != p.b.len() {
-        return Err(bad(format!(
-            "{} bytes after the header object",
-            p.b.len() - p.i
-        )));
-    }
-    let obj = match v {
-        Json::Obj(pairs) => pairs,
-        _ => return Err(bad("header is not a JSON object".into())),
-    };
-    let mut tensors = Vec::new();
+    let root = crate::json::Json::parse_bytes(raw)?;
+    let obj = root
+        .as_obj()
+        .ok_or_else(|| bad("header is not a JSON object".to_string()))?;
+    let mut tensors = Vec::with_capacity(obj.len());
     for (name, entry) in obj {
         if name == "__metadata__" {
             continue;
         }
-        tensors.push(entry_from(&name, &entry)?);
+        tensors.push(entry_from(name, entry)?);
     }
     Ok(Safetensors {
         tensors,
@@ -335,32 +291,38 @@ fn parse_header(raw: &[u8]) -> io::Result<Safetensors> {
     })
 }
 
-fn entry_from(name: &str, entry: &Json) -> io::Result<Tensor> {
+fn entry_from(name: &str, entry: &crate::json::Json) -> io::Result<Tensor> {
     let dtype = entry
         .get("dtype")
         .and_then(|v| v.as_str())
         .and_then(Dtype::parse)
         .ok_or_else(|| bad(format!("{name}: dtype missing or unknown")))?;
-    let shape_json = match entry.get("shape") {
-        Some(Json::Arr(a)) => a,
-        _ => return Err(bad(format!("{name}: shape is not an array"))),
-    };
-    let shape: Vec<u64> = shape_json
+    let shape: Vec<u64> = entry
+        .get("shape")
+        .and_then(|v| v.as_arr())
+        .ok_or_else(|| bad(format!("{name}: shape is not an array")))?
         .iter()
         .map(|d| {
             d.as_u64()
                 .ok_or_else(|| bad(format!("{name}: shape has a non-integer")))
         })
         .collect::<io::Result<_>>()?;
-    let (start, end) = match entry.get("data_offsets") {
-        Some(Json::Arr(a)) if a.len() == 2 => (
-            a[0].as_u64()
-                .ok_or_else(|| bad(format!("{name}: data_offsets[0] not an integer")))?,
-            a[1].as_u64()
-                .ok_or_else(|| bad(format!("{name}: data_offsets[1] not an integer")))?,
-        ),
-        _ => return Err(bad(format!("{name}: data_offsets is not a pair"))),
+    let offs = entry
+        .get("data_offsets")
+        .and_then(|v| v.as_arr())
+        .ok_or_else(|| bad(format!("{name}: data_offsets is not a pair")))?;
+    if offs.len() != 2 {
+        return Err(bad(format!(
+            "{name}: data_offsets has {} entries",
+            offs.len()
+        )));
+    }
+    let at = |i: usize| {
+        offs[i]
+            .as_u64()
+            .ok_or_else(|| bad(format!("{name}: data_offsets[{i}] not an integer")))
     };
+    let (start, end) = (at(0)?, at(1)?);
     Ok(Tensor {
         name: name.to_string(),
         dtype,
@@ -368,169 +330,6 @@ fn entry_from(name: &str, entry: &Json) -> io::Result<Tensor> {
         start,
         end,
     })
-}
-
-impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-            self.i += 1;
-        }
-    }
-
-    fn eat(&mut self, c: u8) -> io::Result<()> {
-        if self.peek() == Some(c) {
-            self.i += 1;
-            Ok(())
-        } else {
-            Err(bad(format!("expected {:?} at byte {}", c as char, self.i)))
-        }
-    }
-
-    fn value(&mut self) -> io::Result<Json> {
-        self.ws();
-        match self.peek() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
-            Some(b'"') => Ok(Json::Str(self.string()?)),
-            Some(b't') => self.literal("true", Json::Bool),
-            Some(b'f') => self.literal("false", Json::Bool),
-            Some(b'n') => self.literal("null", Json::Null),
-            Some(_) => self.number(),
-            None => Err(bad("unexpected end of header".into())),
-        }
-    }
-
-    fn literal(&mut self, word: &str, v: Json) -> io::Result<Json> {
-        if self.b[self.i..].starts_with(word.as_bytes()) {
-            self.i += word.len();
-            Ok(v)
-        } else {
-            Err(bad(format!("bad literal at byte {}", self.i)))
-        }
-    }
-
-    fn object(&mut self) -> io::Result<Json> {
-        self.eat(b'{')?;
-        let mut pairs = Vec::new();
-        self.ws();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Json::Obj(pairs));
-        }
-        loop {
-            self.ws();
-            let k = self.string()?;
-            self.ws();
-            self.eat(b':')?;
-            let v = self.value()?;
-            pairs.push((k, v));
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Json::Obj(pairs));
-                }
-                _ => return Err(bad(format!("expected , or }} at byte {}", self.i))),
-            }
-        }
-    }
-
-    fn array(&mut self) -> io::Result<Json> {
-        self.eat(b'[')?;
-        let mut items = Vec::new();
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(Json::Arr(items));
-        }
-        loop {
-            items.push(self.value()?);
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Json::Arr(items));
-                }
-                _ => return Err(bad(format!("expected , or ] at byte {}", self.i))),
-            }
-        }
-    }
-
-    fn string(&mut self) -> io::Result<String> {
-        self.eat(b'"')?;
-        let mut out = String::new();
-        loop {
-            let c = self
-                .peek()
-                .ok_or_else(|| bad("unterminated string".into()))?;
-            self.i += 1;
-            match c {
-                b'"' => return Ok(out),
-                b'\\' => out.push(self.escape()?),
-                _ => out.push(c as char),
-            }
-        }
-    }
-
-    fn escape(&mut self) -> io::Result<char> {
-        let e = self
-            .peek()
-            .ok_or_else(|| bad("unterminated escape".into()))?;
-        self.i += 1;
-        Ok(match e {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'b' => '\u{8}',
-            b'f' => '\u{c}',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'u' => {
-                let hex = self
-                    .b
-                    .get(self.i..self.i + 4)
-                    .ok_or_else(|| bad("short \\u escape".into()))?;
-                self.i += 4;
-                let s =
-                    std::str::from_utf8(hex).map_err(|_| bad("\\u escape is not hex".into()))?;
-                let n =
-                    u32::from_str_radix(s, 16).map_err(|_| bad("\\u escape is not hex".into()))?;
-                if (0xd800..0xdc00).contains(&n) {
-                    return Err(bad("surrogate pair in a header key is not supported".into()));
-                }
-                char::from_u32(n).ok_or_else(|| bad("\\u escape is not a character".into()))?
-            }
-            other => return Err(bad(format!("unsupported escape \\{}", other as char))),
-        })
-    }
-
-    fn number(&mut self) -> io::Result<Json> {
-        let start = self.i;
-        while matches!(
-            self.peek(),
-            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-        ) {
-            self.i += 1;
-        }
-        if start == self.i {
-            return Err(bad(format!(
-                "unexpected {:?} at byte {}",
-                self.peek().map(|c| c as char),
-                start
-            )));
-        }
-        let s = std::str::from_utf8(&self.b[start..self.i])
-            .map_err(|_| bad("number is not utf8".into()))?;
-        let n: f64 = s.parse().map_err(|_| bad(format!("bad number {s:?}")))?;
-        Ok(Json::Num(n))
-    }
 }
 
 #[cfg(test)]
