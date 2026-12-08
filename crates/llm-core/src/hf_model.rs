@@ -232,7 +232,7 @@ pub fn forward_exact(
                 let r = crate::model::rmsnorm(s, n, c.eps);
                 s.copy_from_slice(&r);
             }
-            crate::model::rope_with_style(s, &table, false);
+            crate::model::rope_with_style(s, &table, c.rope_interleaved);
         }
         for head in 0..c.n_head_kv {
             let s = &mut k[head * head_dim..(head + 1) * head_dim];
@@ -240,7 +240,7 @@ pub fn forward_exact(
                 let r = crate::model::rmsnorm(s, n, c.eps);
                 s.copy_from_slice(&r);
             }
-            crate::model::rope_with_style(s, &table, false);
+            crate::model::rope_with_style(s, &table, c.rope_interleaved);
         }
         keys[i].extend_from_slice(&k);
         values[i].extend_from_slice(&v);

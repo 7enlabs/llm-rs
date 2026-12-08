@@ -196,7 +196,17 @@ pub static ALL: &[&TensorMap] = &[&GEMMA2, &LLAMA, &PHI3, &QWEN2, &QWEN2MOE, &QW
 
 /// Look one architecture up by `general.architecture`.
 pub fn by_arch(arch: &str) -> Option<&'static TensorMap> {
-    ALL.iter().copied().find(|m| m.arch == arch)
+    if let Some(m) = ALL.iter().copied().find(|m| m.arch == arch) {
+        return Some(m);
+    }
+    // Families whose HuggingFace tensors are named exactly as llama's. Mistral is the one that matters here:
+    // it is a different `model_type`, its `rope_theta` is often absent from config.json (meaning 10000), and
+    // its checkpoints carry the same `model.layers.N.self_attn.q_proj` names. Copying the 19 row table under
+    // a second name would be a second place for the same bug.
+    match arch {
+        "mistral" => Some(&LLAMA),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
