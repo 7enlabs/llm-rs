@@ -51,6 +51,14 @@ pub struct Config {
     pub n_head: usize,
     pub n_head_kv: usize,
     pub head_dim: usize,
+    /// Width of one value head, from `attention.value_length`.
+    ///
+    /// Equal to `head_dim` for every file this engine supported before, and a field of its own because a gguf may
+    /// give V a different width. **The caches are still sized from `head_dim` for both**: `KvCache` carries one
+    /// `kv_dim` and `attention` reads K and V at the same stride, so a file where the two widths differ is still
+    /// read wrongly. This field exists so the number is not lost and so the change that separates the caches has
+    /// somewhere to read it from, and it is asserted against `head_dim` at load time until that change lands.
+    pub v_dim: usize,
     pub n_embd: usize,
     pub n_ffn: usize,
     pub eps: f32,
@@ -1928,18 +1936,22 @@ impl Model {
         // `NVIDIA-Nemotron-3.5-Bolt-E4B` (arch `gemma4`) records `key_length = 512` and `value_length = 512`,
         // so it is not blocked by this; the guard exists for the file where they differ, which this engine
         // cannot read correctly.
-        if let Ok(v) = get_u(&p("attention.value_length")) {
-            let v = v as usize;
-            if v != head_dim {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "attention.value_length is {v} but key_length is {head_dim}: this engine sizes the K \
-                         and V caches from one head dimension, so it would read the wrong number of value \
-                         columns without failing"
-                    ),
-                ));
-            }
+        // A file may give V its own width. It is read, carried in `Config::v_dim`, and refused when it differs,
+        // because `KvCache` sizes both caches from one `kv_dim` today: reading a differing file would take the
+        // wrong number of value columns and produce plausible numbers instead of an error.
+        let v_dim = match get_u(&p("attention.value_length")) {
+            Ok(v) => v as usize,
+            Err(_) => head_dim,
+        };
+        if v_dim != head_dim {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "attention.value_length is {v_dim} but key_length is {head_dim}: this engine sizes the K and \
+                     V caches from one head dimension, so it would read the wrong number of value columns \
+                     without failing"
+                ),
+            ));
         }
         // A file with no `head_count_kv` is plain multi head attention, not a broken file.
         let n_head_kv = get_u(&p("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
@@ -1972,6 +1984,7 @@ impl Model {
             n_head,
             n_head_kv,
             head_dim,
+            v_dim,
             n_embd,
             n_ffn: get_u(&p("feed_forward_length"))? as usize,
             eps,
@@ -3773,6 +3786,7 @@ mod tests {
                 n_head,
                 n_head_kv: 1,
                 head_dim,
+                v_dim: head_dim,
                 n_embd,
                 n_ffn,
                 eps: 1e-6,

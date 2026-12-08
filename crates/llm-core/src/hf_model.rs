@@ -72,6 +72,8 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         n_head: hf.n_head,
         n_head_kv: hf.n_head_kv,
         head_dim: hf.head_dim,
+        // a HuggingFace config gives V the same width as K; only a gguf can say otherwise
+        v_dim: hf.head_dim,
         n_embd: hf.n_embd,
         n_ffn: hf.n_ffn,
         eps: hf.eps,
