@@ -1015,12 +1015,10 @@ mod tests {
     /// A one-layer mixture small enough to run in a test: 4 experts, 2 chosen per token. Hand-built rather
     /// than loaded, because `Ds2::load` takes a gguf and the point here is the routing trace, not the reader.
     fn mat(rows: usize, cols: usize) -> Mat {
-        let data: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.017).sin() * 0.2).collect();
-        Mat::F32 {
-            data,
-            rows,
-            cols,
-        }
+        let data: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.2)
+            .collect();
+        Mat::F32 { data, rows, cols }
     }
 
     fn tiny_model() -> Ds2 {
@@ -1175,17 +1173,33 @@ mod tests {
             c.n_expert_used
         );
         for e in &log {
-            assert!((e.layer as usize) >= c.dense_lead, "a dense layer has no routing");
+            assert!(
+                (e.layer as usize) >= c.dense_lead,
+                "a dense layer has no routing"
+            );
             assert!((e.layer as usize) < c.n_layer);
-            assert!((e.index as usize) < c.n_expert, "index {} out of {} experts", e.index, c.n_expert);
+            assert!(
+                (e.index as usize) < c.n_expert,
+                "index {} out of {} experts",
+                e.index,
+                c.n_expert
+            );
         }
         // the indices within one layer are the top-k and so distinct
         for layer in c.dense_lead..c.n_layer {
-            let mut got: Vec<u16> = log.iter().filter(|e| e.layer as usize == layer).map(|e| e.index).collect();
+            let mut got: Vec<u16> = log
+                .iter()
+                .filter(|e| e.layer as usize == layer)
+                .map(|e| e.index)
+                .collect();
             let n = got.len();
             got.sort_unstable();
             got.dedup();
-            assert_eq!(got.len(), n, "layer {layer} picked the same expert twice in one top-k");
+            assert_eq!(
+                got.len(),
+                n,
+                "layer {layer} picked the same expert twice in one top-k"
+            );
         }
         // and the trace actually feeds the thing it exists for
         let sizes = [1usize, 2, 4, c.n_expert];
@@ -1213,7 +1227,10 @@ mod tests {
         let m = tiny_model();
         let a = m.forward(3, 0, None);
         let (b, log) = m.forward_routing(3, 0, None);
-        assert_eq!(a, b, "the same tokens and position must give the same logits");
+        assert_eq!(
+            a, b,
+            "the same tokens and position must give the same logits"
+        );
         assert!(!log.is_empty(), "and the trace must be filled");
     }
 
@@ -1238,10 +1255,15 @@ mod tests {
         assert_eq!(report.distinct, distinct_pairs.len());
 
         let last = report.by_size.last().expect("one size");
-        assert_eq!(last.1, log.len() - distinct_pairs.len(), "all fit: hits = calls - distinct");
+        assert_eq!(
+            last.1,
+            log.len() - distinct_pairs.len(),
+            "all fit: hits = calls - distinct"
+        );
 
         // keying by index alone would over-count, which is the mistake a hand count makes
-        let distinct_indices: std::collections::BTreeSet<u16> = log.iter().map(|e| e.index).collect();
+        let distinct_indices: std::collections::BTreeSet<u16> =
+            log.iter().map(|e| e.index).collect();
         assert!(
             distinct_indices.len() <= distinct_pairs.len(),
             "an index repeats across layers, so counting indices can only understate the set"
