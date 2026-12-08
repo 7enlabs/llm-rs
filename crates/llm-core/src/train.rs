@@ -568,6 +568,8 @@ pub use mla_layer::{MlaLayer, MlaLayerCache, MlaLayerGrads};
 pub use moe::moe_backward;
 pub use optim::{clip_global_norm, lr_at, masked_loss, AdamW};
 pub use rope::{rotate, rotate_inv, RopeCfg};
+mod from_gguf;
 mod runner;
+pub use from_gguf::load as load_for_training;
 pub use runner::{run, RunReport, TrainConfig};
 pub use stack::{Model, ModelCache, ModelGrads};
