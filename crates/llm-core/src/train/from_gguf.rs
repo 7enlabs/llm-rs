@@ -146,6 +146,8 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
                 wv,
                 wo,
                 rope_base,
+                // a loaded checkpoint has no adapter until one is attached
+                lora: None,
             },
             norm1,
             norm2,
