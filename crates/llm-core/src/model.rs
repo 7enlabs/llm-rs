@@ -556,6 +556,15 @@ impl Mat {
             } => {
                 let x = crate::quant::dequantize(act);
                 let mut out = vec![0f32; *rows];
+                // MXFP4 has a fused row kernel: it walks the nibbles and accumulates, so a 1408 wide row
+                // costs no allocation instead of one 5.6 KB Vec per row per expert.
+                if kind == "MXFP4" {
+                    for r in 0..*rows {
+                        let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                        out[r] = crate::mxfp4::dot_row(bytes, &x).unwrap_or(0.0);
+                    }
+                    return out;
+                }
                 for r in 0..*rows {
                     let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
                     let w = crate::formats::dequant_by_name(kind, bytes)
