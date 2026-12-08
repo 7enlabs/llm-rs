@@ -315,6 +315,7 @@ pub fn block_values(kind: &str) -> usize {
     match kind {
         "F32" | "F16" => 1,
         "Q2_K" | "Q3_K" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_K" => QK_K,
+        "MXFP4" => crate::mxfp4::QK,
         _ => QK_SMALL,
     }
 }
@@ -341,6 +342,7 @@ pub fn decodable(kind: &str) -> bool {
             | "Q4_K"
             | "Q5_K"
             | "Q6_K"
+            | "MXFP4"
     )
 }
 
