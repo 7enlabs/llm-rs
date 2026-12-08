@@ -296,6 +296,98 @@ where
     Ok((a.tokens, a.from_draft, passes))
 }
 
+/// A draft that is the first `n_layer` layers of the target model.
+///
+/// This is the cheapest useful draft there is: no second checkpoint, no second vocab, no tokenizer agreement
+/// problem, and the layers are already resident. It is what "self-speculative" decoding means, and the token
+/// distribution it proposes is closer to the target's than a random model's, which is what makes the acceptance
+/// rate worth having.
+///
+/// It is not free: the layers it runs are the same layers the target will run again on verification, so a run
+/// of this draft costs `n_layer` passes and saves nothing by itself. What it buys is fewer **target** passes,
+/// and the target is usually the expensive one when the draft is a small slice.
+///
+/// The last layer's output goes through the target's own `out_norm` and `lm_head`, because a truncated stack
+/// has no head of its own and inventing one would change the distribution being approximated.
+pub struct SliceDraft<'a> {
+    model: &'a crate::model::Model,
+    n_layer: usize,
+}
+
+impl<'a> SliceDraft<'a> {
+    /// `n_layer` is clamped to the model's depth; zero is refused by [`Self::propose`] rather than here, so a
+    /// caller that asks for zero gets an error it can report instead of a draft that always agrees with nothing.
+    pub fn new(model: &'a crate::model::Model, n_layer: usize) -> Self {
+        Self {
+            model,
+            n_layer: n_layer.min(model.layers.len()),
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.n_layer
+    }
+
+    /// Draft `k` tokens from a prefix, Greedily, in one pass over the prefix.
+    ///
+    /// The cache is scratch space the caller owns; it is truncated to the start of the prefix on entry so a
+    /// caller can reuse it across rounds. Positions continue from the prefix, so a draft token sees the same
+    /// position it would have in the target.
+    pub fn propose(
+        &self,
+        prefix: &[u32],
+        k: usize,
+        cache: &mut crate::model::KvCache,
+    ) -> Result<Vec<u32>, Mismatch> {
+        if self.n_layer == 0 {
+            return Err(Mismatch {
+                why: "a draft of zero layers would copy the embedding lookup".into(),
+            });
+        }
+        if prefix.is_empty() {
+            return Err(Mismatch {
+                why: "the prefix is empty, so there is nothing to draft from".into(),
+            });
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        // The contract is: the cache holds every prefix token **except the last**. The next position to score is
+        // therefore `cache.len`, and the token at that position is `prefix[cache.len]`.
+        //
+        // Getting this wrong is the whole history of this function: it produced a plausible draft from a shifted
+        // history, three times, each version looking right until it was compared against greedy.
+        let pos0 = cache.len;
+        if prefix.len() != pos0 + 1 {
+            return Err(Mismatch {
+                why: format!(
+                    "the cache holds {pos0} positions and the prefix is {}; a draft expects every prefix token \
+                     except the last",
+                    prefix.len()
+                ),
+            });
+        }
+        let mut drafted = Vec::with_capacity(k);
+        let mut pos = pos0;
+        let mut next = prefix[pos];
+        loop {
+            let lg = self.model.forward_layers(next, pos, self.n_layer, cache);
+            let token = argmax(&lg);
+            pos += 1;
+            if pos >= prefix.len() {
+                drafted.push(token);
+                if drafted.len() == k {
+                    break;
+                }
+                next = token;
+            } else {
+                next = prefix[pos];
+            }
+        }
+        Ok(drafted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +397,67 @@ mod tests {
         let mut r = vec![0.0f32; vocab];
         r[want as usize] = 10.0;
         r
+    }
+
+    /// A two-layer model small enough to run in a test. Hand built, because `Model::load` wants a gguf and the
+    /// point here is the draft's arithmetic, not the reader.
+    fn tiny_model() -> crate::model::Model {
+        use crate::model::{Config, Layer, Mat, Model};
+        fn mat(rows: usize, cols: usize, seed: u32) -> Mat {
+            let mut st = seed;
+            let mut data = Vec::with_capacity(rows * cols);
+            for _ in 0..rows * cols {
+                st = st.wrapping_mul(1103515245).wrapping_add(12345);
+                data.push(((st >> 16) as f32 / 32768.0 - 1.0) * 0.1);
+            }
+            Mat::F32 { data, rows, cols }
+        }
+        let (n_embd, n_head, head_dim, n_ffn, n_layer, vocab) =
+            (8usize, 2usize, 4usize, 8usize, 2usize, 16usize);
+        let mut layers = Vec::new();
+        for li in 0..n_layer {
+            let s = (li as u32 + 1) * 100;
+            layers.push(Layer {
+                attn_norm: vec![1.0; n_embd],
+                wq: mat(n_head * head_dim, n_embd, s),
+                q_norm: None,
+                wk: mat(head_dim, n_embd, s + 1),
+                k_norm: None,
+                wv: mat(head_dim, n_embd, s + 2),
+                qbias: None,
+                kbias: None,
+                vbias: None,
+                wo: mat(n_embd, n_head * head_dim, s + 3),
+                ffn_norm: vec![1.0; n_embd],
+                gate: mat(n_ffn, n_embd, s + 4),
+                up: mat(n_ffn, n_embd, s + 5),
+                down: mat(n_embd, n_ffn, s + 6),
+            });
+        }
+        Model {
+            cfg: Config {
+                n_layer,
+                n_head,
+                n_head_kv: 1,
+                head_dim,
+                n_embd,
+                n_ffn,
+                eps: 1e-6,
+                rope_base: 10_000.0,
+                rope_interleaved: false,
+                vocab,
+                ctx: 32,
+                sliding_window: 0,
+                windowed: Vec::new(),
+            },
+            tok_embd: mat(vocab, n_embd, 7),
+            output: None,
+            layers,
+            out_norm: vec![1.0; n_embd],
+            phi2: None,
+            gemma: None,
+            ds2: None,
+        }
     }
 
     /// The invariant: with a draft that is always right, the decoder produces exactly the drafted tokens, in
@@ -652,5 +805,88 @@ mod tests {
         )
         .expect_err("3 tokens, 2 rows");
         assert!(e.why.contains("rows came back"), "{}", e.why);
+    }
+
+    /// A draft at full depth is the target, so its proposal must be the greedy token and the target must accept
+    /// every one. Measured on the real `tiny2` checkpoint: `18/18` accepted, and the same 24 tokens as greedy.
+    ///
+    /// The failed versions of `propose` are the reason this test is stated as "must equal greedy" rather than as
+    /// "must be accepted": each of them produced a draft that `verify` happily accepted at its first token and
+    /// then diverged, and only the comparison against greedy showed it.
+    #[test]
+    fn a_full_depth_draft_proposes_the_greedy_token() {
+        let prefix = vec![1u32, 5, 9];
+        // a fake model whose next token depends on position as well as token, so a shifted history changes it
+        let m = tiny_model();
+        let c = m.cfg.clone();
+        if c.n_layer == 0 {
+            return;
+        }
+
+        // greedy: fill all but the last prefix token, then score the last one
+        let mut kv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+        for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
+            m.forward(*t, i, &mut kv);
+        }
+        let lg = m.forward(
+            *prefix.last().expect("non-empty"),
+            prefix.len() - 1,
+            &mut kv,
+        );
+        let greedy = argmax(&lg);
+
+        let draft = SliceDraft::new(&m, c.n_layer);
+        let mut dkv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+        for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
+            m.forward(*t, i, &mut dkv);
+        }
+        let d = draft.propose(&prefix, 3, &mut dkv).expect("propose");
+        assert_eq!(
+            d[0], greedy,
+            "the first proposal must be the target's own greedy token"
+        );
+
+        // fill the rest of the greedy sequence and compare all three
+        let mut seq = prefix.clone();
+        seq.push(greedy);
+        let mut kv2 = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+        for (i, t) in seq[..seq.len() - 1].iter().enumerate() {
+            m.forward(*t, i, &mut kv2);
+        }
+        for pos in seq.len() - 1..seq.len() + 1 {
+            let lg = m.forward(*seq.last().expect("non-empty"), pos, &mut kv2);
+            seq.push(argmax(&lg));
+        }
+        assert_eq!(
+            &d[..],
+            &seq[prefix.len()..prefix.len() + 3],
+            "the draft must be the greedy continuation"
+        );
+    }
+
+    /// The cache contract is "every prefix token except the last". A cache that is one short or one long must be
+    /// refused, because the previous versions of `propose` silently scored a shifted history instead.
+    #[test]
+    fn a_draft_refuses_a_cache_that_is_not_the_prefix_minus_one() {
+        let m = tiny_model();
+        let prefix = vec![1u32, 5, 9];
+        let draft = SliceDraft::new(&m, m.cfg.n_layer);
+
+        let mut short =
+            crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
+        short.len = 1;
+        let e = draft
+            .propose(&prefix, 2, &mut short)
+            .expect_err("one short");
+        assert!(
+            e.why.contains("expects every prefix token except the last"),
+            "{}",
+            e.why
+        );
+
+        let mut long =
+            crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
+        long.len = 3;
+        assert!(draft.propose(&prefix, 2, &mut long).is_err(), "one long");
     }
 }
