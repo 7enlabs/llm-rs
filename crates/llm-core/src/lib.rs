@@ -38,6 +38,7 @@ pub mod quality;
 pub mod quant;
 pub mod safetensors;
 pub mod safetensors_shards;
+pub mod speculative;
 pub mod stage;
 pub mod state;
 pub mod tensor_map;
