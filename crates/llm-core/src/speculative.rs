@@ -584,6 +584,71 @@ fn residual(p: &[f64], q: &[f64]) -> Result<Vec<f64>, Mismatch> {
     Ok(r)
 }
 
+/// A distribution prepared for repeated draws: the cumulative sums built once, then a binary search per sample.
+///
+/// [`draw`] walks the whole vector for every token, which is O(vocab) per token and the wrong shape for a
+/// 32 000-token vocabulary in a decode loop. This builds the same cumulative array once and searches it, so a
+/// decode pays O(vocab) once and O(log vocab) per token.
+///
+/// The chips are identical to `draw`: both pick the smallest index whose cumulative sum exceeds the uniform, and
+/// `a_categorical_draws_what_the_linear_one_does` compares them over the whole grid.
+#[derive(Debug, Clone)]
+pub struct Categorical {
+    cum: Vec<f64>,
+}
+
+impl Categorical {
+    /// Build from probabilities. A vector with no mass is refused: every draw from it is undefined.
+    pub fn new(dist: &[f64]) -> Result<Self, Mismatch> {
+        if dist.is_empty() {
+            return Err(Mismatch {
+                why: "an empty distribution has nothing to draw".into(),
+            });
+        }
+        let mut cum = Vec::with_capacity(dist.len());
+        let mut acc = 0.0;
+        for p in dist {
+            if *p < 0.0 || !p.is_finite() {
+                return Err(Mismatch {
+                    why: format!("probability {p} is not a probability"),
+                });
+            }
+            acc += p;
+            cum.push(acc);
+        }
+        if acc <= 0.0 {
+            return Err(Mismatch {
+                why: "every probability is zero".into(),
+            });
+        }
+        Ok(Self { cum })
+    }
+
+    /// Draw one index with a uniform in `[0, 1)`.
+    ///
+    /// The search finds the first cumulative sum strictly greater than `u`. The last slot with mass absorbs any
+    /// rounding that leaves the total a hair under one, which is the same fallback [`draw`] has and for the same
+    /// reason: returning an error there would make a valid distribution occasionally undrawable.
+    pub fn draw(&self, u: f64) -> u32 {
+        let want = u * self.cum[self.cum.len() - 1];
+        match self
+            .cum
+            .binary_search_by(|c| c.partial_cmp(&want).unwrap_or(std::cmp::Ordering::Less))
+        {
+            Ok(i) => (i + 1).min(self.cum.len() - 1) as u32,
+            Err(i) => i.min(self.cum.len() - 1) as u32,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.cum.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cum.is_empty()
+    }
+}
+
 /// Inverse-transform draw from a categorical distribution, using one uniform in `[0, 1)`.
 fn draw(dist: &[f64], u: f64) -> Result<u32, Mismatch> {
     if dist.is_empty() {
