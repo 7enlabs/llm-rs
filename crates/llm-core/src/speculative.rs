@@ -832,6 +832,74 @@ fn hash_key(tokens: &[u32]) -> u64 {
     h
 }
 
+/// Turns speculative decoding off when the draft stops earning its keep.
+///
+/// The measurement that motivates this: `--speculate` on a two-layer target ran at 812 tok/s against 2112 for
+/// plain greedy, because a draft that is the same size as the target costs as much as it saves. A caller cannot
+/// know that in advance for a given model and workload, so this watches the acceptance rate and gives up.
+///
+/// The rule is deliberately blunt. After `window` rounds, if the fraction of draft tokens the target accepted is
+/// below `floor`, speculation stops for the rest of the run. No re-enabling, no slow adaptation: a workload
+/// where acceptance collapsed once is a workload where the draft was wrong about, and flipping back and forth
+/// would spend the same target passes to discover that twice.
+#[derive(Debug, Clone)]
+pub struct SpeculationGate {
+    floor: f64,
+    window: usize,
+    rounds: usize,
+    drafted: usize,
+    accepted: usize,
+    off: bool,
+}
+
+impl SpeculationGate {
+    /// `floor` is a fraction (0.5 means half the drafted tokens must be accepted), `window` is how many rounds
+    /// to judge over. A window below 1 is raised to 1.
+    pub fn new(floor: f64, window: usize) -> Self {
+        Self {
+            floor: floor.clamp(0.0, 1.0),
+            window: window.max(1),
+            rounds: 0,
+            drafted: 0,
+            accepted: 0,
+            off: false,
+        }
+    }
+
+    /// Whether speculation should still run.
+    pub fn is_on(&self) -> bool {
+        !self.off
+    }
+
+    /// Record one round's result. Returns whether speculation is still on afterwards.
+    pub fn record(&mut self, drafted: usize, accepted: usize) -> bool {
+        if self.off {
+            return false;
+        }
+        self.rounds += 1;
+        self.drafted += drafted;
+        self.accepted += accepted;
+        if self.rounds >= self.window {
+            let rate = self.accepted as f64 / self.drafted.max(1) as f64;
+            // a round that drafted nothing is not evidence either way; it counts toward the window but the
+            // rate it produces is zero, which is the right answer: nothing was accepted.
+            if rate < self.floor {
+                self.off = true;
+            }
+        }
+        !self.off
+    }
+
+    /// The running rate, for a caller that wants to report it.
+    pub fn rate(&self) -> f64 {
+        self.accepted as f64 / self.drafted.max(1) as f64
+    }
+
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+}
+
 #[cfg(test)]
 #[path = "speculative_tests.rs"]
 mod tests;

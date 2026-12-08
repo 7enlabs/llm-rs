@@ -932,3 +932,52 @@ fn an_ngram_draft_proposes_without_the_target_in_the_loop() {
     // 30 was seen, but 40 followed 20,30; the table has that, so the second step continues
     assert_eq!(out, vec![30, 40]);
 }
+
+/// The gate stays on while acceptance holds and turns off once it does not.
+#[test]
+fn the_gate_turns_off_when_acceptance_is_low() {
+    // floor 0.5 over 3 rounds: 6 of 9 accepted is 0.67, stays on
+    let mut g = SpeculationGate::new(0.5, 3);
+    for _ in 0..3 {
+        assert!(g.record(3, 2), "acceptance is holding");
+    }
+    assert!(g.is_on());
+    assert!((g.rate() - 2.0 / 3.0).abs() < 1e-9);
+
+    // and a gate that sees one accepted in nine turns off at the window
+    let mut h = SpeculationGate::new(0.5, 3);
+    h.record(3, 0);
+    h.record(3, 0);
+    assert!(h.is_on(), "two rounds is not the window yet");
+    assert!(
+        !h.record(3, 1),
+        "the third round closes the window below the floor"
+    );
+    assert!(!h.is_on());
+    assert_eq!(h.rounds(), 3);
+}
+
+/// Once off it stays off, and later good rounds do not resurrect it.
+#[test]
+fn a_gate_that_turned_off_stays_off() {
+    let mut g = SpeculationGate::new(0.9, 1);
+    assert!(!g.record(4, 1), "one accepted of four is under the floor");
+    assert!(
+        !g.record(4, 4),
+        "a perfect round afterwards must not turn it back on"
+    );
+    assert!(!g.is_on());
+    // a record taken after the gate is off returns early, so the round is not counted: the gate has stopped
+    // gathering evidence, which is the point of turning off rather than adapting
+    assert_eq!(g.rounds(), 1);
+}
+
+/// A floor of zero never turns off, which is the way to say "always speculate".
+#[test]
+fn a_zero_floor_never_turns_off() {
+    let mut g = SpeculationGate::new(0.0, 1);
+    for _ in 0..10 {
+        assert!(g.record(5, 0), "nothing was accepted and the floor is zero");
+    }
+    assert!(g.is_on());
+}
