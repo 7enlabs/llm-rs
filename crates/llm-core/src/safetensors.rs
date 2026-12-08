@@ -30,6 +30,10 @@ pub enum Dtype {
     I8,
     U8,
     Bool,
+    /// An 8-bit float. It carries no f32 conversion here: the only reader that wants it is NVFP4's scale tensor,
+    /// which decodes it with `crate::nvfp4::scale_from_u8` because that function knows the halving and the
+    /// zero/NaN patterns the format needs. Exposing it as a `Dtype` is what lets the header parse.
+    F8E4M3,
 }
 
 impl Dtype {
@@ -45,6 +49,7 @@ impl Dtype {
             "I8" => Dtype::I8,
             "U8" => Dtype::U8,
             "BOOL" => Dtype::Bool,
+            "F8_E4M3" => Dtype::F8E4M3,
             _ => return None,
         })
     }
@@ -55,7 +60,7 @@ impl Dtype {
             Dtype::F64 | Dtype::I64 => 8,
             Dtype::F32 | Dtype::I32 => 4,
             Dtype::F16 | Dtype::BF16 | Dtype::I16 => 2,
-            Dtype::I8 | Dtype::U8 | Dtype::Bool => 1,
+            Dtype::I8 | Dtype::U8 | Dtype::Bool | Dtype::F8E4M3 => 1,
         }
     }
 
@@ -71,6 +76,7 @@ impl Dtype {
             Dtype::I8 => "I8",
             Dtype::U8 => "U8",
             Dtype::Bool => "BOOL",
+            Dtype::F8E4M3 => "F8_E4M3",
         }
     }
 }
@@ -499,8 +505,14 @@ mod tests {
             assert_eq!(d.size(), width, "{name}");
             assert_eq!(d.name(), name);
         }
+        // F8_E4M3 is supported because NVFP4's scale tensor uses it; every other float width stays refused
+        assert_eq!(
+            Dtype::parse("F8_E4M3"),
+            Some(Dtype::F8E4M3),
+            "an NVFP4 scale tensor"
+        );
         assert!(
-            Dtype::parse("F8_E4M3").is_none(),
+            Dtype::parse("F4_E2M1").is_none(),
             "unsupported dtypes are refused, not guessed"
         );
     }
@@ -529,5 +541,25 @@ mod tests {
             let p = write_file(&d, header, &[]);
             assert!(read_header(&p).is_err(), "accepted {header}");
         }
+    }
+
+    /// An NVFP4 scale tensor is `F8_E4M3`, and the header has to parse for the loader to reach it. The bytes are
+    /// kept as bytes: `crate::nvfp4::scale_from_u8` decodes them, because it knows the halving and the zero/NaN
+    /// patterns the format needs and a generic f8 conversion does not.
+    #[test]
+    fn an_f8_e4m3_tensor_parses_and_keeps_its_bytes() {
+        let d = Dtype::parse("F8_E4M3").expect("an NVFP4 scale tensor is this type");
+        assert_eq!(d.size(), 1);
+        assert_eq!(d.name(), "F8_E4M3");
+        let header = r#"{"s":{"dtype":"F8_E4M3","shape":[2,3],"data_offsets":[0,6]}}"#;
+        // `parse_header` takes the JSON bytes; the length prefix is read by `read_header`, which needs a file.
+        let st = parse_header(header.as_bytes()).expect("header");
+        let t = st.tensors.iter().find(|t| t.name == "s").expect("tensor");
+        assert_eq!(t.n_elements(), 6, "one byte per value");
+        assert_eq!(
+            t.shape,
+            vec![2, 3],
+            "the shape is kept, a scale tensor is row major"
+        );
     }
 }
