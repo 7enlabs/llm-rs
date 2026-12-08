@@ -2375,6 +2375,26 @@ impl Model {
         self.forward_pooled(token, pos, kv, None)
     }
 
+    /// The same step, also returning which experts the router picked, for `expert_cache::simulate`.
+    ///
+    /// Only a mixture model has routing; every other family returns an empty trace rather than an error,
+    /// because a caller that asks a dense model for its routing has asked a question with the answer "none"
+    /// and not made a mistake.
+    pub fn forward_routing(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+    ) -> (Vec<f32>, Vec<crate::expert_cache::ExpertId>) {
+        if let Some(d) = &self.ds2 {
+            let mut log = Vec::new();
+            let out = d.forward_logging_public(token, pos, pool, Some(&mut log));
+            return (out, log);
+        }
+        (self.forward_pooled(token, pos, kv, pool), Vec::new())
+    }
+
     /// Same step, splitting every matmul across the pool when one is given.
     pub fn forward_pooled(
         &self,
@@ -2390,7 +2410,7 @@ impl Model {
             return self.forward_phi2(token, pos, kv, pool, pa);
         }
         if let Some(d) = &self.ds2 {
-            return d.forward(token, pos, pool);
+            return d.forward_logging_public(token, pos, pool, None);
         }
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
