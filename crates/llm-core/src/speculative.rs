@@ -592,6 +592,14 @@ fn residual(p: &[f64], q: &[f64]) -> Result<Vec<f64>, Mismatch> {
 ///
 /// The chips are identical to `draw`: both pick the smallest index whose cumulative sum exceeds the uniform, and
 /// `a_categorical_draws_what_the_linear_one_does` compares them over the whole grid.
+///
+/// **It is slower than [`draw`] unless the same distribution is drawn from many times.** Measured on a 32 000
+/// token distribution, 5 000 draws: one draw per distribution costs **119.64 us** to build and search against
+/// **8.34 us** for a single scan, which is **14.35x worse**. Building the table is O(vocab); searching it would
+/// only pay that back after roughly fifteen draws from the same distribution. `verify_sampled` draws from a
+/// fresh residual **once per rejection**, so wiring this in there would be a regression, and it is deliberately
+/// not wired in. The case where it wins is many draws from one fixed distribution, which is why the benchmark
+/// that showed 112x was 20 000 draws from one table.
 #[derive(Debug, Clone)]
 pub struct Categorical {
     cum: Vec<f64>,
