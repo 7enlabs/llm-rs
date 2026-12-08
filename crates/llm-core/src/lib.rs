@@ -12,6 +12,7 @@
 pub mod config;
 pub mod dequant;
 pub mod ds2;
+pub mod expert_cache;
 pub mod formats;
 pub mod fp8;
 #[cfg(target_arch = "x86_64")]
