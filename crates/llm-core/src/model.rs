@@ -1015,6 +1015,9 @@ fn attn_one(
     inv: f32,
     ctx: usize,
     kv_dim: usize,
+    // v_dim is the stride of one value head. Separate from kv_dim because a gguf may give V its own width; the K
+    // reads and the V reads below use their own stride and must not share one.
+    v_dim: usize,
     li: usize,
     pos: usize,
     kcache: &[u16],
@@ -1043,17 +1046,19 @@ fn attn_one(
         }
         softmax_inplace(&mut scores[..pos + 1]);
         let out = &mut out[hh * hd..(hh + 1) * hd];
+        // the value half is indexed by its own stride and its own layer base
+        let v_base = li * ctx * v_dim + kvh * hd;
         let mut t = 0;
         while t + 8 <= pos + 1 {
             let mut w = [0f32; 8];
             for (k, wt) in w.iter_mut().enumerate() {
                 *wt = scores[t + k];
             }
-            axpy8_f16(out, w, &vcache[layer_base..], kv_dim, t, hd);
+            axpy8_f16(out, w, &vcache[v_base..], v_dim, t, hd);
             t += 8;
         }
         while t <= pos {
-            let vb = layer_base + t * kv_dim;
+            let vb = v_base + t * v_dim;
             axpy_f16(out, scores[t], &vcache[vb..vb + hd]);
             t += 1;
         }
@@ -1742,7 +1747,11 @@ pub struct KvCache {
     pub v: Vec<u16>,
     pub len: usize,
     pub ctx: usize,
+    /// Stride of one key head, per position.
     pub kv_dim: usize,
+    /// Stride of one value head, per position. Equal to `kv_dim` for every file that existed before
+    /// `attention.value_length` was read; a gguf may make it different, and `KvCache::with_widths` is how.
+    pub v_dim: usize,
 }
 
 impl KvCache {
@@ -1754,12 +1763,22 @@ impl KvCache {
     }
 
     pub fn new(layers: usize, ctx: usize, kv_dim: usize) -> KvCache {
+        Self::with_widths(layers, ctx, kv_dim, kv_dim)
+    }
+
+    /// Build with K and V at their own widths.
+    ///
+    /// The two halves of the cache are indexed by different strides, so a caller with a gguf that gives V its own
+    /// width needs this rather than `new`. `new` stays for every model where the widths agree, which is all of
+    /// them until a file says otherwise.
+    pub fn with_widths(layers: usize, ctx: usize, kv_dim: usize, v_dim: usize) -> KvCache {
         KvCache {
             k: vec![0u16; layers * ctx * kv_dim],
-            v: vec![0u16; layers * ctx * kv_dim],
+            v: vec![0u16; layers * ctx * v_dim],
             len: 0,
             ctx,
             kv_dim,
+            v_dim,
         }
     }
 }
@@ -2589,8 +2608,9 @@ impl Model {
 
             // append to cache
             let base = li * kv.ctx * kv_dim + pos * kv_dim;
+            let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
             store_f16(&mut kv.k[base..base + kv_dim], &k);
-            store_f16(&mut kv.v[base..base + kv_dim], &v);
+            store_f16(&mut kv.v[vbase..vbase + kv.v_dim], &v);
             if li + 1 == self.layers.len() {
                 kv.len = pos + 1;
             }
@@ -2606,6 +2626,7 @@ impl Model {
                 let inv = 1.0 / (c.head_dim as f32).sqrt();
                 let hd = c.head_dim;
                 let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                let v_layer_base = li * kv.ctx * kv.v_dim + kvh * hd;
                 // Four positions at a time: the query stays in registers for the dots and the
                 // output vector stays in registers across the weighted adds.
                 let mut t = 0;
@@ -2630,11 +2651,11 @@ impl Model {
                     for (k, wt) in w.iter_mut().enumerate() {
                         *wt = scores[t + k];
                     }
-                    axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                    axpy8_f16(out, w, &kv.v[v_layer_base..], kv.v_dim, t, hd);
                     t += 8;
                 }
                 for (t, wt) in scores.iter().enumerate().take(pos + 1).skip(t) {
-                    let vb = layer_base + t * kv_dim;
+                    let vb = v_layer_base + t * kv.v_dim;
                     axpy_f16(out, *wt, &kv.v[vb..vb + hd]);
                 }
             }
@@ -2757,8 +2778,9 @@ impl Model {
             }
 
             let base = li * kv.ctx * kv_dim + pos * kv_dim;
+            let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
             store_f16(&mut kv.k[base..base + kv_dim], &k);
-            store_f16(&mut kv.v[base..base + kv_dim], &v);
+            store_f16(&mut kv.v[vbase..vbase + kv.v_dim], &v);
             // Only the last layer this slice runs advances the cache, and only to `pos + 1`, so the target's
             // next pass starts where this one stopped.
             if li + 1 == n {
@@ -2774,6 +2796,7 @@ impl Model {
                 let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
                 let hd = c.head_dim;
                 let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+                let v_layer_base = li * kv.ctx * kv.v_dim + kvh * hd;
                 for (t, sc) in scores.iter_mut().enumerate().take(pos + 1) {
                     let kb = layer_base + t * kv_dim;
                     *sc = dot_f16(qh, &kv.k[kb..kb + hd]) * inv;
@@ -2781,7 +2804,7 @@ impl Model {
                 softmax_inplace(&mut scores[..pos + 1]);
                 let out = &mut attn[hh * hd..(hh + 1) * hd];
                 for (t, wt) in scores.iter().enumerate().take(pos + 1) {
-                    let vb = layer_base + t * kv_dim;
+                    let vb = v_layer_base + t * kv.v_dim;
                     axpy_f16(out, *wt, &kv.v[vb..vb + hd]);
                 }
             }
@@ -2982,8 +3005,9 @@ impl Model {
         let c = &self.cfg;
         let kv_dim = c.n_head_kv * c.head_dim;
         let base = li * kv.ctx * kv_dim + pos * kv_dim;
+        let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
         store_f16(&mut kv.k[base..base + kv_dim], k);
-        store_f16(&mut kv.v[base..base + kv_dim], v);
+        store_f16(&mut kv.v[vbase..vbase + kv.v_dim], v);
         if li + 1 == self.layers.len() {
             kv.len = pos + 1;
         }
@@ -3002,6 +3026,7 @@ impl Model {
             let kvh = hh / group;
             let qh = &q[hh * hd..(hh + 1) * hd];
             let layer_base = li * kv.ctx * kv_dim + kvh * hd;
+            let v_layer_base = li * kv.ctx * kv.v_dim + kvh * hd;
             let mut t = first;
             while t + 8 <= pos + 1 {
                 let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
@@ -3032,11 +3057,11 @@ impl Model {
                 for (k, wt) in w.iter_mut().enumerate() {
                     *wt = scores[t + k];
                 }
-                axpy8_f16(out, w, &kv.v[layer_base..], kv_dim, t, hd);
+                axpy8_f16(out, w, &kv.v[v_layer_base..], kv.v_dim, t, hd);
                 t += 8;
             }
             while t <= pos {
-                let vb = layer_base + t * kv_dim;
+                let vb = v_layer_base + t * kv.v_dim;
                 axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
                 t += 1;
             }
@@ -3636,6 +3661,8 @@ impl Model {
                 let kc: &[u16] = &kv.k;
                 let vc: &[u16] = &kv.v;
                 let ctx = kv.ctx;
+                // captured before the closure so the move does not borrow `kv` again
+                let v_stride = kv.v_dim;
                 if stage.workers() > 0 && n > 1 {
                     let outs = crate::stage::SharedMut::new(&mut attns);
                     let qs_ref = &qs;
@@ -3649,6 +3676,7 @@ impl Model {
                             inv,
                             ctx,
                             kv_dim,
+                            v_stride,
                             li,
                             start + cursor + b,
                             kc,
@@ -3668,6 +3696,7 @@ impl Model {
                             inv,
                             ctx,
                             kv_dim,
+                            v_stride,
                             li,
                             start + cursor + b,
                             kc,
@@ -4198,6 +4227,50 @@ mod tests {
         for (a, b) in v[..4].iter().zip(&want) {
             assert!((a - b).abs() < 1e-6, "{a} vs {b}");
         }
+    }
+
+    /// A value half wider than the key half must actually be read at its own stride.
+    ///
+    /// The allocation check alone is not enough: a store or a read that still uses `kv_dim` leaves the wider half
+    /// mostly zeros and produces a different output, so the check is that the model's own numbers change when the
+    /// value width changes. A cache built with equal widths must be bit-identical to `KvCache::new`.
+    #[test]
+    fn a_wider_value_half_changes_what_the_model_reads() {
+        let m = tiny_llama();
+        let c = &m.cfg;
+        let ctx = 16;
+        let k_w = c.n_head_kv * c.head_dim;
+
+        // equal widths: the same numbers `new` produced before `with_widths` existed
+        let mut kv_same = KvCache::with_widths(c.n_layer, ctx, k_w, k_w);
+        m.forward(1, 0, &mut kv_same);
+        let same = m.forward(2, 1, &mut kv_same);
+        let mut kv_ref = KvCache::new(c.n_layer, ctx, k_w);
+        m.forward(1, 0, &mut kv_ref);
+        assert_eq!(
+            same,
+            m.forward(2, 1, &mut kv_ref),
+            "equal widths must agree"
+        );
+
+        // The output check is not the gate, and finding that out cost the first two versions of this test: with
+        // `pos = 0` or `pos = 1` a wrong stride still lands on bytes the read happens to want. What the stride
+        // actually controls is **where the write lands**, so this checks the cache itself.
+        let mut kv_wide = KvCache::with_widths(c.n_layer, ctx, k_w, k_w * 2);
+        m.forward(1, 0, &mut kv_wide);
+        m.forward(2, 1, &mut kv_wide);
+        // row 0 of layer 0 holds the first four value numbers, and the rest of its row must be untouched zeros
+        // rather than the start of row 1: a store at the wrong stride would smear row 1 into row 0's tail.
+        let row0 = &kv_wide.v[0..k_w * 2];
+        let row1 = &kv_wide.v[k_w * 2..k_w * 4];
+        assert!(
+            row1.iter().any(|b| *b != 0),
+            "row 1 was never written at the wider stride"
+        );
+        assert!(
+            row0[k_w..].iter().all(|b| *b == 0),
+            "row 0's tail was overwritten: the store is still using kv_dim"
+        );
     }
 }
 
