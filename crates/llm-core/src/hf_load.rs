@@ -139,6 +139,12 @@ impl TensorLocator {
 pub struct Loaded {
     /// Every tensor, by the name the plan asked for.
     pub tensors: BTreeMap<String, Vec<f32>>,
+    /// The shape each tensor was stored with, exactly as the file declared it.
+    ///
+    /// Kept because the element count cannot tell a matrix from its transpose: `[32, 16]` and `[16, 32]`
+    /// hold the same values. A build that only compares counts loads a transposed projection and runs it,
+    /// and the forward pass indexes rows where the file meant columns.
+    pub shapes: BTreeMap<String, Vec<u64>>,
     /// Names the checkpoint carries that the plan did not ask for. Usually harmless (rotary tables that
     /// transformers recomputes), and reported rather than refused.
     pub unexpected: Vec<String>,
@@ -147,6 +153,11 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// The shape a tensor was stored with, or `None` when the checkpoint did not carry it.
+    pub fn shape(&self, name: &str) -> Option<&[u64]> {
+        self.shapes.get(name).map(|s| s.as_slice())
+    }
+
     /// One tensor, or the message naming what was missing.
     pub fn get(&self, name: &str) -> io::Result<&[f32]> {
         self.tensors
@@ -289,6 +300,7 @@ pub fn load(cfg: &ModelConfig, dir: &Path) -> io::Result<Loaded> {
     let where_is = TensorLocator::open(dir)?;
 
     let mut tensors = BTreeMap::new();
+    let mut shapes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut headers: BTreeMap<PathBuf, Safetensors> = BTreeMap::new();
     for e in &plan {
         let path = where_is.path_of(&e.name).ok_or_else(|| {
@@ -336,6 +348,7 @@ pub fn load(cfg: &ModelConfig, dir: &Path) -> io::Result<Loaded> {
             )));
         }
         let v = read_tensor_f32(&path, header, t)?;
+        shapes.insert(e.name.clone(), t.shape.clone());
         tensors.insert(e.name.clone(), v);
     }
 
@@ -353,6 +366,7 @@ pub fn load(cfg: &ModelConfig, dir: &Path) -> io::Result<Loaded> {
 
     Ok(Loaded {
         tensors,
+        shapes,
         unexpected,
         tied: cfg.tie_word_embeddings,
     })
