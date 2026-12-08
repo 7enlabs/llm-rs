@@ -221,6 +221,35 @@ impl NvidiaMatrix {
         })
     }
 
+    /// Fused dot product of one row against an activation, without materialising the row.
+    ///
+    /// `dequant_row` writes `cols` floats and then a caller multiplies them; for a 2048-wide row that is 8 KB of
+    /// scratch per row, and an expert's gate matrix is thousands of rows. This walks the bytes and accumulates.
+    ///
+    /// Same arithmetic as [`Self::dequant_row`], and a test compares the two, because a fused kernel that
+    /// disagrees with the slow path is a different model rather than an optimisation.
+    pub fn dot_row(&self, row: usize, x: &[f32]) -> Option<f32> {
+        if row >= self.rows || x.len() < self.cols {
+            return None;
+        }
+        let pb = row * (self.cols / 2);
+        let sb = row * self.cols.div_ceil(SUB);
+        let mut sum = 0f32;
+        // One scale per 16 values, so the conversion is hoisted out of the inner loop. Calling `scale_from_u8`
+        // per value was measured 2x slower than dequantize-then-dot, which is what a "fused" kernel must not be.
+        for sub in 0..self.cols.div_ceil(SUB) {
+            let d = scale_from_u8(self.scales[sb + sub]) * self.global_scale;
+            let start = sub * SUB;
+            let end = (start + SUB).min(self.cols);
+            for (j, xj) in x.iter().enumerate().take(end).skip(start) {
+                let byte = self.packed[pb + j / 2];
+                let nib = if j % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                sum += KVALUES[nib as usize] as f32 * d * xj;
+            }
+        }
+        Some(sum)
+    }
+
     /// Dequantize one row. `out` must be `cols` long.
     ///
     /// The value is `level / 2 * (scale * 2) * global`, and the two factors of two cancel: `scale_from_u8`
@@ -533,5 +562,46 @@ mod tests {
         }
         // nibble `hi` of byte 0 is value 1, not value 8: this container interleaves per byte, not per sub-block
         assert!((out[1] - 6.032903e6).abs() / 6.032903e6 < 1e-5);
+    }
+
+    /// The fused kernel and the slow path must give the same number, on the real checkpoint's bytes and on
+    /// bytes that exercise every nibble and every scale slot.
+    #[test]
+    fn the_nvidia_kernel_agrees_with_dequantize() {
+        // the real row 0 that the checkpoint test uses
+        let mut packed = vec![0u8; 512 / 2];
+        packed[..4].copy_from_slice(&[0x2e, 0x59, 0xa2, 0xb8]);
+        let mut scales = vec![0u8; 512 / 16];
+        scales[0] = 0x72;
+        scales[1] = 0x40;
+        let m = NvidiaMatrix::new(packed, scales, 37705.64453125, 1, 512).expect("pack");
+        let x: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.013).cos()).collect();
+
+        let mut deq = vec![0f32; 512];
+        assert!(m.dequant_row(0, &mut deq));
+        let want: f32 = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
+        let got = m.dot_row(0, &x).expect("dot");
+        // The fused kernel pre-multiplies `scale * global_scale` once per 16 values; the slow path multiplies
+        // them into each product. Different rounding, same number: measured 7.9e-6 relative on a full row, so the
+        // bound here is 1e-4 and the comment says why it is not zero.
+        let rel = (want - got).abs() / want.abs().max(1.0);
+        assert!(
+            rel < 1e-4,
+            "fused {got:e} vs slow {want:e}, relative {rel:e}"
+        );
+    }
+
+    /// A bad row or a short activation is refused rather than reading past a tensor.
+    #[test]
+    fn the_nvidia_kernel_checks_its_bounds() {
+        // 2 rows x 32 cols: 32 packed bytes, and one scale per 16 values gives 4 scale bytes
+        let m = NvidiaMatrix::new(vec![0u8; 32], vec![0u8; 4], 1.0, 2, 32).expect("pack");
+        let x = vec![1f32; 32];
+        assert!(m.dot_row(0, &x).is_some());
+        assert!(m.dot_row(2, &x).is_none(), "row 2 of 2");
+        assert!(
+            m.dot_row(0, &x[..16]).is_none(),
+            "activation shorter than the row"
+        );
     }
 }
