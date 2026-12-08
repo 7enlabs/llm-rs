@@ -267,6 +267,7 @@ mod layer_tests {
             attn: AttnBlock {
                 d,
                 n_head,
+                n_head_kv: n_head,
                 wq: vals(d * d, 400, -0.5, 0.5),
                 wk: vals(d * d, 401, -0.5, 0.5),
                 wv: vals(d * d, 402, -0.5, 0.5),

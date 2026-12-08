@@ -161,6 +161,7 @@ mod tests {
                 attn: AttnBlock {
                     d,
                     n_head: 2,
+                    n_head_kv: 2,
                     wq: rnd(d * d),
                     wk: rnd(d * d),
                     wv: rnd(d * d),
