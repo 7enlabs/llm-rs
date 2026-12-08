@@ -98,7 +98,11 @@ fn a_run_on_a_generated_checkpoint_reports_a_loss_that_moved() {
         moved > 0,
         "no parameter moved, so the update never landed:\n{out}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    if std::env::var("LLMRS_KEEP_FIXTURE").is_ok() {
+        eprintln!("kept fixture: {}", dir.display());
+    } else {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A file with no tokenizer is refused with a reason, not a panic or a zero-filled model.
