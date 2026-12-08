@@ -112,6 +112,96 @@ pub fn axpy_e4m3(out: &mut [f32], w: f32, v: &[u8]) {
     }
 }
 
+/// Which layers store their keys and values in one byte.
+///
+/// Amazon ships this as a flag on Ergo: fp8 on the global attention layers, f16 on the sliding-window ones,
+/// which is how they report nearly double KV capacity at BF16 parity. The reason a *selective* policy beats
+/// a uniform one is measured in this crate: a one byte cache moves a logit by about 1.6e-3, which is fine
+/// for a layer whose context is long and redundant, and not fine for a layer the model leans on for exact
+/// recall.
+///
+/// This type is the decision only. Applying it means the cache holds two element types, which is the next
+/// PR; here it is a value a caller can compute, print and test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPolicy {
+    /// One bit per layer: true means fp8, false means f16.
+    fp8: Vec<bool>,
+}
+
+impl LayerPolicy {
+    /// Every layer in one byte.
+    pub fn all_fp8(n_layer: usize) -> LayerPolicy {
+        LayerPolicy {
+            fp8: vec![true; n_layer],
+        }
+    }
+
+    /// No layer in one byte: the current behaviour.
+    pub fn all_f16(n_layer: usize) -> LayerPolicy {
+        LayerPolicy {
+            fp8: vec![false; n_layer],
+        }
+    }
+
+    /// The Ergo shape: every layer but the first `keep_f16` is fp8.
+    ///
+    /// The first layers are where the model builds its representation, and their keys carry the most
+    /// distinct information; the later layers are closer to the output and their keys are more redundant.
+    /// Keeping the first layers at f16 is the cheap version of the rule Ergo applies by attention type.
+    pub fn from_layer(n_layer: usize, keep_f16: usize) -> LayerPolicy {
+        LayerPolicy {
+            fp8: (0..n_layer).map(|i| i >= keep_f16).collect(),
+        }
+    }
+
+    /// Read a policy from a list of layer indices that stay f16: `"0,1,12"`.
+    pub fn parse(n_layer: usize, keep_f16: &str) -> Result<LayerPolicy, String> {
+        let mut fp8 = vec![true; n_layer];
+        for part in keep_f16.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let i: usize = part
+                .parse()
+                .map_err(|_| format!("{part:?} is not a layer index"))?;
+            if i >= n_layer {
+                return Err(format!("layer {i} is outside 0..{n_layer}"));
+            }
+            fp8[i] = false;
+        }
+        Ok(LayerPolicy { fp8 })
+    }
+
+    pub fn is_fp8(&self, layer: usize) -> bool {
+        self.fp8.get(layer).copied().unwrap_or(false)
+    }
+
+    pub fn n_layer(&self) -> usize {
+        self.fp8.len()
+    }
+
+    /// Bytes the cache needs for `ctx` positions, given the width of one position's keys plus values.
+    ///
+    /// This is the number the policy exists to change, so it is a function rather than a comment.
+    pub fn cache_bytes(&self, ctx: usize, kv_dim: usize) -> usize {
+        let per_layer = ctx * kv_dim;
+        self.fp8
+            .iter()
+            .map(|&one_byte| if one_byte { per_layer } else { per_layer * 2 })
+            .sum()
+    }
+
+    /// How much smaller than an all-f16 cache this policy is.
+    pub fn saving(&self, ctx: usize, kv_dim: usize) -> f64 {
+        let all16 = ctx * kv_dim * 2 * self.fp8.len();
+        if all16 == 0 {
+            return 0.0;
+        }
+        1.0 - self.cache_bytes(ctx, kv_dim) as f64 / all16 as f64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +361,54 @@ mod tests {
             let want = 0.375 * e4m3_to_f32(k[i]);
             assert!((o - want).abs() < 1e-6, "axpy index {i}: {o} vs {want}");
         }
+    }
+
+    /// A policy has to answer "how much memory does this save" without the caller re-deriving it, and the
+    /// answer must agree with the measurement: every layer in one byte is exactly half.
+    #[test]
+    fn the_policy_reports_the_saving_it_actually_makes() {
+        let p = LayerPolicy::all_fp8(27);
+        // 27 layers, 16 kv heads of 192 values, 32K context
+        let (ctx, kv_dim) = (32768usize, 16 * 192);
+        assert_eq!(
+            p.cache_bytes(ctx, kv_dim),
+            ctx * kv_dim * 27,
+            "one byte a value"
+        );
+        assert!((p.saving(ctx, kv_dim) - 0.5).abs() < 1e-12);
+
+        let half = LayerPolicy::from_layer(27, 13);
+        // 14 layers in one byte, 13 at two: 1 - (14 + 26) / 54 = 0.2593
+        assert!(
+            (half.saving(ctx, kv_dim) - 0.2593).abs() < 0.001,
+            "13 of 27 at f16"
+        );
+
+        let none = LayerPolicy::all_f16(27);
+        assert_eq!(none.saving(ctx, kv_dim), 0.0);
+        assert_eq!(none.cache_bytes(ctx, kv_dim), ctx * kv_dim * 27 * 2);
+    }
+
+    /// The layer list is what a user types, so a bad one has to be an error with the layer named, not a
+    /// silent default that quietly keeps everything at f16.
+    #[test]
+    fn a_bad_layer_list_is_refused() {
+        let p = LayerPolicy::parse(27, "0,1,12").expect("valid");
+        assert!(!p.is_fp8(0));
+        assert!(!p.is_fp8(1));
+        assert!(!p.is_fp8(12));
+        assert!(p.is_fp8(2));
+        assert!(p.is_fp8(26));
+
+        assert!(
+            LayerPolicy::parse(27, "27").is_err(),
+            "layer 27 does not exist in a 27 layer model"
+        );
+        assert!(LayerPolicy::parse(27, "abc").is_err());
+        assert!(LayerPolicy::parse(27, "-1").is_err());
+        // an empty list means every layer in one byte, which is the useful default
+        let all = LayerPolicy::parse(4, "").expect("empty");
+        assert!((0..4).all(|i| all.is_fp8(i)));
     }
 
     /// The point of the format: half the bytes of f16 for a cache, with an error far below the attention
