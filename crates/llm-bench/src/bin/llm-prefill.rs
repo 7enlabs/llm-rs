@@ -88,7 +88,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let cfg = model.cfg;
+    let cfg = model.cfg.clone();
     let ctx = cfg.ctx.min(4096);
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
