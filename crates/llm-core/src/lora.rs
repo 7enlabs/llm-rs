@@ -50,10 +50,22 @@ pub struct Update {
 }
 
 impl Update {
+    /// Whether this update can be applied to a vector of this shape.
+    ///
+    /// A release build compiles `debug_assert` out, so the shape check has to be a real branch: an adapter whose
+    /// `d_in` does not match the projection it was looked up for would slice past the end of `a` and panic with
+    /// an index error that says nothing about LoRA. Measured on a mismatched adapter: `index out of bounds: the
+    /// len is 4096 but the index is 12288`.
+    pub fn fits(&self, x_len: usize, y_len: usize) -> bool {
+        self.d_in == x_len
+            && self.d_out == y_len
+            && self.a.len() == self.rank * self.d_in
+            && self.b.len() == self.d_out * self.rank
+    }
+
     /// `y += scale * B (A x)`, computed into `y` in place.
     pub fn apply_into(&self, x: &[f32], y: &mut [f32]) {
-        debug_assert_eq!(x.len(), self.d_in);
-        debug_assert_eq!(y.len(), self.d_out);
+        debug_assert!(self.fits(x.len(), y.len()), "{} does not fit", self.name);
         let mut t = vec![0f32; self.rank];
         for (r, tr) in t.iter_mut().enumerate() {
             let row = &self.a[r * self.d_in..(r + 1) * self.d_in];
@@ -273,21 +285,50 @@ impl Lora {
         self.updates.is_empty()
     }
 
-    /// Apply every update whose name is `blk.{layer}.{tag}`. A model with no adapter pays one branch.
-    pub fn apply(&self, layer: usize, tag: &str, x: &[f32], y: &mut [f32]) {
-        if self.updates.is_empty() {
-            return;
+    /// Apply every update whose **full name** matches, for adapters whose tensor names are not the engine's tags.
+    ///
+    /// `apply` builds `blk.{layer}.{tag}` because that is how this crate's own files are written. A llama.cpp
+    /// adapter carries names like `blk.3.ffn_down` or `blk.3.ssm_out`, which have no tag in `ds2.rs`; `invoke`
+    /// lets the caller pass the name it read from the file. Shapes are the same gate as `apply`.
+    pub fn invoke(&self, name: &str, x: &[f32], y: &mut [f32]) -> usize {
+        let mut applied = 0;
+        for u in &self.updates {
+            if u.name == name && u.fits(x.len(), y.len()) {
+                u.apply_into(x, y);
+                applied += 1;
+            }
         }
+        applied
+    }
+
+    /// The names this adapter carries, so a caller can see what it could apply before choosing.
+    pub fn names(&self) -> Vec<&str> {
+        self.updates.iter().map(|u| u.name.as_str()).collect()
+    }
+
+    /// Apply every update whose name is `blk.{layer}.{tag}`, and return how many were applied.
+    ///
+    /// An update whose shape does not match the projection is skipped, not applied: the adapters this reads come
+    /// from converters with their own naming, and a mismatched pair is common enough that panicking in release is
+    /// worse than the adapter doing nothing to that projection. The count is returned so a caller can notice that
+    /// an adapter loaded and then changed nothing.
+    pub fn apply(&self, layer: usize, tag: &str, x: &[f32], y: &mut [f32]) -> usize {
+        if self.updates.is_empty() {
+            return 0;
+        }
+        let mut applied = 0;
         let mut name = String::with_capacity(24);
         name.push_str("blk.");
         name.push_str(&layer.to_string());
         name.push('.');
         name.push_str(tag);
         for u in &self.updates {
-            if u.name == name {
+            if u.name == name && u.fits(x.len(), y.len()) {
                 u.apply_into(x, y);
+                applied += 1;
             }
         }
+        applied
     }
 }
 
@@ -510,6 +551,83 @@ mod tests {
         assert!(
             err.contains("lora_a") || err.contains("no lora"),
             "error was {err}"
+        );
+    }
+
+    /// An update whose shapes do not match the projection is skipped and counted, not applied.
+    ///
+    /// In a release build `debug_assert` is gone, so before this the mismatch reached the slice indexing and
+    /// panicked with `index out of bounds: the len is 4096 but the index is 12288` — a message that names no
+    /// adapter and points at no file.
+    #[test]
+    fn a_mismatched_update_is_skipped_and_counted() {
+        let u = Update {
+            name: "blk.0.attn_q".into(),
+            rank: 2,
+            d_in: 4,
+            d_out: 3,
+            scale: 1.0,
+            a: vec![0.5; 8],
+            b: vec![0.25; 6],
+        };
+        assert!(u.fits(4, 3));
+        assert!(!u.fits(8, 3), "a wider input must not fit");
+        assert!(!u.fits(4, 6), "a longer output must not fit");
+
+        let l = Lora { updates: vec![u] };
+        let mut good = vec![0f32; 3];
+        assert_eq!(
+            l.apply(0, "attn_q", &[1.0; 4], &mut good),
+            1,
+            "the matching call applies"
+        );
+        let mut wide = vec![0f32; 3];
+        assert_eq!(
+            l.apply(0, "attn_q", &[1.0; 8], &mut wide),
+            0,
+            "the mismatched call must not"
+        );
+        assert_eq!(wide, vec![0.0; 3], "and must leave the output alone");
+    }
+
+    /// An update whose own matrices are short for its declared rank is not applied either.
+    #[test]
+    fn a_short_matrix_does_not_fit() {
+        let u = Update {
+            name: "blk.0.attn_q".into(),
+            rank: 2,
+            d_in: 4,
+            d_out: 3,
+            scale: 1.0,
+            a: vec![0.5; 6], // one row short: 2 * 4 = 8 expected
+            b: vec![0.25; 6],
+        };
+        assert!(!u.fits(4, 3));
+        let l = Lora { updates: vec![u] };
+        let mut y = vec![0f32; 3];
+        assert_eq!(l.apply(0, "attn_q", &[1.0; 4], &mut y), 0);
+    }
+
+    /// `invoke` reaches a name without the caller having a tag for it, and returns what it reached.
+    #[test]
+    fn invoke_applies_by_full_name() {
+        let u = Update {
+            name: "blk.3.ffn_down".into(),
+            rank: 1,
+            d_in: 2,
+            d_out: 2,
+            scale: 1.0,
+            a: vec![1.0, 0.0],
+            b: vec![1.0, 1.0],
+        };
+        let l = Lora { updates: vec![u] };
+        assert_eq!(l.names(), vec!["blk.3.ffn_down"]);
+        let mut y = vec![0f32; 2];
+        assert_eq!(l.invoke("blk.3.ffn_down", &[2.0, 5.0], &mut y), 1);
+        assert_eq!(y, vec![2.0, 2.0], "A x = 2.0, then B scales by 1.0");
+        assert_eq!(
+            l.invoke("blk.9.ffn_down", &[2.0, 5.0], &mut vec![0f32; 2]),
+            0
         );
     }
 }
