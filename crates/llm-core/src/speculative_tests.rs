@@ -724,3 +724,56 @@ fn a_sampled_batched_round_refuses_a_bad_input() {
     .expect_err("token 9 outside a 4 token vocabulary");
     assert!(e.why.contains("outside the vocabulary"), "{}", e.why);
 }
+
+/// The logits-returning variant must propose the same tokens as the token-only one, from the same passes.
+///
+/// Two methods that ran the model separately could disagree by a rounding, and then a sampled round would verify
+/// tokens against probabilities that never produced them.
+#[test]
+fn the_logits_variant_proposes_the_same_tokens() {
+    use crate::model::KvCache;
+    let m = tiny_model();
+    let c = m.cfg.clone();
+    let prefix = vec![1u32, 5, 9];
+    let draft = SliceDraft::new(&m, c.n_layer);
+
+    let mut a = KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
+        m.forward(*t, i, &mut a);
+    }
+    let tokens_a = draft.propose(&prefix, 3, &mut a).expect("propose");
+
+    let mut b = KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
+        m.forward(*t, i, &mut b);
+    }
+    let (tokens_b, logits) = draft
+        .propose_with_logits(&prefix, 3, &mut b)
+        .expect("propose_with_logits");
+
+    assert_eq!(
+        tokens_a, tokens_b,
+        "the two paths must propose the same tokens"
+    );
+    assert_eq!(logits.len(), 3, "one row per drafted token");
+    for (i, lg) in logits.iter().enumerate() {
+        assert_eq!(lg.len(), c.vocab, "row {i} is a full vocabulary");
+        assert_eq!(
+            argmax(lg),
+            tokens_b[i],
+            "row {i} must argue for the token that was proposed"
+        );
+    }
+}
+
+/// The same contract check as `propose`: the cache holds every prefix token except the last.
+#[test]
+fn the_logits_variant_refuses_a_mismatched_cache() {
+    use crate::model::KvCache;
+    let m = tiny_model();
+    let draft = SliceDraft::new(&m, m.cfg.n_layer);
+    let prefix = vec![1u32, 5, 9];
+    let mut short = KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
+    short.len = 1;
+    assert!(draft.propose_with_logits(&prefix, 2, &mut short).is_err());
+}
