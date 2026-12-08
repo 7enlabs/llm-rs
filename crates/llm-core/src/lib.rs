@@ -29,6 +29,7 @@ pub mod q6k;
 pub mod q6k_v2;
 pub mod quality;
 pub mod quant;
+pub mod safetensors;
 pub mod stage;
 pub mod state;
 pub mod tensor_map;
