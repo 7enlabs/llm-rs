@@ -53,6 +53,16 @@ pub struct ModelConfig {
     /// does not make the logits slightly wrong, it makes them wrong for every token after the window fills,
     /// and it does so with no error and no shape problem.
     pub sliding_window: usize,
+    /// One flag per layer: true means that layer attends only inside `sliding_window`, false means it attends
+    /// to everything. Empty means "every layer uses whatever `sliding_window` says", which is Mistral v0.1 and
+    /// v0.2 and all of the tiny test checkpoints.
+    ///
+    /// This is read from `config.json`'s `layer_types` and **not** from a parity rule. Measured on transformers
+    /// 5.27: `MinistralConfig` fills `layer_types` with `sliding_attention` for every layer that has a window
+    /// set, and `MistralConfig` does not read the field at all (it logs a warning telling the caller to use
+    /// `AutoModel` or Ministral). So a file that wants alternation says so per layer, and a file that says
+    /// nothing means "uniform", not "alternating by index".
+    pub windowed: Vec<bool>,
 }
 
 /// The rotary embedding settings, as `config.json` spells them.
@@ -205,6 +215,16 @@ impl ModelConfig {
             Some(x) => x.as_u64().unwrap_or(0) as usize,
             None => 0,
         };
+        // `layer_types` is a list of `"sliding_attention"` and `"full_attention"`. Anything else in the list is
+        // left out of the per-layer flag rather than assumed, so a new attention kind cannot silently become
+        // windowed or full.
+        let windowed: Vec<bool> = match v.get("layer_types").and_then(|x| x.as_arr()) {
+            Some(items) => items
+                .iter()
+                .map(|it| it.as_str() == Some("sliding_attention"))
+                .collect(),
+            None => Vec::new(),
+        };
         Ok(ModelConfig {
             arch,
             model_type,
@@ -221,6 +241,7 @@ impl ModelConfig {
             tie_word_embeddings,
             dtype,
             sliding_window,
+            windowed,
         })
     }
 

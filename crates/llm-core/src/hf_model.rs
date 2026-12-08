@@ -85,6 +85,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         rope_interleaved: false,
         vocab: hf.vocab,
         sliding_window: hf.sliding_window,
+        windowed: hf.windowed.clone(),
         ctx: if hf.ctx == 0 { 4096 } else { hf.ctx },
     };
 
@@ -252,7 +253,13 @@ pub fn forward_exact(
         // Mistral's window: position `pos` attends to the last `sliding_window` positions and nothing older.
         // The offset is applied by masking the older scores rather than by slicing the cache, because the
         // cache is shared with the layers that do not window and a slice would need a second copy.
-        let first_visible = visible_from(pos, c.sliding_window);
+        // A layer either windows or it does not; an empty list means every layer follows `sliding_window`.
+        let window = if windowed_at(&c.windowed, i) {
+            c.sliding_window
+        } else {
+            0
+        };
+        let first_visible = visible_from(pos, window);
         for head in 0..c.n_head {
             let kv = head / group;
             let mut w = vec![0f32; n_pos];
@@ -386,6 +393,12 @@ fn shape_err(name: &str, got: usize, want: usize) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("{name} has {got} values, the config and the tensor map need {want}"),
     )
+}
+
+/// Does layer `i` use the window? An empty list means every layer does, which is what a checkpoint that never
+/// mentions `layer_types` asked for.
+fn windowed_at(windowed: &[bool], i: usize) -> bool {
+    windowed.get(i).copied().unwrap_or(true)
 }
 
 /// The first position a query at `pos` may attend to, given a window of `window` (0 means none).
@@ -655,5 +668,68 @@ mod tests {
             "a window wider than the sequence hides nothing"
         );
         assert_eq!(visible_from(0, 0), 0, "no window at all");
+    }
+
+    /// Per-layer windows, which is the difference between "Mistral" and "a config with `sliding_window`".
+    ///
+    /// Measured against `MinistralForCausalLM` (transformers 5.27), three configs on the same 2-layer weights:
+    ///
+    /// ```text
+    /// mixed vs both-windowed: max |d| 1.755e-1
+    /// mixed vs none-windowed: max |d| 1.703e-1
+    /// both  vs none-windowed: max |d| 2.312e-1
+    /// ```
+    ///
+    /// and the engine against it:
+    ///
+    /// ```text
+    /// engine(mix)  vs torch(mix)   worst 1.955e-7   OK
+    /// engine(mix)  vs torch(both)  worst 1.755e-1   FAIL
+    /// engine(both) vs torch(both)  OK
+    /// engine(none) vs torch(none)  OK
+    /// ```
+    ///
+    /// The same weights with three different `layer_types` give three different answers, so the field is not
+    /// decoration. Reading `sliding_window` alone, as the previous PR did, would pass the "both" and "none"
+    /// rows and fail the mixed one.
+    ///
+    /// Worth recording what was tried first: `MistralConfig` **ignores** `layer_types` completely. Loading the
+    /// same three configs through `MistralForCausalLM` gave `max |d| = 0.0` for all three pairs, and it logs a
+    /// warning telling the caller to use `AutoModel` or the Ministral classes. A reference built on it would
+    /// have "proved" that `layer_types` does nothing and sent this change in the wrong direction.
+    #[test]
+    fn each_layer_says_whether_it_windows() {
+        let base = QWEN3.replace(r#""model_type":"qwen3""#, r#""model_type":"mistral""#);
+        let with = |extra: &str| {
+            let text = base.replace(
+                r#""rms_norm_eps":1e-6"#,
+                &format!(r#""rms_norm_eps":1e-6,{extra}"#),
+            );
+            ModelConfig::parse(&text).expect("config")
+        };
+
+        // absent means every layer follows sliding_window
+        let uniform = with(r#""sliding_window":2"#);
+        assert!(uniform.windowed.is_empty(), "no layer_types means uniform");
+        assert!(windowed_at(&uniform.windowed, 0));
+        assert!(
+            windowed_at(&uniform.windowed, 7),
+            "an index past the end still defaults to windowed"
+        );
+
+        // an explicit list is honoured per layer
+        let mixed =
+            with(r#""sliding_window":2,"layer_types":["sliding_attention","full_attention"]"#);
+        assert_eq!(mixed.windowed, vec![true, false]);
+        assert!(windowed_at(&mixed.windowed, 0));
+        assert!(!windowed_at(&mixed.windowed, 1));
+
+        // and it survives build
+        let m = build(&mixed, &tiny(0.1)).expect("build");
+        assert_eq!(m.cfg.windowed, vec![true, false]);
+
+        // a name that is neither window kind is treated as full attention, not assumed windowed
+        let odd = with(r#""sliding_window":2,"layer_types":["full_attention","something_new"]"#);
+        assert_eq!(odd.windowed, vec![false, false]);
     }
 }
