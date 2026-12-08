@@ -1920,6 +1920,27 @@ impl Model {
             Err(_) if n_head > 0 => n_embd / n_head,
             Err(e) => return Err(e),
         };
+        // A file may give V its own width. This engine stores K and V in one `head_dim` and sizes both caches
+        // from it, so a file where they differ would be read with the wrong number of value columns and the
+        // result would be a plausible tensor of the wrong shape, not an error.
+        //
+        // Refusing is the honest answer until the two widths are separate fields. Measured on a real file:
+        // `NVIDIA-Nemotron-3.5-Bolt-E4B` (arch `gemma4`) records `key_length = 512` and `value_length = 512`,
+        // so it is not blocked by this; the guard exists for the file where they differ, which this engine
+        // cannot read correctly.
+        if let Ok(v) = get_u(&p("attention.value_length")) {
+            let v = v as usize;
+            if v != head_dim {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "attention.value_length is {v} but key_length is {head_dim}: this engine sizes the K \
+                         and V caches from one head dimension, so it would read the wrong number of value \
+                         columns without failing"
+                    ),
+                ));
+            }
+        }
         // A file with no `head_count_kv` is plain multi head attention, not a broken file.
         let n_head_kv = get_u(&p("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
         if !supported_arch(&arch) {
