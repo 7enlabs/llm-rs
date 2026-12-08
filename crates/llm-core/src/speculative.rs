@@ -548,6 +548,77 @@ fn draw(dist: &[f64], u: f64) -> Result<u32, Mismatch> {
     })
 }
 
+/// The batched round under **sampling**: the same one-pass verification, with the probabilistic acceptance rule.
+///
+/// `round_batched` uses the greedy rule, which is wrong whenever the caller samples. This variant needs one more
+/// thing than the greedy one: the draft's own distribution, because acceptance is `min(1, q/p)` and there is no
+/// way to compute that from the draft's token alone.
+///
+/// `u` holds two uniforms per draft position, as [`verify_sampled`] requires.
+pub fn round_batched_sampled<P, R>(
+    committed: &mut Vec<u32>,
+    drafted: &[u32],
+    draft_logits: &[Vec<f32>],
+    target_many: P,
+    cache: &mut crate::model::KvCache,
+    u: &mut R,
+) -> Result<(Vec<u32>, usize, usize), Mismatch>
+where
+    P: Fn(&[u32], &mut crate::model::KvCache) -> Vec<Vec<f32>>,
+    R: FnMut() -> f64,
+{
+    if drafted.is_empty() {
+        return Err(Mismatch {
+            why: "an empty draft has nothing to verify".into(),
+        });
+    }
+    if draft_logits.len() != drafted.len() {
+        return Err(Mismatch {
+            why: format!(
+                "{} draft tokens but {} rows of draft logits",
+                drafted.len(),
+                draft_logits.len()
+            ),
+        });
+    }
+    let base = committed.len();
+    let last = *committed.last().ok_or_else(|| Mismatch {
+        why: "the prefix is empty, so there is no token to score the draft against".into(),
+    })?;
+    cache.truncate(base - 1);
+
+    let mut batch = Vec::with_capacity(drafted.len() + 1);
+    batch.push(last);
+    batch.extend_from_slice(drafted);
+    let rows = target_many(&batch, cache);
+    if rows.len() != batch.len() {
+        return Err(Mismatch {
+            why: format!(
+                "{} tokens scored but {} rows came back",
+                batch.len(),
+                rows.len()
+            ),
+        });
+    }
+
+    // draw the uniforms after the pass, so a caller's generator advances the same way whatever happens
+    let mut us = Vec::with_capacity(2 * drafted.len());
+    for _ in 0..2 * drafted.len() {
+        us.push(u());
+    }
+    let a = verify_sampled(drafted, draft_logits, &rows, &us)?;
+    for t in &a.tokens {
+        committed.push(*t);
+    }
+    let want = committed.len();
+    if want > cache.len {
+        cache.len = want.min(cache.ctx);
+    } else {
+        cache.truncate(want);
+    }
+    Ok((a.tokens, a.from_draft, 1))
+}
+
 #[cfg(test)]
 #[path = "speculative_tests.rs"]
 mod tests;
