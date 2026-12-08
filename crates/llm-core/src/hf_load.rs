@@ -437,6 +437,79 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// Read one matrix packed the NVIDIA way, from the `_packed` / `_scale` / `_global_scale` triple.
+///
+/// A checkpoint that packs NVFP4 stores three tensors per matrix instead of one, and the plain `plan()` does not
+/// know about them: it asks for `...weight` and finds nothing. This reads the triple by name and checks the three
+/// against each other through [`crate::nvfp4::NvidiaMatrix::new`], so a scale tensor sized for a different row
+/// length is refused rather than producing plausible garbage.
+///
+/// `weight` is the stem: `model.layers.0.mlp.gate_proj.weight` reads
+/// `model.layers.0.mlp.gate_proj.weight_packed`, `..._scale` and `..._global_scale`.
+pub fn load_nvfp4(dir: &Path, weight: &str) -> io::Result<crate::nvfp4::NvidiaMatrix> {
+    let stem = weight.strip_suffix(".weight").unwrap_or(weight);
+    let packed_name = format!("{stem}.weight_packed");
+    let scale_name = format!("{stem}.weight_scale");
+    let global_name = format!("{stem}.weight_global_scale");
+
+    let where_is = TensorLocator::open(dir)?;
+    let mut headers: BTreeMap<std::path::PathBuf, Safetensors> = BTreeMap::new();
+    let mut bytes = |name: &str| -> io::Result<Vec<u8>> {
+        let path = where_is.path_of(name).ok_or_else(|| {
+            invalid(format!(
+                "{name} is missing: an NVFP4 matrix needs the packed, scale and global tensors"
+            ))
+        })?;
+        if !headers.contains_key(&path) {
+            headers.insert(path.clone(), read_header(&path)?);
+        }
+        let st = &headers[&path];
+        let t = st
+            .tensors
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| invalid(format!("{name} is in the index but not in the header")))?;
+        crate::safetensors::read_tensor_bytes(&path, st, t)
+    };
+
+    let packed = bytes(&packed_name)?;
+    let scales = bytes(&scale_name)?;
+    let global_bytes = bytes(&global_name)?;
+    if global_bytes.len() != 4 {
+        return Err(invalid(format!(
+            "{global_name} is {} bytes, a global scale is one f32",
+            global_bytes.len()
+        )));
+    }
+    let global_scale = f32::from_le_bytes([
+        global_bytes[0],
+        global_bytes[1],
+        global_bytes[2],
+        global_bytes[3],
+    ]);
+
+    // the packed tensor's own header is the only place the shape is written down
+    let path = where_is.path_of(&packed_name).expect("checked by `bytes`");
+    let st = read_header(&path)?;
+    let t = st
+        .tensors
+        .iter()
+        .find(|t| t.name == packed_name)
+        .expect("checked");
+    if t.shape.len() != 2 {
+        return Err(invalid(format!(
+            "{packed_name} has {} dimensions, a matrix has 2",
+            t.shape.len()
+        )));
+    }
+    let rows = t.shape[0] as usize;
+    let bytes_per_row = t.shape[1] as usize;
+    let cols = bytes_per_row * 2;
+
+    crate::nvfp4::NvidiaMatrix::new(packed, scales, global_scale, rows, cols)
+        .map_err(|e| invalid(format!("{weight}: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
