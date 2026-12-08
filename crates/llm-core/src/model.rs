@@ -4322,6 +4322,45 @@ mod tests {
             "a float is refused rather than truncated: an alpha read as an integer is how a scale went wrong before"
         );
     }
+
+    /// Every read and write of the V half indexes with a value stride, not the key stride.
+    ///
+    /// This is a source check because the alternative is a behavioural test per family, and there are four families
+    /// sharing `KvCache`. It catches the thing that actually went wrong twice: a site copied from the K line above
+    /// it, still using `kv_dim`, which compiles and reads fine and is wrong. Each `kv.v[` must be followed, on the
+    /// same statement, by a `v_dim` or a variable computed from one.
+    #[test]
+    fn every_v_site_indexes_with_a_value_stride() {
+        let src = include_str!("model.rs");
+        let mut bad = Vec::new();
+        for (n, line) in src.lines().enumerate() {
+            // skip this test's own text, which necessarily contains the pattern it looks for
+            if line.trim_start().starts_with("//") || line.contains("if !line.contains") {
+                continue;
+            }
+            if !line.contains("kv.v[") {
+                continue;
+            }
+            // the store form writes the slice and the stride on the same line; the read form takes its base from
+            // `v_layer_base` or `vb`, both of which are derivatives of `v_dim`
+            // `kv_dim` contains the substring `v_dim`, so a plain `contains` accepted the bug it was written to
+            // catch. Blank out the key spelling first, then look for the value one.
+            let val = line.replace("kv_dim", "").replace("pc.kv.", "");
+            let ok = val.contains("v_dim")
+                || val.contains("v_layer_base")
+                || val.contains("vbase")
+                || val.contains("vb..vb")
+                || val.contains("vfirst");
+            if !ok {
+                bad.push(format!("{}: {}", n + 1, line.trim()));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "V sites using the key stride:\n{}",
+            bad.join("\n")
+        );
+    }
 }
 
 /// Microseconds the last integer prefill spent quantising activations and in attention.
@@ -4646,8 +4685,9 @@ impl Model {
                 let mut krest: &mut [f32] = &mut k;
                 let mut vrest: &mut [f32] = &mut v;
                 let first = kvbase + start * kv_dim;
+                let vfirst = li * kv.ctx * kv.v_dim + start * kv.v_dim;
                 let mut kcache: &mut [u16] = &mut kv.k[first..];
-                let mut vcache: &mut [u16] = &mut kv.v[first..];
+                let mut vcache: &mut [u16] = &mut kv.v[vfirst..];
                 let mut lo = 0usize;
                 while lo < n {
                     let cnt = per_tok.min(n - lo);
@@ -4659,7 +4699,7 @@ impl Model {
                     vrest = vtail;
                     let (kkj, ktail) = kcache.split_at_mut(cnt * kv_dim);
                     kcache = ktail;
-                    let (vvj, vtail) = vcache.split_at_mut(cnt * kv_dim);
+                    let (vvj, vtail) = vcache.split_at_mut(cnt * kv.v_dim);
                     vcache = vtail;
                     jobs.push((qj, kj, vj, kkj, vvj, lo));
                     lo += cnt;
