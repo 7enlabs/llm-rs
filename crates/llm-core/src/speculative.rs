@@ -317,11 +317,19 @@ pub struct SliceDraft<'a> {
 impl<'a> SliceDraft<'a> {
     /// `n_layer` is clamped to the model's depth; zero is refused by [`Self::propose`] rather than here, so a
     /// caller that asks for zero gets an error it can report instead of a draft that always agrees with nothing.
-    pub fn new(model: &'a crate::model::Model, n_layer: usize) -> Self {
-        Self {
+    pub fn new(model: &'a crate::model::Model, n_layer: usize) -> Option<Self> {
+        // A model whose forward pass is not the Llama block has no `layers` to slice: a deepseek2 file carries
+        // its attention and its mixture in `ds2`, and `layers` is empty. Returning `None` rather than a draft of
+        // zero layers matters because a caller that gets a `SliceDraft` should trust it proposes something.
+        // Measured the other way first: a deepseek2 checkpoint produced a draft and `verify` accepted 0 of 21
+        // tokens, with nothing saying why.
+        if model.layers.is_empty() || n_layer == 0 {
+            return None;
+        }
+        Some(Self {
             model,
             n_layer: n_layer.min(model.layers.len()),
-        }
+        })
     }
 
     pub fn depth(&self) -> usize {

@@ -447,7 +447,7 @@ fn a_full_depth_draft_proposes_the_greedy_token() {
     );
     let greedy = argmax(&lg);
 
-    let draft = SliceDraft::new(&m, c.n_layer);
+    let draft = SliceDraft::new(&m, c.n_layer).expect("a llama model has layers to slice");
     let mut dkv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
     for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
         m.forward(*t, i, &mut dkv);
@@ -482,7 +482,7 @@ fn a_full_depth_draft_proposes_the_greedy_token() {
 fn a_draft_refuses_a_cache_that_is_not_the_prefix_minus_one() {
     let m = tiny_model();
     let prefix = vec![1u32, 5, 9];
-    let draft = SliceDraft::new(&m, m.cfg.n_layer);
+    let draft = SliceDraft::new(&m, m.cfg.n_layer).expect("a llama model has layers to slice");
 
     let mut short = crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
     short.len = 1;
@@ -735,7 +735,7 @@ fn the_logits_variant_proposes_the_same_tokens() {
     let m = tiny_model();
     let c = m.cfg.clone();
     let prefix = vec![1u32, 5, 9];
-    let draft = SliceDraft::new(&m, c.n_layer);
+    let draft = SliceDraft::new(&m, c.n_layer).expect("a llama model has layers to slice");
 
     let mut a = KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
     for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
@@ -771,9 +771,52 @@ fn the_logits_variant_proposes_the_same_tokens() {
 fn the_logits_variant_refuses_a_mismatched_cache() {
     use crate::model::KvCache;
     let m = tiny_model();
-    let draft = SliceDraft::new(&m, m.cfg.n_layer);
+    let draft = SliceDraft::new(&m, m.cfg.n_layer).expect("a llama model has layers to slice");
     let prefix = vec![1u32, 5, 9];
     let mut short = KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
     short.len = 1;
     assert!(draft.propose_with_logits(&prefix, 2, &mut short).is_err());
+}
+
+/// A model with no Llama layers cannot be sliced, and must say so instead of proposing from nothing.
+///
+/// Measured first the other way: a deepseek2 checkpoint (its attention and mixture live in `ds2`, so `layers` is
+/// empty) produced a draft and `verify` accepted 0 of 21 tokens. The failure was invisible because a zero-layer
+/// slice still went through the head and returned a distribution.
+#[test]
+fn a_model_without_layers_refuses_to_be_a_slice_draft() {
+    use crate::model::{Config, Mat, Model};
+    let empty = Model {
+        cfg: Config {
+            n_layer: 0,
+            n_head: 1,
+            n_head_kv: 1,
+            head_dim: 4,
+            n_embd: 4,
+            n_ffn: 4,
+            eps: 1e-6,
+            rope_base: 10_000.0,
+            rope_interleaved: false,
+            vocab: 8,
+            ctx: 16,
+            sliding_window: 0,
+            windowed: Vec::new(),
+        },
+        tok_embd: Mat::F32 {
+            data: vec![0.0; 32],
+            rows: 8,
+            cols: 4,
+        },
+        output: None,
+        layers: Vec::new(),
+        out_norm: vec![1.0; 4],
+        phi2: None,
+        gemma: None,
+        ds2: None,
+    };
+    assert!(
+        SliceDraft::new(&empty, 1).is_none(),
+        "no layers means no slice"
+    );
+    assert!(SliceDraft::new(&empty, 0).is_none());
 }
