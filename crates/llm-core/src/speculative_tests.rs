@@ -881,3 +881,54 @@ fn a_categorical_is_for_many_draws_from_one_distribution() {
     );
     assert_eq!(seen.iter().sum::<usize>(), 64);
 }
+
+/// An n-gram draft proposes the continuation the text actually had, and stops at the first thing it has not seen.
+#[test]
+fn an_ngram_draft_repeats_the_text_it_was_built_from() {
+    // "the cat sat on the mat" twice, so the second pass through "the" has a continuation in the index
+    let text: Vec<u32> = vec![1, 2, 3, 4, 1, 5, 1, 2, 3, 4, 1, 5];
+    let d = NgramDraft::new(&text, 2);
+    assert!(d.entries() > 0);
+
+    // after the first occurrence of [1,2], the text said 3 then 4
+    let out = d.propose(&[9, 9, 1, 2], 3);
+    assert_eq!(
+        out,
+        vec![3, 4, 1],
+        "proposals extend the context they were made from"
+    );
+
+    // an unseen context drafts nothing rather than guessing
+    assert!(d.propose(&[7, 7], 3).is_empty());
+
+    // a prefix shorter than the order has no key to look up
+    assert!(d.propose(&[1], 3).is_empty());
+}
+
+/// The draft proposes at most `k`, and never more than the text supports.
+#[test]
+fn an_ngram_draft_respects_k() {
+    let text: Vec<u32> = vec![1, 2, 3, 4];
+    let d = NgramDraft::new(&text, 1);
+    // order 1 over four tokens gives three keys (1->2, 2->3, 3->4). Order 1 means a proposal extends its own
+    // context, so from [1] it walks the whole chain; `k` is what stops it.
+    assert_eq!(d.entries(), 3);
+    assert_eq!(d.propose(&[1], 10), vec![2, 3, 4]);
+    assert_eq!(d.propose(&[1], 2), vec![2, 3], "k caps the walk");
+    // from [4] nothing follows, because 4 is the last token
+    assert!(d.propose(&[4], 3).is_empty());
+    assert!(d.propose(&[1], 0).is_empty());
+}
+
+/// A hash collision must not make the draft propose a token the target will accept as if it were predicted:
+/// `verify` decides that, not the draft. This pins the draft's side of it: a wrong proposal is still a
+/// proposal, and it is the target's job to reject it.
+#[test]
+fn an_ngram_draft_proposes_without_the_target_in_the_loop() {
+    let text: Vec<u32> = vec![10, 20, 30, 40, 50];
+    let d = NgramDraft::new(&text, 2);
+    let out = d.propose(&[10, 20], 2);
+    assert_eq!(out[0], 30);
+    // 30 was seen, but 40 followed 20,30; the table has that, so the second step continues
+    assert_eq!(out, vec![30, 40]);
+}
