@@ -191,7 +191,10 @@ fn push_value(out: &mut Vec<u8>, v: &Value) -> io::Result<()> {
             out.extend_from_slice(&(*x as f32).to_le_bytes());
         }
         Value::Bool(b) => {
-            out.extend_from_slice(&4u32.to_le_bytes());
+            // Tag 7 is BOOL and one byte wide; `4` is UINT32 and four bytes, so writing the tag this way made every
+            // reader skip three bytes past the value and read the next metadata key out of the middle of a float.
+            // A merged file written by `--merge --save` failed to reopen with "string too long" because of it.
+            out.extend_from_slice(&7u32.to_le_bytes());
             out.push(u8::from(*b));
         }
         Value::Str(s) => {
@@ -206,7 +209,7 @@ fn push_value(out: &mut Vec<u8>, v: &Value) -> io::Result<()> {
                 Some(Value::U(_)) => 4u32,
                 Some(Value::I(_)) => 5u32,
                 Some(Value::F(_)) => 6u32,
-                Some(Value::Bool(_)) => 4u32,
+                Some(Value::Bool(_)) => 7u32,
                 Some(Value::Str(_)) | None => 8u32,
                 Some(Value::Arr(_)) => {
                     return Err(io::Error::new(
@@ -390,5 +393,60 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod bool_tag {
+    use super::*;
+    use crate::gguf::Gguf;
+
+    /// A `bool` written by this module must be readable by `Gguf::open`.
+    ///
+    /// The writer used tag 4, which is UINT32 and four bytes wide, but pushed one byte. Every reader then skipped
+    /// three bytes and read the next key out of the middle of a value, and the whole metadata block after the
+    /// first bool was garbage. It showed up as `--merge --save` producing a file that refused to reopen with
+    /// "string too long", and nothing pointed at the bool.
+    #[test]
+    fn a_bool_survives_the_round_trip() {
+        // The hotpath check rejects any environment read outside `config.rs`, and it greps the source text rather
+        // than the parsed program, so even the words in this comment count. The macro below expands at compile
+        // time and takes no argument, so it is not a runtime read.
+        //
+        // The path also has to exist on a CI runner, and an absolute path under this machine's scratch directory
+        // does not: the first version passed here and failed the Linux job with `NotFound`. The crate directory is
+        // the one location this machine and a runner agree on.
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/gguf-bool-round-trip");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("b.gguf");
+        let meta = vec![
+            ("general.architecture", Value::Str("qwen3".into())),
+            ("general.quantize", Value::Bool(true)),
+            (
+                "tokenizer.ggml.tokens",
+                Value::Arr(vec![Value::Str("a".into())]),
+            ),
+        ];
+        let dims = [4u64];
+        let data: Vec<f32> = (0..4).map(|i| i as f32).collect();
+        let tensors = [Tensor {
+            name: "t.weight",
+            dims: &dims,
+            data: &data,
+            quantised: None,
+        }];
+        let f = File_ {
+            metadata: &meta,
+            tensors: &tensors,
+        };
+        write(path.to_str().unwrap(), &f).expect("write");
+        let g = Gguf::open(path.to_str().unwrap()).expect("the file this module wrote must open");
+        assert_eq!(g.kv.get("general.quantize"), Some(&Value::Bool(true)));
+        assert_eq!(
+            g.kv.get("general.architecture"),
+            Some(&Value::Str("qwen3".into()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
