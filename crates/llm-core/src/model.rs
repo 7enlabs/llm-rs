@@ -2130,6 +2130,16 @@ impl Model {
                     };
                     mats.insert(t.name.clone(), m);
                 }
+                // A 1-D Q4_K tensor is a norm, and the vector map is where the loader looks for one. The
+                // quantised branch below builds a , which is only read for matrices, so a quantised file
+                // lost every norm with "no tensor output_norm.weight".
+                "Q4_K" if !is_matrix => {
+                    let raw = g.read_tensor(path, &t.name)?;
+                    let v = crate::formats::dequant_by_name("Q4_K", &raw).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "bad Q4_K vector")
+                    })?;
+                    f32s.insert(t.name.clone(), v);
+                }
                 "Q4_K" if !force_raw => {
                     let raw = g.read_tensor(path, &t.name)?;
                     let m = if crate::config::get().q4k_v2 {
