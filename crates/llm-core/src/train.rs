@@ -588,6 +588,7 @@ pub use rope::{rotate, rotate_inv, RopeCfg};
 mod from_gguf;
 mod from_gguf_mla;
 mod lora_freeze;
+mod merge;
 mod to_gguf_mla;
 pub use lora_freeze::{
     attach, attach_mlp, attach_mlp_from_lora, optimiser, step as lora_step,
@@ -600,6 +601,7 @@ pub use from_gguf::{
     Quant,
 };
 pub use from_gguf_mla::load_mla as load_mla_for_training;
+pub use merge::{merge_lora, merge_lora_mla};
 pub use runner::{run, RunReport, TrainConfig};
 pub use stack::{Model, ModelCache, ModelGrads};
 pub use to_gguf_mla::{save_mla_for_training, save_mla_with_tokens};

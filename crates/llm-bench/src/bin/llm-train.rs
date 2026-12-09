@@ -85,6 +85,7 @@ fn run_dense(parsed: &Args, path: &str) {
     let save = parsed.save.as_deref();
     let load = parsed.load.as_deref();
     let quant_q4k = parsed.quant_q4k;
+    let merge = parsed.merge.as_deref();
     let mut model = match load_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load {path}: {e}")),
@@ -156,6 +157,26 @@ fn run_dense(parsed: &Args, path: &str) {
     println!("grad norm: max {max_norm:.4} (before clipping)");
     println!("params moved: {moved}/{}", before_params.len());
 
+    if let Some(adapter) = merge {
+        let lora = match llm_core::lora::Lora::load(adapter) {
+            Ok(l) => l,
+            Err(e) => die(&format!("load adapter {adapter}: {e}")),
+        };
+        let (folded, unmatched) = llm_core::train::merge_lora(&mut model, &lora);
+        println!("merged: {folded} updates from {adapter}");
+        if !unmatched.is_empty() {
+            // Named, not counted: an adapter that does not fit this checkpoint is the common failure, and which
+            // tensors did not match says why (wrong layer count, wrong model, wrong projection set).
+            die(&format!(
+                "{} adapter updates matched no weight: {}",
+                unmatched.len(),
+                unmatched.join(", ")
+            ));
+        }
+        if save.is_none() {
+            die("--merge changes the weights but nothing wrote them; add --save");
+        }
+    }
     if let Some(out) = &save {
         save_model(&model, path, out, quant_q4k);
     }
@@ -582,6 +603,7 @@ struct Args {
     mla: bool,
     /// Write the saved tensors as Q4_K instead of f32, so the file is about a quarter the size.
     quant_q4k: bool,
+    merge: Option<String>,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -600,6 +622,7 @@ fn parse_args(argv: &[String]) -> Args {
         load: None,
         mla: false,
         quant_q4k: false,
+        merge: None,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -659,6 +682,13 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--eval" => a.eval = true,
             "--mla" => a.mla = true,
+            "--merge" => {
+                i += 1;
+                a.merge = argv.get(i).cloned();
+                if a.merge.is_none() {
+                    die("--merge needs an adapter file, e.g. --merge adapter.bin");
+                }
+            }
             "--quant" => {
                 i += 1;
                 match argv.get(i).map(|s| s.as_str()) {
