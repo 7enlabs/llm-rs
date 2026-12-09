@@ -249,6 +249,47 @@ mod rope_tests {
             (yarn(), 17, 3, 0.015864224, 1.3465736),
             (yarn(), 4096, 7, 0.0003275034, 1.3465736),
         ];
+        // `mix = ramp * ext`, and every case so far had ext == 1.0, where multiply and divide agree.
+        // A half-strength ramp is what tells them apart.
+        let cfg = RopeCfg {
+            ext: 0.5,
+            corr: [1.0, 5.0],
+            ..yarn()
+        };
+        let half_ext: [(usize, f32); 4] = [
+            (0, 8.765625),
+            (1, 0.8765625),
+            (2, 0.0670703125),
+            (3, 0.0046484375),
+        ];
+        for (i, want_theta) in half_ext {
+            let (theta, _) = cfg.angle(17, i, 4);
+            assert!(
+                (theta - want_theta).abs() <= 1e-6 * want_theta.abs().max(1.0),
+                "ext 0.5 i {i}: theta {theta}, want {want_theta}"
+            );
+        }
+
+        // A partial yarn ramp, where 0 < mix < 1. Every case above has mix == 1 (full extrapolation),
+        // and at mix == 1 `1 - mix` and `1 / mix` are both 1, so a mutant swapping them survives.
+        // corr = [1, 5) at i = 2 gives y = 0.25, ramp = 0.75: a real blend of interp and extrap.
+        let partial: [(usize, f32); 2] = [(2, 0.12882813), (3, 0.008765625)];
+        let cfg = RopeCfg {
+            corr: [1.0, 5.0],
+            ..yarn()
+        };
+        for (i, want_theta) in partial {
+            let (theta, scale) = cfg.angle(17, i, 4);
+            assert!(
+                (theta - want_theta).abs() <= 1e-6 * want_theta.abs().max(1.0),
+                "partial ramp i {i}: theta {theta}, want {want_theta}"
+            );
+            assert!(
+                (scale - 1.3465736).abs() <= 1e-6,
+                "partial ramp i {i}: scale {scale}"
+            );
+        }
+
         for (cfg, pos, i, want_theta, want_scale) in cases {
             let (theta, scale) = cfg.angle(pos, i, 4);
             assert!(
@@ -341,6 +382,46 @@ mod rope_tests {
             );
             assert!(cfg.ext == 1.0, "factor {factor} must enable yarn");
         }
+
+        // The base has to survive the early return. Dropping `base` there is a mutant that every other
+        // assertion in this test misses, because they all read freq_scale, attn and corr.
+        for factor in [1.0f32, 0.5, 0.0] {
+            let cfg = RopeCfg::from_yarn(factor, 4096, 64, 12_345.0);
+            assert!(
+                (cfg.base - 12_345.0).abs() < 1e-6,
+                "factor {factor} base {}",
+                cfg.base
+            );
+        }
+
+        // Each clamp needs a case where it actually binds; `max(0.0)` and `min(rope_dim - 1.0)` are
+        // unreachable from the configurations above, which is why three mutants survived there.
+        //
+        // start binds when the raw value is negative: a small context pushes corr_dim(32) below zero.
+        let cfg = RopeCfg::from_yarn(4.0, 100, 64, 10_000.0);
+        assert_eq!(
+            cfg.corr[0], 0.0,
+            "small context must clamp corr[0] up to 0, got {}",
+            cfg.corr[0]
+        );
+        assert!(
+            (cfg.corr[1] - 9.6145611).abs() <= 1e-4,
+            "corr[1] {} want 9.6145611",
+            cfg.corr[1]
+        );
+
+        // end binds when the raw value exceeds rope_dim - 1: a small base inflates the log denominator.
+        let cfg = RopeCfg::from_yarn(4.0, 100_000, 16, 100.0);
+        assert_eq!(
+            cfg.corr[1], 15.0,
+            "small base must clamp corr[1] down to 15, got {}",
+            cfg.corr[1]
+        );
+        assert!(
+            (cfg.corr[0] - 10.7866812).abs() <= 1e-4,
+            "corr[0] {} want 10.7866812",
+            cfg.corr[0]
+        );
 
         // The two clamps: `start` cannot go below 0, `end` cannot exceed rope_dim - 1.
         let cfg = RopeCfg::from_yarn(8.0, 512, 16, 10_000.0);
