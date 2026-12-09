@@ -228,6 +228,148 @@ pub fn optimiser(adapters: &[Adapter], cfg: &LoraConfig) -> Vec<(AdamW, AdamW)> 
 #[allow(dead_code)]
 fn unused_layer_type(_: &Layer) {}
 
+/// One step that uses `Layer`'s own backward, stepping only the MLP adapters.
+///
+/// The counterpart of [`step_from_block`] for the expert side. `Layer::backward` already accumulates
+/// `d_lora` across positions and experts; this clips that gradient and steps each adapter in place. The base
+/// weights are not in the signature, so a caller cannot move them even by mistake.
+///
+/// Returns the adapter gradient norm before clipping, or `None` when no expert in the layer has an adapter.
+pub fn step_from_layer(
+    layer: &mut super::layer::Layer,
+    xs: &[Vec<f32>],
+    dout: &[Vec<f32>],
+    adam: &mut [Vec<(AdamW, AdamW)>],
+    cfg: &LoraConfig,
+) -> Option<f32> {
+    let cache = layer.forward(xs);
+    let grads = layer.backward(&cache, dout);
+
+    let mut norm_sq = 0f32;
+    for slot in grads.d_lora.iter().flatten() {
+        for g in slot.iter() {
+            norm_sq += g.d_a.iter().chain(&g.d_b).map(|v| v * v).sum::<f32>();
+        }
+    }
+    if norm_sq == 0.0 && grads.d_lora.iter().all(|x| x.is_none()) {
+        return None;
+    }
+    let norm = norm_sq.sqrt();
+    let k = if cfg.clip > 0.0 && norm > cfg.clip {
+        cfg.clip / norm
+    } else {
+        1.0
+    };
+
+    for (e, slot) in grads.d_lora.iter().enumerate() {
+        let Some(slot) = slot else { continue };
+        let Some(ads) = layer.experts[e].lora.as_mut() else {
+            continue;
+        };
+        for (i, ad) in ads.iter_mut().enumerate() {
+            let (sa, sb) = &mut adam[e][i];
+            sa.lr = cfg.lr;
+            sb.lr = cfg.lr;
+            let d_a: Vec<f32> = slot[i].d_a.iter().map(|v| v * k).collect();
+            let d_b: Vec<f32> = slot[i].d_b.iter().map(|v| v * k).collect();
+            if d_a.len() == ad.a.len() {
+                sa.step(&mut ad.a, &d_a);
+            }
+            if d_b.len() == ad.b.len() {
+                sb.step(&mut ad.b, &d_b);
+            }
+        }
+    }
+    Some(norm)
+}
+
+/// Attach a `rank`-wide adapter to every expert of every layer, targeting `gate`, `up` and `down`.
+///
+/// `B` starts at zero, so the adapted model is the base model to the last bit before the first step. Returns the
+/// number of adapters attached, which the caller should check is not zero: an option that attaches nothing and
+/// then reports a training run is the failure mode this whole module exists to prevent.
+pub fn attach_mlp(layers: &mut [super::layer::Layer], rank: usize, seed: u64) -> usize {
+    let mut st = seed;
+    let mut rnd = || {
+        st = st.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+        (st as f32 / 0x7FFF_FFFFu32 as f32 - 0.5) * 0.02
+    };
+    let mut n = 0usize;
+    for l in layers.iter_mut() {
+        let (d, d_hid) = (l.d, l.d_hid);
+        for ex in l.experts.iter_mut() {
+            let mut mk = |d_in: usize, d_out: usize| Update {
+                name: "expert".into(),
+                rank,
+                d_in,
+                d_out,
+                scale: 1.0,
+                a: (0..rank * d_in).map(|_| rnd()).collect(),
+                b: vec![0f32; d_out * rank],
+            };
+            ex.lora = Some(Box::new([mk(d, d_hid), mk(d, d_hid), mk(d_hid, d)]));
+            n += 3;
+        }
+    }
+    n
+}
+
+/// One step for a layer that reports its adapter gradients through a `Vec<Option<[UpdateGrad; 3]>>`.
+///
+/// `step_from_layer` works on `Layer`. `MlaLayer` computes the same `d_lora` and has no stepper at all, so this
+/// takes the gradient and the expert slice rather than a concrete layer type, and both callers share one
+/// implementation instead of two that can drift.
+///
+/// Returns the gradient norm before clipping, or `None` when nothing carried a gradient.
+pub fn step_lora_grads(
+    experts: &mut [super::layer::Expert],
+    grads: &[Option<[crate::lora::UpdateGrad; 3]>],
+    adam: &mut [Vec<(AdamW, AdamW)>],
+    cfg: &LoraConfig,
+) -> Option<f32> {
+    let mut norm_sq = 0f32;
+    for slot in grads.iter().flatten() {
+        for g in slot.iter() {
+            norm_sq += g.d_a.iter().chain(&g.d_b).map(|v| v * v).sum::<f32>();
+        }
+    }
+    if grads.iter().all(|x| x.is_none()) {
+        return None;
+    }
+    let norm = norm_sq.sqrt();
+    let k = if cfg.clip > 0.0 && norm > cfg.clip {
+        cfg.clip / norm
+    } else {
+        1.0
+    };
+    for (e, slot) in grads.iter().enumerate() {
+        let Some(slot) = slot else { continue };
+        let Some(ex) = experts.get_mut(e) else {
+            continue;
+        };
+        let Some(ads) = ex.lora.as_mut() else {
+            continue;
+        };
+        for (i, ad) in ads.iter_mut().enumerate() {
+            let Some(pair) = adam.get_mut(e).and_then(|v| v.get_mut(i)) else {
+                continue;
+            };
+            let (sa, sb) = pair;
+            sa.lr = cfg.lr;
+            sb.lr = cfg.lr;
+            let d_a: Vec<f32> = slot[i].d_a.iter().map(|v| v * k).collect();
+            let d_b: Vec<f32> = slot[i].d_b.iter().map(|v| v * k).collect();
+            if d_a.len() == ad.a.len() {
+                sa.step(&mut ad.a, &d_a);
+            }
+            if d_b.len() == ad.b.len() {
+                sb.step(&mut ad.b, &d_b);
+            }
+        }
+    }
+    Some(norm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::attn::AttnBlock;
