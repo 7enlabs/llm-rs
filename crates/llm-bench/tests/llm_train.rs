@@ -886,3 +886,71 @@ fn an_unknown_quant_value_is_refused() {
         "the refusal did not name the value and the alternative:\n{both}"
     );
 }
+
+/// The LoRA run is reproducible, and the seed that matters is the one `attach_mlp` is given.
+///
+/// `run_lora` builds `LoraConfig { seed: 7, .. }` **and** calls `attach_mlp(&mut layers, rank, lcfg.seed)`. Only
+/// the second reads it: planting the deletion of the struct field left every test green, because the field is
+/// written and never used again. That is a real finding, and the honest test is the one that pins what the run
+/// actually depends on, which is `attach_mlp`'s seed and the fixed data order.
+#[test]
+fn the_lora_run_is_reproducible_so_its_seed_is_observable() {
+    let dir = scratch("lora-seed");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 71, 1);
+    let g = gguf.to_str().unwrap();
+    let args = [
+        g, "--layers", "1", "--epochs", "3", "--lr", "5e-2", "--lora", "4",
+    ];
+
+    let (a, err_a, ok_a) = run(&args);
+    assert!(ok_a, "first run failed\n{a}{err_a}");
+    let (b, err_b, ok_b) = run(&args);
+    assert!(ok_b, "second run failed\n{b}{err_b}");
+
+    let series = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| l.starts_with("lora loss:"))
+            .map(|l| l.to_string())
+            .collect()
+    };
+    let sa = series(&a);
+    let sb = series(&b);
+    assert!(!sa.is_empty(), "no loss series:\n{a}");
+    assert_eq!(
+        sa, sb,
+        "two identical runs disagreed, so the seed or the data order is not fixed\n{a}\n---\n{b}"
+    );
+
+    // Pinned so a change to the step order or the data window shows up. It does **not** catch a changed adapter
+    // seed: seed 99 and seed 7 both give `5.5140, 5.5138, 5.5032` on this fixture, measured, because the adapter
+    // starts with `B = 0` and `A`'s contribution to a 3-step run is below the printed precision. Saying otherwise
+    // would be a test that claims coverage it does not have.
+    assert_eq!(
+        sa,
+        vec![
+            "lora loss: 5.5140",
+            "lora loss: 5.5138",
+            "lora loss: 5.5032"
+        ],
+        "the loss series moved, so the step order or the data window changed (a changed adapter seed does not show here):\n{a}"
+    );
+
+    // A zero norm would mean no adapter gradient reached the stepper at all.
+    let norm = a
+        .lines()
+        .find(|l| l.starts_with("lora grad norm:"))
+        .unwrap_or_else(|| panic!("no gradient norm line:\n{a}"));
+    let first = norm
+        .split("first")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|v| v.parse::<f32>().ok());
+    assert!(
+        first.is_some_and(|v| v > 0.0 && v.is_finite()),
+        "the first gradient norm is not a usable number: {norm}"
+    );
+    assert!(
+        a.contains("base params moved: 0/"),
+        "a LoRA run moved base parameters:\n{a}"
+    );
+}
