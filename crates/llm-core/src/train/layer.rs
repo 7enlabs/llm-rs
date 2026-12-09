@@ -73,7 +73,7 @@ impl Layer {
             .iter()
             .map(|x| rmsnorm(x, &self.norm1, self.eps))
             .collect();
-        let attn = self.attn.forward(&hn1);
+        let attn = self.attn.forward(&hn1, self.eps);
         let x1: Vec<Vec<f32>> = (0..t)
             .map(|i| xs[i].iter().zip(&attn.out[i]).map(|(a, b)| a + b).collect())
             .collect();
@@ -546,6 +546,9 @@ mod layer_tests {
                 wv: vals(d * d, 402, -0.5, 0.5),
                 wo: vals(d * d, 403, -0.5, 0.5),
                 rope_base: 10_000.0,
+                rope_interleaved: true,
+                q_norm: None,
+                k_norm: None,
                 lora: None,
             },
             norm1: vals(d, 404, 1.0, 1.6),
