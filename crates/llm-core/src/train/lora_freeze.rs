@@ -73,8 +73,9 @@ pub fn step_from_block(
     dout: &[Vec<f32>],
     adam: &mut [(AdamW, AdamW)],
     cfg: &LoraConfig,
+    eps: f32,
 ) -> Option<f32> {
-    let cache = attn.forward(xs);
+    let cache = attn.forward(xs, eps);
     let grads = attn.backward(&cache, dout);
     let dl = grads.d_lora?;
     let norm = dl
@@ -491,6 +492,9 @@ mod tests {
                     wv: rnd(d * d),
                     wo: rnd(d * d),
                     rope_base: 10_000.0,
+                    rope_interleaved: true,
+                    q_norm: None,
+                    k_norm: None,
                     lora: None,
                 },
                 norm1: vec![1.0; d],
@@ -614,10 +618,13 @@ mod tests {
             wv: vals(64, 902, -0.5, 0.5),
             wo: vals(64, 903, -0.5, 0.5),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
         let xs: Vec<Vec<f32>> = (0..3).map(|i| vals(8, 910 + i as u64, -0.5, 0.5)).collect();
-        let base = blk.forward(&xs).out;
+        let base = blk.forward(&xs, 1e-6).out;
 
         // a zero adapter is the identity
         let zero = crate::lora::Update {
@@ -635,7 +642,7 @@ mod tests {
             zero.clone(),
             zero.clone(),
         ]));
-        let with_zero = blk.forward(&xs).out;
+        let with_zero = blk.forward(&xs, 1e-6).out;
         for i in 0..3 {
             for c in 0..8 {
                 assert_eq!(
@@ -649,7 +656,7 @@ mod tests {
         let mut live = zero.clone();
         live.b = vals(16, 930, -0.5, 0.5);
         blk.lora = Some(Box::new([live.clone(), live.clone(), live.clone(), live]));
-        let with_live = blk.forward(&xs).out;
+        let with_live = blk.forward(&xs, 1e-6).out;
         let changed = (0..3)
             .flat_map(|i| (0..8).map(move |c| (i, c)))
             .filter(|(i, c)| (base[*i][*c] - with_live[*i][*c]).abs() > 1e-6)
@@ -712,6 +719,9 @@ mod tests {
             wv: vals(d * d, 602, -0.5, 0.5),
             wo: vals(d * d, 603, -0.5, 0.5),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
         let mk = |seed: u64| crate::lora::Update {
@@ -733,7 +743,7 @@ mod tests {
         // a fixed target output: the block should learn to produce this, and the loss is its squared error
         let target: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 740 + i as u64, -0.2, 0.2)).collect();
         let loss_of = |b: &AttnBlock| -> f32 {
-            let c = b.forward(&xs);
+            let c = b.forward(&xs, 1e-6);
             c.out
                 .iter()
                 .zip(&target)
@@ -745,15 +755,15 @@ mod tests {
         for _ in 0..40 {
             losses.push(loss_of(&blk));
             // dL/dy = 2 (y - target)
-            let c = blk.forward(&xs);
+            let c = blk.forward(&xs, 1e-6);
             let dout: Vec<Vec<f32>> = c
                 .out
                 .iter()
                 .zip(&target)
                 .map(|(o, g)| o.iter().zip(g).map(|(x, y)| 2.0 * (x - y)).collect())
                 .collect();
-            let n =
-                step_from_block(&mut blk, &xs, &dout, &mut adam, &cfg).expect("adapter gradients");
+            let n = step_from_block(&mut blk, &xs, &dout, &mut adam, &cfg, 1e-6)
+                .expect("adapter gradients");
             assert!(n.is_finite());
         }
 

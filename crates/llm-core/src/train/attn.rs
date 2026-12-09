@@ -1,3 +1,5 @@
+use crate::model::rmsnorm;
+
 /// One attention head at one position: `p = softmax(scale * q·k_j)`, `out = sum_j p_j v_j`.
 ///
 /// Returns `(dq, dk, dv)` given `dout`. The softmax backward is the part that is easy to get subtly
@@ -248,6 +250,9 @@ mod attention_tests {
             wv: wv.clone(),
             wo: wo.clone(),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
 
@@ -268,11 +273,14 @@ mod attention_tests {
             wv: wv_split,
             wo: wo.clone(),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
 
-        let g_out = grouped.forward(&xs).out;
-        let s_out = split.forward(&xs).out;
+        let g_out = grouped.forward(&xs, 1e-6).out;
+        let s_out = split.forward(&xs, 1e-6).out;
         for i in 0..t {
             for c in 0..d {
                 assert!(
@@ -284,8 +292,8 @@ mod attention_tests {
             }
         }
 
-        let g_grads = grouped.backward(&grouped.forward(&xs), &dout);
-        let s_grads = split.backward(&split.forward(&xs), &dout);
+        let g_grads = grouped.backward(&grouped.forward(&xs, 1e-6), &dout);
+        let s_grads = split.backward(&split.forward(&xs, 1e-6), &dout);
         assert_eq!(g_grads.dwk.len(), kvw * d);
         assert_eq!(s_grads.dwk.len(), n_head * hd * d);
         for kvh in 0..n_head_kv {
@@ -333,19 +341,22 @@ mod attention_tests {
             wv: vals(kvw * d, 702, -0.5, 0.5),
             wo: vals(d * d, 703, -0.5, 0.5),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
         let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 710 + i as u64, -0.5, 0.5)).collect();
         let dout: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 730 + i as u64, -0.5, 0.5)).collect();
         let loss = |blk: &AttnBlock| -> f32 {
-            let c = blk.forward(&xs);
+            let c = blk.forward(&xs, 1e-6);
             c.out
                 .iter()
                 .zip(&dout)
                 .map(|(o, g)| o.iter().zip(g).map(|(a, b)| a * b).sum::<f32>())
                 .sum()
         };
-        let grads = ab.backward(&ab.forward(&xs), &dout);
+        let grads = ab.backward(&ab.forward(&xs, 1e-6), &dout);
         let eps = 1e-3f32;
         for k in 0..kvw * d {
             let orig = ab.wk[k];
@@ -395,6 +406,9 @@ mod attention_tests {
             wv: vals(d * d, 952, -0.5, 0.5),
             wo: vals(d * d, 953, -0.5, 0.5),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
         let rank = 2usize;
@@ -413,7 +427,7 @@ mod attention_tests {
         let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 300 + i as u64, -0.5, 0.5)).collect();
         let dout: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 310 + i as u64, -0.5, 0.5)).collect();
         let loss = |b: &AttnBlock| -> f32 {
-            let c = b.forward(&xs);
+            let c = b.forward(&xs, 1e-6);
             c.out
                 .iter()
                 .zip(&dout)
@@ -421,7 +435,7 @@ mod attention_tests {
                 .sum()
         };
 
-        let grads = blk.backward(&blk.forward(&xs), &dout);
+        let grads = blk.backward(&blk.forward(&xs, 1e-6), &dout);
         let dl = grads
             .d_lora
             .as_ref()
@@ -488,11 +502,14 @@ mod attention_tests {
             wv: vals(64, 502, -0.5, 0.5),
             wo: vals(64, 503, -0.5, 0.5),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         };
         let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(8, 400 + i as u64, -0.5, 0.5)).collect();
         let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(8, 410 + i as u64, -0.5, 0.5)).collect();
-        let g = blk.backward(&blk.forward(&xs), &dout);
+        let g = blk.backward(&blk.forward(&xs, 1e-6), &dout);
         assert!(
             g.d_lora.is_none(),
             "a plain block must not allocate adapter gradients"
@@ -501,14 +518,27 @@ mod attention_tests {
 }
 
 /// Rotate one head's vector at one position, neighbouring pairs, `dim = v.len()`.
-fn rope_head(v: &mut [f32], pos: usize, base: f32) {
+/// Rotate one head by position, in the layout the checkpoint was written with.
+///
+/// Two layouts exist and they agree at position 0, which is what makes a wrong choice look correct in a test that
+/// only ever looks at the first token. `llama` and `mistral` pair adjacent values (`2i`, `2i+1`); `qwen`, `gemma`
+/// and the other half-split families pair `i` with `i + d/2`. `model::rope_is_interleaved` names the rule and
+/// `model::rope_style` applies it; this had the interleaved form hard-coded, so training a Qwen checkpoint rotated
+/// half the head by the wrong angle and the logits differed from the engine's by 17.8 on Qwen3-0.6B.
+fn rope_head(v: &mut [f32], pos: usize, base: f32, interleaved: bool) {
     let d = v.len();
-    for i in 0..d / 2 {
+    let half = d / 2;
+    for i in 0..half {
         let theta = pos as f32 / base.powf(2.0 * i as f32 / d as f32);
         let (s, c) = theta.sin_cos();
-        let (a, b) = (v[2 * i], v[2 * i + 1]);
-        v[2 * i] = a * c - b * s;
-        v[2 * i + 1] = a * s + b * c;
+        let (lo, hi) = if interleaved {
+            (2 * i, 2 * i + 1)
+        } else {
+            (i, i + half)
+        };
+        let (a, b) = (v[lo], v[hi]);
+        v[lo] = a * c - b * s;
+        v[hi] = a * s + b * c;
     }
 }
 
@@ -543,6 +573,18 @@ pub struct AttnBlock {
     pub wv: Vec<f32>,
     pub wo: Vec<f32>,
     pub rope_base: f32,
+    /// Per-head RMS norm applied to q before the rotation, as Qwen3 and Gemma 2 carry.
+    ///
+    /// Missing this made the training stack disagree with the engine by 18 logits on Qwen3-0.6B at position 0,
+    /// where the rotation is the identity: the norm was the whole difference. `None` is a file without it.
+    pub q_norm: Option<Vec<f32>>,
+    /// The same for k, over `n_head_kv` heads.
+    pub k_norm: Option<Vec<f32>>,
+    /// Which values a rotation pairs: adjacent for `llama` and `mistral`, half-split for the rest.
+    ///
+    /// From `model::rope_is_interleaved(arch)`. A field rather than a constant because the two layouts agree at
+    /// position 0 and differ everywhere after, so a wrong choice trains a model that looks fine on its first token.
+    pub rope_interleaved: bool,
     /// Adapters applied to `wq`, `wk`, `wv`, `wo`, in that order. `None` is a plain block.
     ///
     /// Kept next to the weights rather than in a map keyed by name: the forward pass runs this block millions of
@@ -572,11 +614,49 @@ pub struct AttnCache {
 }
 
 impl AttnBlock {
+    /// The width of one query head, from the weights rather than from `d / n_head`.
+    ///
+    /// Qwen3-0.6B is 1024 hidden over 16 heads of 128, so `d / n_head` is 64 and every head was read at half
+    /// width. The q matrix knows its own shape, so the answer comes from there.
     pub fn head_dim(&self) -> usize {
-        self.d / self.n_head
+        self.q_dim()
+    }
+
+    /// Width of one query head, from the q matrix's own shape.
+    pub fn q_dim(&self) -> usize {
+        if self.n_head == 0 || self.d == 0 {
+            return 0;
+        }
+        // `wq` is `n_head * head_dim` rows of `d`.
+        self.wq.len() / self.d / self.n_head
+    }
+
+    /// Width of one key and value head, which need not equal `q_dim`.
+    ///
+    /// Qwen3-0.6B has 128-wide q heads over 8 kv heads of 128, but a file may give k and v their own widths;
+    /// reading them at the q width is what panicked with `range end index 1152 out of range for slice of length
+    /// 1024`.
+    pub fn kv_dim(&self) -> usize {
+        if self.n_head_kv == 0 || self.d == 0 {
+            return 0;
+        }
+        self.wk.len() / self.d / self.n_head_kv
     }
 
     /// `W x` with the adapter on projection `slot` added, if there is one.
+    /// Project the attention output back to `d`. Its input is `n_head * kv_dim` wide, so it cannot go through
+    /// `proj`, which assumes a `d`-wide input.
+    fn out_proj(&self, x: &[f32], in_w: usize) -> Vec<f32> {
+        let mut y = mat_rows(&self.wo, x, in_w, self.d);
+        if let Some(ads) = &self.lora {
+            let ad = &ads[3];
+            if ad.fits(x.len(), y.len()) {
+                ad.apply_into(x, &mut y);
+            }
+        }
+        y
+    }
+
     fn proj(&self, slot: usize, w: &[f32], x: &[f32], rows: usize) -> Vec<f32> {
         let mut y = mat_rows(w, x, self.d, rows);
         if let Some(ads) = &self.lora {
@@ -607,41 +687,55 @@ impl AttnBlock {
     }
 
     /// `xs[i]` is the input at position `i`; position `i` may attend to every `j <= i`.
-    pub fn forward(&self, xs: &[Vec<f32>]) -> AttnCache {
+    pub fn forward(&self, xs: &[Vec<f32>], eps: f32) -> AttnCache {
         let t = xs.len();
-        let hd = self.head_dim();
-        let scale = 1.0 / (hd as f32).sqrt();
+        let qd = self.q_dim();
+        let kd = self.kv_dim();
+        let scale = 1.0 / (qd as f32).sqrt();
         let mut q = Vec::with_capacity(t);
         let mut k = Vec::with_capacity(t);
         let mut v = Vec::with_capacity(t);
         for (pos, x) in xs.iter().enumerate() {
-            let mut qh = self.proj(0, &self.wq, x, self.d);
-            let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * hd);
-            let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * hd);
-            let rope = |buf: &mut Vec<f32>, heads: usize| {
-                for h in 0..heads {
-                    rope_head(&mut buf[h * hd..(h + 1) * hd], pos, self.rope_base);
-                }
-            };
-            rope(&mut qh, self.n_head);
-            rope(&mut kh, self.n_head_kv);
+            let mut qh = self.proj(0, &self.wq, x, self.n_head * qd);
+            let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * kd);
+            let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * kd);
+            // The engine normalises each head, then rotates it. Doing the rotation first would still converge, so
+            // only a comparison against the engine's own forward shows the order.
+            let finish =
+                |buf: &mut Vec<f32>, heads: usize, width: usize, norm: Option<&Vec<f32>>| {
+                    for h in 0..heads {
+                        let head = &mut buf[h * width..(h + 1) * width];
+                        // The norm covers the first `n.len()` values of the head, which is what the file declares.
+                        if let Some(n) = norm {
+                            let upto = n.len().min(head.len());
+                            let normed = rmsnorm(&head[..upto], n, eps);
+                            head[..upto].copy_from_slice(&normed);
+                        }
+                        rope_head(head, pos, self.rope_base, self.rope_interleaved);
+                    }
+                };
+            finish(&mut qh, self.n_head, qd, self.q_norm.as_ref());
+            finish(&mut kh, self.n_head_kv, kd, self.k_norm.as_ref());
             q.push(qh);
             k.push(kh);
             v.push(vh);
         }
 
-        let mut att = vec![vec![0f32; self.d]; t];
+        // The attention output is `n_head * vd` wide, not `d`: Qwen3-0.6B has 16 heads of 128, so 2048 wide
+        // while `d` is 1024. Writing it into a `d`-wide buffer panicked at the 1024th index.
+        let att_w = self.n_head * kd;
+        let mut att = vec![vec![0f32; att_w]; t];
         let group = self.group();
         for i in 0..t {
             for h in 0..self.n_head {
                 // several query heads read one key/value head when the file groups them
                 let kvh = h / group;
-                let qi = &q[i][h * hd..(h + 1) * hd];
+                let qi = &q[i][h * qd..(h + 1) * qd];
                 let mut s = Vec::with_capacity(i + 1);
                 for kj_full in k.iter().take(i + 1) {
-                    let kj = &kj_full[kvh * hd..(kvh + 1) * hd];
+                    let kj = &kj_full[kvh * kd..(kvh + 1) * kd];
                     let mut acc = 0f32;
-                    for c in 0..hd {
+                    for c in 0..qd.min(kd) {
                         acc += qi[c] * kj[c];
                     }
                     s.push(scale * acc);
@@ -653,16 +747,13 @@ impl AttnBlock {
                     *z /= sum;
                 }
                 for (j, pj) in e.iter().enumerate() {
-                    for c in 0..hd {
-                        att[i][h * hd + c] += pj * v[j][kvh * hd + c];
+                    for c in 0..kd {
+                        att[i][h * qd + c] += pj * v[j][kvh * kd + c];
                     }
                 }
             }
         }
-        let out: Vec<Vec<f32>> = att
-            .iter()
-            .map(|a| self.proj(3, &self.wo, a, self.d))
-            .collect();
+        let out: Vec<Vec<f32>> = att.iter().map(|a| self.out_proj(a, att_w)).collect();
         AttnCache {
             xs: xs.to_vec(),
             att,
@@ -676,26 +767,31 @@ impl AttnBlock {
     /// Gradients for `L = sum_i dout[i] . out[i]`.
     pub fn backward(&self, cache: &AttnCache, dout: &[Vec<f32>]) -> AttnGrads {
         let t = cache.out.len();
-        let hd = self.head_dim();
-        let scale = 1.0 / (hd as f32).sqrt();
+        let qd = self.q_dim();
+        let kd = self.kv_dim();
+        let scale = 1.0 / (qd as f32).sqrt();
 
-        let mut d_att = vec![vec![0f32; self.d]; t];
-        let mut dwo = vec![0f32; self.d * self.d];
+        // Same width as the attention output: `n_head * kv_dim`, which is 2048 on Qwen3 where `d` is 1024.
+        let mut d_att = vec![vec![0f32; self.n_head * kd]; t];
+        // `wo` is `d` rows of `n_head * kv_dim` columns, not `d x d`: Qwen3-0.6B reads 2048 columns into 1024.
+        // Indexing it with `o * self.d + c` walked the wrong element for every row past the first.
+        let att_w = self.n_head * kd;
+        let mut dwo = vec![0f32; self.d * att_w];
         for i in 0..t {
             for o in 0..self.d {
                 let g = dout[i][o];
                 if g == 0.0 {
                     continue;
                 }
-                for c in 0..self.d {
-                    dwo[o * self.d + c] += g * cache.att[i][c];
-                    d_att[i][c] += self.wo[o * self.d + c] * g;
+                for c in 0..att_w {
+                    dwo[o * att_w + c] += g * cache.att[i][c];
+                    d_att[i][c] += self.wo[o * att_w + c] * g;
                 }
             }
         }
 
-        let mut dq = vec![vec![0f32; self.d]; t];
-        let kvw = self.n_head_kv * hd;
+        let mut dq = vec![vec![0f32; self.n_head * qd]; t];
+        let kvw = self.n_head_kv * kd;
         let mut dk = vec![vec![0f32; kvw]; t];
         let mut dv = vec![vec![0f32; kvw]; t];
         let group = self.group();
@@ -704,23 +800,23 @@ impl AttnBlock {
             for h in 0..self.n_head {
                 let kvh = h / group;
                 let keys: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.k[j][kvh * hd..(kvh + 1) * hd].to_vec())
+                    .map(|j| cache.k[j][kvh * kd..(kvh + 1) * kd].to_vec())
                     .collect();
                 let values: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.v[j][kvh * hd..(kvh + 1) * hd].to_vec())
+                    .map(|j| cache.v[j][kvh * kd..(kvh + 1) * kd].to_vec())
                     .collect();
-                let qi = cache.q[i][h * hd..(h + 1) * hd].to_vec();
-                let douti = d_att[i][h * hd..(h + 1) * hd].to_vec();
+                let qi = cache.q[i][h * qd..(h + 1) * qd].to_vec();
+                let douti = d_att[i][h * qd..(h + 1) * qd].to_vec();
                 let (dqi, dkj, dvj) = attention_backward(&qi, &keys, &values, scale, &douti);
-                for c in 0..hd {
-                    dq[i][h * hd + c] += dqi[c];
+                for c in 0..qd {
+                    dq[i][h * qd + c] += dqi[c];
                 }
                 // Every query head reading this kv head adds its share: a grouped file's K/V projection saw all of
                 // them, so its gradient is the sum. Overwriting here is the bug this accumulation prevents.
                 for (slot, j) in (0..=i).enumerate() {
-                    for c in 0..hd {
-                        dk[j][kvh * hd + c] += dkj[slot][c];
-                        dv[j][kvh * hd + c] += dvj[slot][c];
+                    for c in 0..kd {
+                        dk[j][kvh * kd + c] += dkj[slot][c];
+                        dv[j][kvh * kd + c] += dvj[slot][c];
                     }
                 }
             }
@@ -728,20 +824,22 @@ impl AttnBlock {
 
         for i in 0..t {
             for h in 0..self.n_head {
-                rope_backward(&mut dq[i][h * hd..(h + 1) * hd], i, self.rope_base, hd);
+                rope_backward(&mut dq[i][h * qd..(h + 1) * qd], i, self.rope_base, qd);
             }
             for h in 0..self.n_head_kv {
-                rope_backward(&mut dk[i][h * hd..(h + 1) * hd], i, self.rope_base, hd);
+                rope_backward(&mut dk[i][h * kd..(h + 1) * kd], i, self.rope_base, kd);
             }
         }
 
-        let mut dwq = vec![0f32; self.d * self.d];
+        // `wq` is `n_head * qd` rows of `d`; Qwen3-0.6B is 2048 rows, not 1024.
+        let qw = self.n_head * qd;
+        let mut dwq = vec![0f32; qw * self.d];
         let mut dwk = vec![0f32; kvw * self.d];
         let mut dwv = vec![0f32; kvw * self.d];
         let mut dxs = vec![vec![0f32; self.d]; t];
         for i in 0..t {
             let x = &cache.xs[i];
-            for o in 0..self.d {
+            for o in 0..qw {
                 for c in 0..self.d {
                     dwq[o * self.d + c] += dq[i][o] * x[c];
                     dxs[i][c] += self.wq[o * self.d + c] * dq[i][o];
@@ -819,6 +917,9 @@ mod block_tests {
             wv: vals(d * d, 202, -0.5, 0.5),
             wo: vals(d * d, 203, -0.5, 0.5),
             rope_base: 10_000.0,
+            rope_interleaved: true,
+            q_norm: None,
+            k_norm: None,
             lora: None,
         }
     }
@@ -836,7 +937,7 @@ mod block_tests {
         let h = 5e-3f32;
 
         let loss = |b: &AttnBlock, xs: &[Vec<f32>]| -> f32 {
-            let c = b.forward(xs);
+            let c = b.forward(xs, 1e-6);
             c.out
                 .iter()
                 .zip(&ws)
@@ -844,7 +945,7 @@ mod block_tests {
                 .sum()
         };
 
-        let c = b.forward(&xs);
+        let c = b.forward(&xs, 1e-6);
         let g = b.backward(&c, &ws);
 
         // Collected, then compared: the floor has to scale with the gradients in this run, because some
