@@ -6,7 +6,6 @@
 //! reaches the residual twice, once through the block and once straight through.
 
 use super::attn::{AttnBlock, AttnCache, AttnGrads};
-use super::expert::expert_backward;
 use super::moe::moe_backward;
 use super::rmsnorm_backward;
 use crate::model::rmsnorm;
@@ -63,6 +62,8 @@ pub struct LayerGrads {
     pub d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
     /// The MLP adapters' gradients, one entry per expert, `None` for an expert with no adapter.
     pub d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>>,
+    /// The shared expert's adapter gradients, separate from the mixture because it is a single dense MLP.
+    pub d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]>,
 }
 
 impl Layer {
@@ -136,6 +137,7 @@ impl Layer {
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
         let mut d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
         let mut d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>> = vec![None; self.experts.len()];
+        let mut d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]> = None;
 
         for i in 0..t {
             let d_hn = route_and_mix_backward(
@@ -157,15 +159,29 @@ impl Layer {
             }
             // The shared expert sees the same upstream gradient as the mixture and is a dense MLP.
             if let Some(sh) = &self.shexp {
-                let (dx, dg, du, dd) = expert_backward(
+                let (dx, dg, du, dd, dl) = super::expert::expert_backward_with_lora(
                     &cache.hn2[i],
-                    &sh.gate,
-                    &sh.up,
-                    &sh.down,
+                    sh,
                     self.d,
                     self.d_hid,
                     &dout[i],
                 );
+                // The shared expert is one MLP seen by every position, so its adapter gradient accumulates too.
+                if let Some(dl) = dl {
+                    match d_shexp_lora.as_mut() {
+                        None => d_shexp_lora = Some(dl),
+                        Some(acc) => {
+                            for (k, g) in dl.iter().enumerate() {
+                                for (a, b) in acc[k].d_a.iter_mut().zip(&g.d_a) {
+                                    *a += b;
+                                }
+                                for (a, b) in acc[k].d_b.iter_mut().zip(&g.d_b) {
+                                    *a += b;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (c, v) in dx.iter().enumerate() {
                     d_hn2[i][c] += v;
                 }
@@ -217,6 +233,7 @@ impl Layer {
             d_experts,
             d_shexp,
             d_lora,
+            d_shexp_lora,
         }
     }
 }

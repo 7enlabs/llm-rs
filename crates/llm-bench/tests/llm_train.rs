@@ -141,3 +141,84 @@ fn eval_runs_the_quality_cases() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--lora` has to train the adapters and leave the base alone, and the run has to say so with numbers.
+///
+/// The failure this guards against is a flag that parses, attaches nothing, trains nothing, and exits 0 while
+/// printing a loss. So the checks are: adapters were attached, the base did not move, and the loss printed is
+/// finite and differs from the first one.
+#[test]
+fn lora_trains_the_adapters_and_leaves_the_base_alone() {
+    let dir = scratch("lora");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 17, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "8",
+        "--lr",
+        "5e-2",
+        "--lora",
+        "4",
+    ]);
+    assert!(ok, "the run failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    // the flag must report what it attached, not just succeed
+    assert!(out.contains("lora: rank=4"), "no rank line:\n{out}");
+    assert!(out.contains("adapters="), "no adapter count:\n{out}");
+    let n_adapters: usize = out
+        .split("adapters=")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("could not read the adapter count from:\n{out}"));
+    assert!(
+        n_adapters > 0,
+        "attached {n_adapters} adapters, which is the silent no-op"
+    );
+
+    // the one thing a LoRA run must never do
+    assert!(
+        out.contains("base params moved: 0/"),
+        "the base moved, or the line is missing:\n{out}"
+    );
+
+    // a loss per epoch, all finite
+    let losses: Vec<f32> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("lora loss: "))
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    assert_eq!(
+        losses.len(),
+        8,
+        "expected one loss per epoch, got {losses:?}"
+    );
+    assert!(
+        losses.iter().all(|v| v.is_finite()),
+        "non-finite loss: {losses:?}"
+    );
+
+    // A finite loss is not a trained adapter. Without this the run passes even when no step is applied: the
+    // first and last loss are then identical, which is exactly the silent no-op this flag must not be.
+    let (first, last) = (losses[0], losses[losses.len() - 1]);
+    assert!(
+        last < first,
+        "--lora reported a run but the loss did not fall: {first} -> {last}"
+    );
+}
+
+/// A rank that would not fit must be refused, not silently accepted.
+#[test]
+fn lora_without_a_rank_is_refused() {
+    let dir = scratch("lora-noarg");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 18, 1);
+    let (out, err, ok) = run(&[gguf.to_str().unwrap(), "--lora"]);
+    assert!(!ok, "a missing rank was accepted\nstdout:\n{out}");
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("--lora needs a rank") || both.contains("unknown argument"),
+        "the refusal did not name the problem:\n{both}"
+    );
+}
