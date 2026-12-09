@@ -58,6 +58,20 @@ jobs:
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
+      - name: the manifest version matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `Cargo.toml` said 0.1.0 through four tags up to v0.1.4, so every binary in those archives reports a
+          # version it is not. A tag that does not match the manifest would publish that mistake again.
+          tag="${GITHUB_REF_NAME#v}"
+          manifest=$(python3 -c "import tomllib,sys; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          if [ "$tag" != "$manifest" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $manifest" >&2
+            exit 1
+          fi
+          echo "version $manifest matches the tag"
+
       - name: build
         run: cargo build --release --locked --target ${{ matrix.target }} --bin llm-gen --bin kinds
 
@@ -91,6 +105,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "x86_64 builds: linux, macOS, windows. These need a CPU with AVX2, which every x86_64 machine from the last decade has. aarch64 is not built yet: the tree does not compile for it."
-          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+          # The notes come from CHANGELOG.md, never from a string in this file. The old version hard-coded one, and
+          # because `gh release create` only runs while the release does not exist, it froze on the first release
+          # and then described every later one wrongly: four releases all say "aarch64 is not built yet" while
+          # shipping two aarch64 archives. A notes string in a workflow cannot describe a release it has not seen.
+          notes="$RUNNER_TEMP/notes.md"
+          python3 scripts/release_notes.py "$GITHUB_REF_NAME" > "$notes"
+          if [ ! -s "$notes" ]; then
+            echo "no changelog section for $GITHUB_REF_NAME; refusing to publish an empty description" >&2
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber"
