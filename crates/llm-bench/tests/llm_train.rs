@@ -961,3 +961,80 @@ fn zz_mla() {
     let _ = std::fs::create_dir_all(&d);
     println!("M={}", gen::write_gguf_mla(&d, 1, 7).display());
 }
+
+/// `--quant q4k` with `--mla` is refused, because the resulting file cannot be opened.
+///
+/// The first version of the MLA writer accepted the flag and produced 17696 bytes with "q4k" in the report, which
+/// looked like a four-fold saving until the engine said `cols must be a multiple of 256`: a quantised row is sized
+/// on the 2-D block count, and a 3-D expert tensor panels differently. Writing a file nothing can read is worse
+/// than saying the flag does not apply.
+#[test]
+fn quant_with_mla_is_refused_and_writes_nothing() {
+    let dir = scratch("mla-quant");
+    let gguf = gen::write_gguf_mla(&dir, 1, 13);
+    let out = dir.join("q.gguf");
+    let (o, e, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--mla",
+        "--layers",
+        "1",
+        "--epochs",
+        "0",
+        "--quant",
+        "q4k",
+        "--save",
+        out.to_str().unwrap(),
+    ]);
+    assert!(!ok, "an unreadable quantised MLA file was accepted\n{o}");
+    let both = format!("{o}{e}");
+    assert!(
+        both.contains("q4k") && both.contains("--mla"),
+        "the refusal did not name the flag and the mode:\n{both}"
+    );
+    assert!(
+        !out.exists(),
+        "the file was created before the refusal, so a caller sees a broken checkpoint"
+    );
+}
+
+/// A saved MLA file opens in the engine, which is what `flatten()` cannot see.
+///
+/// `Ds2::load` and `load_mla` read the same file through different code paths, and every bug the writer had showed
+/// up as a disagreement between them rather than between two runs of one.
+#[test]
+fn a_saved_mla_file_opens_in_the_engine() {
+    let dir = scratch("mla-open");
+    let gguf = gen::write_gguf_mla(&dir, 1, 14);
+    let out = dir.join("rt.gguf");
+    let (o, e, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--mla",
+        "--layers",
+        "1",
+        "--epochs",
+        "0",
+        "--save",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok, "the save failed\n{o}{e}");
+    assert!(out.exists(), "the save reported success and wrote no file");
+
+    match llm_core::model::Model::load(out.to_str().unwrap(), false) {
+        Ok(m) => {
+            let d = m
+                .ds2
+                .as_ref()
+                .unwrap_or_else(|| panic!("the engine read the file as dense"));
+            assert_eq!(
+                d.cfg.n_layer, 1,
+                "the engine counted a different layer count"
+            );
+            assert!(
+                d.cfg.n_head > 0 && d.cfg.key_len > 0,
+                "the engine read no attention shape: {:?}",
+                d.cfg
+            );
+        }
+        Err(why) => panic!("the engine cannot open a file this writer produced: {why}"),
+    }
+}

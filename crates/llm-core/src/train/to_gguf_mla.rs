@@ -152,7 +152,15 @@ pub fn save_mla_with_tokens(
     // Build the quantised payloads up front so each `Tensor` borrows a slice that lives to the end of `write`.
     let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(owned.len());
     for (_, dims, data) in &owned {
-        let is_matrix = dims.len() == 2;
+        // Every tensor here is padded to three dims, so a check for two made `--quant q4k` a no-op that reported
+        // "q4k" on a file the same size as f32 (80160 bytes either way). The last dim is the expert count and a norm
+        // has one value per column, so a matrix is `dims[0] > 1`.
+        //
+        // Quantising here produces a file the engine cannot read: `Mat` slices a quantised row on the 2-D block
+        // count and a 3-D expert tensor panels differently, so the loader stops at "cols must be a multiple of 256".
+        // The encoder is therefore limited to 2-D, and the caller refuses `--quant q4k` for MLA rather than writing
+        // 17 KB that nothing can open.
+        let is_matrix = dims.len() == 2 && dims[0] > 1;
         let q = match quant {
             Quant::Q4K if is_matrix => crate::quant_q4k::quantise_q4_k(data).ok(),
             _ => None,

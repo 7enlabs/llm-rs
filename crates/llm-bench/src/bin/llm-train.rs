@@ -264,6 +264,13 @@ fn run_mla(
     println!("params moved: {moved}/{}", before.len());
 
     if let Some(out) = save {
+        // Quantising a 3-D expert tensor produces a file the engine cannot open, so the flag is refused here rather
+        // than accepted and silently ignored, or accepted and producing an unreadable file.
+        if quant_q4k {
+            die(
+                "--quant q4k is not supported with --mla: the loader reads quantised rows 2-D only",
+            );
+        }
         let mode = if quant_q4k {
             llm_core::train::Quant::Q4K
         } else {
