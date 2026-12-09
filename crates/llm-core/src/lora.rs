@@ -556,19 +556,52 @@ mod tests {
     /// Written by hand rather than with a writer, because the point of the test is that the reader agrees with
     /// the bytes llama.cpp writes, and a shared writer would only prove the reader agrees with itself.
     fn adapter_gguf(alpha: f32, a: &[f32], b: &[f32], d_in: usize, rank: usize) -> Vec<u8> {
+        adapter_gguf_with_alpha(AlphaKind::F32(alpha), a, b, d_in, rank)
+    }
+
+    /// How `adapter.lora_alpha` is encoded in the key-value block. The reader accepts three integer/float forms,
+    /// and only the float one had a test before; a mutant that deleted an integer arm survived.
+    #[derive(Clone, Copy)]
+    enum AlphaKind {
+        F32(f32),
+        U32(u32),
+        I32(i32),
+    }
+
+    fn adapter_gguf_with_alpha(
+        alpha: AlphaKind,
+        a: &[f32],
+        b: &[f32],
+        d_in: usize,
+        rank: usize,
+    ) -> Vec<u8> {
         let mut kv = Vec::new();
-        let mut push_str = |kv: &mut Vec<u8>, k: &str, v: &str| {
+        let push_str = |kv: &mut Vec<u8>, k: &str, v: &str| {
             kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
             kv.extend_from_slice(k.as_bytes());
             kv.extend_from_slice(&8u32.to_le_bytes());
             kv.extend_from_slice(&(v.len() as u64).to_le_bytes());
             kv.extend_from_slice(v.as_bytes());
         };
-        let mut push_f32 = |kv: &mut Vec<u8>, k: &str, v: f32| {
+        // Type numbers from the gguf table: 4 = U32, 5 = I32, 6 = F32. Writing the wrong number here is the bug
+        // the alpha test exists to catch, so the kind is explicit rather than inferred.
+        let push_f32 = |kv: &mut Vec<u8>, k: &str, v: AlphaKind| {
             kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
             kv.extend_from_slice(k.as_bytes());
-            kv.extend_from_slice(&6u32.to_le_bytes());
-            kv.extend_from_slice(&v.to_le_bytes());
+            match v {
+                AlphaKind::F32(x) => {
+                    kv.extend_from_slice(&6u32.to_le_bytes());
+                    kv.extend_from_slice(&x.to_le_bytes());
+                }
+                AlphaKind::U32(x) => {
+                    kv.extend_from_slice(&4u32.to_le_bytes());
+                    kv.extend_from_slice(&x.to_le_bytes());
+                }
+                AlphaKind::I32(x) => {
+                    kv.extend_from_slice(&5u32.to_le_bytes());
+                    kv.extend_from_slice(&x.to_le_bytes());
+                }
+            }
         };
         push_str(&mut kv, "general.architecture", "llama");
         push_str(&mut kv, "general.type", "adapter");
@@ -624,6 +657,80 @@ mod tests {
         assert_eq!(u.b, b);
         // alpha 8 / rank 2
         assert!((u.scale - 4.0).abs() < 1e-6, "scale was {}", u.scale);
+    }
+
+    /// The integer arms of the alpha lookup are reachable, and each is read as a number rather than dropped.
+    ///
+    /// Only the f32 arm had a test, so deleting either integer arm left every test green. A file written by a
+    /// tool that stores alpha as an integer would then fall through to the `_ => 1.0` arm and scale every update
+    /// by the wrong factor while still loading.
+    #[test]
+    fn an_integer_alpha_is_read_not_discarded() {
+        let a = [1.0f32, 1.0, 1.0, 1.0];
+        let b = [1.0f32; 6];
+
+        // U32 alpha 8, rank 2 -> scale 4.0
+        let bytes = adapter_gguf_with_alpha(AlphaKind::U32(8), &a, &b, 2, 2);
+        let path = scratch("alpha_u32.lora");
+        fs::write(&path, &bytes).unwrap();
+        let l = Lora::load(&path).expect("u32 alpha should load");
+        assert!(
+            (l.updates[0].scale - 4.0).abs() < 1e-6,
+            "u32 alpha 8 with rank 2 gave scale {}, wanted 4.0",
+            l.updates[0].scale
+        );
+
+        // I32 alpha 6, rank 2 -> scale 3.0
+        let bytes = adapter_gguf_with_alpha(AlphaKind::I32(6), &a, &b, 2, 2);
+        let path = scratch("alpha_i32.lora");
+        fs::write(&path, &bytes).unwrap();
+        let l = Lora::load(&path).expect("i32 alpha should load");
+        assert!(
+            (l.updates[0].scale - 3.0).abs() < 1e-6,
+            "i32 alpha 6 with rank 2 gave scale {}, wanted 3.0",
+            l.updates[0].scale
+        );
+    }
+
+    /// A rank of zero is refused, not divided by.
+    ///
+    /// `checked_div` already returns None for a zero divisor, so this test pins the outcome rather than the guard
+    /// that produces it: the requirement is "an error that names the problem", and either guard satisfies it.
+    #[test]
+    fn a_zero_rank_is_refused() {
+        let bytes = adapter_gguf(1.0, &[1.0, 1.0, 1.0, 1.0], &[1.0; 3], 2, 0);
+        let path = scratch("rank0.lora");
+        fs::write(&path, &bytes).unwrap();
+        let err = match Lora::load(&path) {
+            Ok(_) => panic!("a zero-rank adapter must not load"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("zero rank") || err.contains("lora_b"),
+            "error did not name the zero rank: {err}"
+        );
+    }
+
+    /// `is_empty` is the check a caller uses to decide whether to attach at all, so both answers must be real.
+    #[test]
+    fn is_empty_is_true_only_for_no_updates() {
+        let empty = Lora {
+            updates: Vec::new(),
+        };
+        assert!(empty.is_empty(), "an empty Lora reported itself non-empty");
+
+        let one = Lora {
+            updates: vec![Update {
+                name: "blk.0.attn_q".into(),
+                rank: 1,
+                d_in: 1,
+                d_out: 1,
+                scale: 1.0,
+                a: vec![1.0],
+                b: vec![1.0],
+            }],
+        };
+        assert!(!one.is_empty(), "a one-update Lora reported itself empty");
     }
 
     /// `adapter.lora_alpha` is f32 in the gguf type table. Reading its four bytes as an integer gives
