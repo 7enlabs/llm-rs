@@ -533,3 +533,73 @@ fn load_of_a_missing_file_fails() {
         "the failure did not name the adapter load:\n{both}"
     );
 }
+
+/// `--eval` with `--lora` used to be accepted and then skipped, because `run_lora` returns before the eval block.
+///
+/// A flag that parses and does nothing is the failure mode this binary has already been bitten by, so it is now a
+/// refusal. The message has to name the reason, not just exit non-zero.
+#[test]
+fn eval_with_lora_is_refused_rather_than_skipped() {
+    let dir = scratch("eval-lora");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 31, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--lora",
+        "4",
+        "--eval",
+    ]);
+    assert!(!ok, "--eval with --lora was accepted\nstdout:\n{out}");
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("--eval is not supported with --lora"),
+        "the refusal did not explain itself:\n{both}"
+    );
+    // and it must refuse before training, not after burning the epochs
+    assert!(
+        !out.contains("lora loss:"),
+        "it trained before refusing:\n{out}"
+    );
+}
+
+/// The two `--save` outputs are not interchangeable, so the extension is checked at parse time.
+///
+/// `--lora` writes an adapter blob and everything else writes an f32 gguf. Letting `--lora --save out.gguf`
+/// through produces a file named like a model that no loader can open, and only after the training time is spent.
+#[test]
+fn save_extension_must_match_what_the_run_writes() {
+    let dir = scratch("save-ext");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 32, 1);
+    let g = gguf.to_str().unwrap();
+
+    // adapter into a model name
+    let (out, err, ok) = run(&[g, "--layers", "1", "--lora", "4", "--save", "/tmp/out.gguf"]);
+    assert!(
+        !ok,
+        "--lora writing to a .gguf was accepted\nstdout:\n{out}"
+    );
+    assert!(
+        format!("{out}{err}").contains("--lora writes an adapter, not a gguf"),
+        "wrong refusal for the adapter case:\n{out}{err}"
+    );
+
+    // model into an adapter name
+    let (out, err, ok) = run(&[
+        g,
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--save",
+        "/tmp/out.bin",
+    ]);
+    assert!(!ok, "a gguf write to a .bin was accepted\nstdout:\n{out}");
+    assert!(
+        format!("{out}{err}").contains("name it *.gguf"),
+        "wrong refusal for the model case:\n{out}{err}"
+    );
+
+    let _ = std::fs::remove_file("/tmp/out.gguf");
+    let _ = std::fs::remove_file("/tmp/out.bin");
+}
