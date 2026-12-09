@@ -450,7 +450,7 @@ fn zero_update() -> crate::lora::Update {
 mod tests {
     use super::super::attn::AttnBlock;
     use super::super::layer::{Expert, Layer};
-    use super::super::optim::masked_loss;
+
     use super::*;
     use crate::train::support::vals;
 
@@ -536,7 +536,7 @@ mod tests {
     /// The adapter moves and the base does not, in the same run.
     #[test]
     fn a_step_moves_the_adapter_and_not_the_base() {
-        let mut m = stack();
+        let m = stack();
         let cfg = LoraConfig {
             rank: 2,
             lr: 5e-2,

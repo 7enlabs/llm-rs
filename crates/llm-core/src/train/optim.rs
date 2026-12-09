@@ -129,12 +129,12 @@ mod optim_tests {
         let (lb, gb) = masked_loss(&b, &[1, 3, 0], &[true, true, false]);
         assert!((la - lb).abs() < 1e-6, "{la} vs {lb}");
         for i in 0..2 {
-            for k in 0..5 {
-                assert!((ga[i][k] - gb[i][k]).abs() < 1e-6, "token {i} elem {k}");
+            for (k, (x, y)) in ga[i].iter().zip(&gb[i]).enumerate() {
+                assert!((x - y).abs() < 1e-6, "token {i} elem {k}");
             }
         }
-        for k in 0..5 {
-            assert_eq!(gb[2][k], 0.0, "a padded token must get no gradient");
+        for (i, g) in gb[2].iter().enumerate() {
+            assert_eq!(*g, 0.0, "padded token {i} must get no gradient");
         }
     }
 

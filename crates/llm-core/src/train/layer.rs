@@ -293,217 +293,6 @@ fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
     out
 }
 
-#[cfg(test)]
-mod layer_tests {
-    use super::super::support::vals;
-    use super::*;
-
-    fn build() -> Layer {
-        let (d, n_head, d_hid, n_expert) = (4usize, 2usize, 3usize, 3usize);
-        Layer {
-            d,
-            d_hid,
-            eps: 1e-6,
-            attn: AttnBlock {
-                d,
-                n_head,
-                n_head_kv: n_head,
-                wq: vals(d * d, 400, -0.5, 0.5),
-                wk: vals(d * d, 401, -0.5, 0.5),
-                wv: vals(d * d, 402, -0.5, 0.5),
-                wo: vals(d * d, 403, -0.5, 0.5),
-                rope_base: 10_000.0,
-                lora: None,
-            },
-            norm1: vals(d, 404, 1.0, 1.6),
-            norm2: vals(d, 405, 1.0, 1.6),
-            router: (0..n_expert)
-                .map(|e| vals(d, 410 + e as u64, -0.5, 0.5))
-                .collect(),
-            experts: (0..n_expert)
-                .map(|e| Expert {
-                    gate: vals(d_hid * d, 420 + e as u64, -0.5, 0.5),
-                    up: vals(d_hid * d, 430 + e as u64, -0.5, 0.5),
-                    down: vals(d * d_hid, 440 + e as u64, -0.5, 0.5),
-                    lora: None,
-                })
-                .collect(),
-            top_k: 2,
-            expert_scale: 1.0,
-            shexp: None,
-        }
-    }
-
-    /// Every parameter of a whole layer against a central difference: two norms, the routing, the experts,
-    /// and the four attention projections. The residuals are included by construction, because dropping
-    /// one changes `dxs` and every norm gradient.
-    #[test]
-    fn layer_gradients_match_finite_differences() {
-        let l = build();
-        let t = 2usize;
-        let d = l.d;
-        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 450 + i as u64, -2.0, 2.0)).collect();
-        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 460 + i as u64, -2.0, 2.0)).collect();
-        let h = 5e-3f32;
-
-        let loss = |l: &Layer, xs: &[Vec<f32>]| -> f32 {
-            let c = l.forward(xs);
-            c.out
-                .iter()
-                .zip(&ws)
-                .map(|(o, w)| o.iter().zip(w).map(|(a, x)| a * x).sum::<f32>())
-                .sum()
-        };
-
-        let c = l.forward(&xs);
-        let g = l.backward(&c, &ws);
-        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
-
-        for i in 0..t {
-            for k in 0..d {
-                let mut xp = xs.clone();
-                xp[i][k] += h;
-                let mut xm = xs.clone();
-                xm[i][k] -= h;
-                let num = (loss(&l, &xp) - loss(&l, &xm)) / (2.0 * h);
-                pairs.push((format!("dx[{i}][{k}]"), g.dxs[i][k], num));
-            }
-        }
-        for k in 0..d {
-            let mut lp = build();
-            let mut lm = build();
-            lp.norm1[k] += h;
-            lm.norm1[k] -= h;
-            let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-            pairs.push((format!("dnorm1[{k}]"), g.d_norm1[k], num));
-
-            let mut lp = build();
-            let mut lm = build();
-            lp.norm2[k] += h;
-            lm.norm2[k] -= h;
-            let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-            pairs.push((format!("dnorm2[{k}]"), g.d_norm2[k], num));
-        }
-        for e in 0..l.router.len() {
-            for k in 0..d {
-                let mut lp = build();
-                let mut lm = build();
-                lp.router[e][k] += h;
-                lm.router[e][k] -= h;
-                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-                pairs.push((format!("drouter[{e}][{k}]"), g.d_router[e][k], num));
-            }
-        }
-        for e in 0..l.experts.len() {
-            for k in 0..l.experts[e].gate.len() {
-                let (mut lp, mut lm) = (build(), build());
-                lp.experts[e].gate[k] += h;
-                lm.experts[e].gate[k] -= h;
-                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-                pairs.push((format!("dgate[{e}][{k}]"), g.d_experts[e].0[k], num));
-
-                let (mut lp, mut lm) = (build(), build());
-                lp.experts[e].up[k] += h;
-                lm.experts[e].up[k] -= h;
-                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-                pairs.push((format!("dup[{e}][{k}]"), g.d_experts[e].1[k], num));
-            }
-            for k in 0..l.experts[e].down.len() {
-                let (mut lp, mut lm) = (build(), build());
-                lp.experts[e].down[k] += h;
-                lm.experts[e].down[k] -= h;
-                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-                pairs.push((format!("ddown[{e}][{k}]"), g.d_experts[e].2[k], num));
-            }
-        }
-        // All four attention projections, not only `wq`: the wiring here hands `AttnBlock` its upstream
-        // gradient, and a mistake in that hand-off can leave `dwk` or `dwo` wrong while `dwq` looks fine.
-        for which in 0..4usize {
-            let n = l.attn.wq.len();
-            for k in 0..n {
-                let (mut lp, mut lm) = (build(), build());
-                {
-                    let (a, b) = match which {
-                        0 => (&mut lp.attn.wq, &mut lm.attn.wq),
-                        1 => (&mut lp.attn.wk, &mut lm.attn.wk),
-                        2 => (&mut lp.attn.wv, &mut lm.attn.wv),
-                        _ => (&mut lp.attn.wo, &mut lm.attn.wo),
-                    };
-                    a[k] += h;
-                    b[k] -= h;
-                }
-                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
-                let got = match which {
-                    0 => g.d_attn.dwq[k],
-                    1 => g.d_attn.dwk[k],
-                    2 => g.d_attn.dwv[k],
-                    _ => g.d_attn.dwo[k],
-                };
-                pairs.push((format!("dattn{which}[{k}]"), got, num));
-            }
-        }
-
-        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
-        assert!(
-            scale > 1e-2,
-            "the loss is too flat to test anything: {scale}"
-        );
-        for (name, got, num) in &pairs {
-            assert!(
-                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
-                "{name}: {got} vs {num}"
-            );
-        }
-    }
-
-    /// `d_lora` has to come out of the layer's own `backward`, not just out of the expert helper.
-    ///
-    /// The wiring is the part that can silently do nothing: a `d_lora` field that stays `None` because the
-    /// accumulation was forgotten looks exactly like "no adapters in this layer".
-    #[test]
-    fn the_layer_backward_reports_the_mlp_adapter_gradients() {
-        let mut l = build();
-        let d = l.d;
-        let d_hid = l.d_hid;
-        let mk = |seed: u64, din: usize, dout: usize| crate::lora::Update {
-            name: "exp".into(),
-            rank: 2,
-            d_in: din,
-            d_out: dout,
-            scale: 1.0,
-            a: vals(2 * din, seed, -0.3, 0.3),
-            b: vals(dout * 2, seed + 40, -0.3, 0.3),
-        };
-        for (e, ex) in l.experts.iter_mut().enumerate() {
-            ex.lora = Some(Box::new([
-                mk(1900 + e as u64, d, d_hid),
-                mk(1910 + e as u64, d, d_hid),
-                mk(1920 + e as u64, d_hid, d),
-            ]));
-        }
-
-        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 1950 + i, -0.5, 0.5)).collect();
-        let cache = l.forward(&xs);
-        let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 1960 + i, -0.2, 0.2)).collect();
-        let g = l.backward(&cache, &dout);
-
-        let with_grad = g.d_lora.iter().filter(|x| x.is_some()).count();
-        assert!(
-            with_grad > 0,
-            "the layer reported no adapter gradient at all for {} experts",
-            l.experts.len()
-        );
-        // at least one expert must have a non-zero entry, otherwise the accumulation is wired to allocates only
-        let mut total = 0f32;
-        for slot in g.d_lora.iter().flatten() {
-            for gr in slot.iter() {
-                total += gr.d_a.iter().chain(&gr.d_b).map(|v| v.abs()).sum::<f32>();
-            }
-        }
-        assert!(total > 1e-8, "the adapter gradients are all zero: {total}");
-    }
-}
-
 /// Route one token, run the selected experts, and mix their outputs.
 ///
 /// Shared by the plain-attention layer and the latent one: the mixture does not care which attention
@@ -734,5 +523,216 @@ impl GradsLike for LayerGrads {
             out.extend_from_slice(dd);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::super::support::vals;
+    use super::*;
+
+    fn build() -> Layer {
+        let (d, n_head, d_hid, n_expert) = (4usize, 2usize, 3usize, 3usize);
+        Layer {
+            d,
+            d_hid,
+            eps: 1e-6,
+            attn: AttnBlock {
+                d,
+                n_head,
+                n_head_kv: n_head,
+                wq: vals(d * d, 400, -0.5, 0.5),
+                wk: vals(d * d, 401, -0.5, 0.5),
+                wv: vals(d * d, 402, -0.5, 0.5),
+                wo: vals(d * d, 403, -0.5, 0.5),
+                rope_base: 10_000.0,
+                lora: None,
+            },
+            norm1: vals(d, 404, 1.0, 1.6),
+            norm2: vals(d, 405, 1.0, 1.6),
+            router: (0..n_expert)
+                .map(|e| vals(d, 410 + e as u64, -0.5, 0.5))
+                .collect(),
+            experts: (0..n_expert)
+                .map(|e| Expert {
+                    gate: vals(d_hid * d, 420 + e as u64, -0.5, 0.5),
+                    up: vals(d_hid * d, 430 + e as u64, -0.5, 0.5),
+                    down: vals(d * d_hid, 440 + e as u64, -0.5, 0.5),
+                    lora: None,
+                })
+                .collect(),
+            top_k: 2,
+            expert_scale: 1.0,
+            shexp: None,
+        }
+    }
+
+    /// Every parameter of a whole layer against a central difference: two norms, the routing, the experts,
+    /// and the four attention projections. The residuals are included by construction, because dropping
+    /// one changes `dxs` and every norm gradient.
+    #[test]
+    fn layer_gradients_match_finite_differences() {
+        let l = build();
+        let t = 2usize;
+        let d = l.d;
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 450 + i as u64, -2.0, 2.0)).collect();
+        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 460 + i as u64, -2.0, 2.0)).collect();
+        let h = 5e-3f32;
+
+        let loss = |l: &Layer, xs: &[Vec<f32>]| -> f32 {
+            let c = l.forward(xs);
+            c.out
+                .iter()
+                .zip(&ws)
+                .map(|(o, w)| o.iter().zip(w).map(|(a, x)| a * x).sum::<f32>())
+                .sum()
+        };
+
+        let c = l.forward(&xs);
+        let g = l.backward(&c, &ws);
+        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
+
+        for i in 0..t {
+            for k in 0..d {
+                let mut xp = xs.clone();
+                xp[i][k] += h;
+                let mut xm = xs.clone();
+                xm[i][k] -= h;
+                let num = (loss(&l, &xp) - loss(&l, &xm)) / (2.0 * h);
+                pairs.push((format!("dx[{i}][{k}]"), g.dxs[i][k], num));
+            }
+        }
+        for k in 0..d {
+            let mut lp = build();
+            let mut lm = build();
+            lp.norm1[k] += h;
+            lm.norm1[k] -= h;
+            let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+            pairs.push((format!("dnorm1[{k}]"), g.d_norm1[k], num));
+
+            let mut lp = build();
+            let mut lm = build();
+            lp.norm2[k] += h;
+            lm.norm2[k] -= h;
+            let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+            pairs.push((format!("dnorm2[{k}]"), g.d_norm2[k], num));
+        }
+        for e in 0..l.router.len() {
+            for k in 0..d {
+                let mut lp = build();
+                let mut lm = build();
+                lp.router[e][k] += h;
+                lm.router[e][k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("drouter[{e}][{k}]"), g.d_router[e][k], num));
+            }
+        }
+        for e in 0..l.experts.len() {
+            for k in 0..l.experts[e].gate.len() {
+                let (mut lp, mut lm) = (build(), build());
+                lp.experts[e].gate[k] += h;
+                lm.experts[e].gate[k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("dgate[{e}][{k}]"), g.d_experts[e].0[k], num));
+
+                let (mut lp, mut lm) = (build(), build());
+                lp.experts[e].up[k] += h;
+                lm.experts[e].up[k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("dup[{e}][{k}]"), g.d_experts[e].1[k], num));
+            }
+            for k in 0..l.experts[e].down.len() {
+                let (mut lp, mut lm) = (build(), build());
+                lp.experts[e].down[k] += h;
+                lm.experts[e].down[k] -= h;
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                pairs.push((format!("ddown[{e}][{k}]"), g.d_experts[e].2[k], num));
+            }
+        }
+        // All four attention projections, not only `wq`: the wiring here hands `AttnBlock` its upstream
+        // gradient, and a mistake in that hand-off can leave `dwk` or `dwo` wrong while `dwq` looks fine.
+        for which in 0..4usize {
+            let n = l.attn.wq.len();
+            for k in 0..n {
+                let (mut lp, mut lm) = (build(), build());
+                {
+                    let (a, b) = match which {
+                        0 => (&mut lp.attn.wq, &mut lm.attn.wq),
+                        1 => (&mut lp.attn.wk, &mut lm.attn.wk),
+                        2 => (&mut lp.attn.wv, &mut lm.attn.wv),
+                        _ => (&mut lp.attn.wo, &mut lm.attn.wo),
+                    };
+                    a[k] += h;
+                    b[k] -= h;
+                }
+                let num = (loss(&lp, &xs) - loss(&lm, &xs)) / (2.0 * h);
+                let got = match which {
+                    0 => g.d_attn.dwq[k],
+                    1 => g.d_attn.dwk[k],
+                    2 => g.d_attn.dwv[k],
+                    _ => g.d_attn.dwo[k],
+                };
+                pairs.push((format!("dattn{which}[{k}]"), got, num));
+            }
+        }
+
+        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
+        assert!(
+            scale > 1e-2,
+            "the loss is too flat to test anything: {scale}"
+        );
+        for (name, got, num) in &pairs {
+            assert!(
+                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
+                "{name}: {got} vs {num}"
+            );
+        }
+    }
+
+    /// `d_lora` has to come out of the layer's own `backward`, not just out of the expert helper.
+    ///
+    /// The wiring is the part that can silently do nothing: a `d_lora` field that stays `None` because the
+    /// accumulation was forgotten looks exactly like "no adapters in this layer".
+    #[test]
+    fn the_layer_backward_reports_the_mlp_adapter_gradients() {
+        let mut l = build();
+        let d = l.d;
+        let d_hid = l.d_hid;
+        let mk = |seed: u64, din: usize, dout: usize| crate::lora::Update {
+            name: "exp".into(),
+            rank: 2,
+            d_in: din,
+            d_out: dout,
+            scale: 1.0,
+            a: vals(2 * din, seed, -0.3, 0.3),
+            b: vals(dout * 2, seed + 40, -0.3, 0.3),
+        };
+        for (e, ex) in l.experts.iter_mut().enumerate() {
+            ex.lora = Some(Box::new([
+                mk(1900 + e as u64, d, d_hid),
+                mk(1910 + e as u64, d, d_hid),
+                mk(1920 + e as u64, d_hid, d),
+            ]));
+        }
+
+        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 1950 + i, -0.5, 0.5)).collect();
+        let cache = l.forward(&xs);
+        let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 1960 + i, -0.2, 0.2)).collect();
+        let g = l.backward(&cache, &dout);
+
+        let with_grad = g.d_lora.iter().filter(|x| x.is_some()).count();
+        assert!(
+            with_grad > 0,
+            "the layer reported no adapter gradient at all for {} experts",
+            l.experts.len()
+        );
+        // at least one expert must have a non-zero entry, otherwise the accumulation is wired to allocates only
+        let mut total = 0f32;
+        for slot in g.d_lora.iter().flatten() {
+            for gr in slot.iter() {
+                total += gr.d_a.iter().chain(&gr.d_b).map(|v| v.abs()).sum::<f32>();
+            }
+        }
+        assert!(total > 1e-8, "the adapter gradients are all zero: {total}");
     }
 }
