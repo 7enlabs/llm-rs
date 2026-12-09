@@ -554,6 +554,7 @@ mod gguf_layer;
 mod layer;
 mod mla;
 mod mla_layer;
+mod mla_lora;
 mod moe;
 mod optim;
 mod rope;
