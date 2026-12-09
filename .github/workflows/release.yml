@@ -14,13 +14,56 @@ on:
 
 permissions:
   contents: write
+  # The guard reads the CI result for the tagged commit before anything is built.
+  actions: read
+  checks: read
   # Signing the provenance: the runner mints an OIDC token the transparency log records, so an archive can be
   # traced to this workflow and this commit rather than merely to a file name someone could overwrite.
   id-token: write
   attestations: write
 
 jobs:
+  # A tag is a claim that this commit is what ships. Anybody who can push a tag used to publish from any commit,
+  # including one that was never on main or whose tests failed, so the claim is checked before a build starts.
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: ancestry is the question, and a shallow clone cannot answer it.
+          fetch-depth: 0
+      - name: the tag is on main and CI passed there
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch -q --depth=0 origin main || git fetch -q origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main" >&2
+            git log --oneline -1 "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          # The CI run for this exact commit, not the latest run on main: a tag made on an old commit has to
+          # answer for that commit's own result.
+          # Status and conclusion are separate: a run still in progress has a null conclusion, and printing
+          # "concluded 'null'" would send someone looking for a failure that has not happened. Tagging right
+          # after a merge is the ordinary case, so the message says to wait rather than to investigate.
+          read -r status conclusion <<<"$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.status) \(.conclusion // "none")"')"
+          if [ "$status" != "completed" ]; then
+            echo "CI on $GITHUB_SHA is '$status'; wait for it to finish before tagging" >&2
+            exit 1
+          fi
+          if [ "$conclusion" != "success" ]; then
+            echo "CI on $GITHUB_SHA concluded '$conclusion', not 'success'; refusing to publish" >&2
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME is on main and CI passed on $GITHUB_SHA"
+
   build:
+    needs: guard
     strategy:
       fail-fast: false
       matrix:
