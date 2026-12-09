@@ -376,6 +376,128 @@ mod attention_tests {
             );
         }
     }
+    /// The adapter's gradient, taken out of the block's own backward, must match a finite difference.
+    ///
+    /// This is the test the first attempt at this change would have failed: it applied `rope_backward` a second time
+    /// to the query and key gradients before pairing them with the adapter, which produces a gradient that is
+    /// finite, plausible and wrong. A numeric derivative cannot agree with that by accident.
+    #[test]
+    fn adapter_gradients_match_finite_differences() {
+        // t = 6 so that positions > 0 dominate: at pos 0 rope is the identity, and a doubled rope only shows
+        // up where theta is non-zero.
+        let (d, n_head, t) = (8usize, 2usize, 6usize);
+        let mut blk = AttnBlock {
+            d,
+            n_head,
+            n_head_kv: n_head,
+            wq: vals(d * d, 950, -0.5, 0.5),
+            wk: vals(d * d, 951, -0.5, 0.5),
+            wv: vals(d * d, 952, -0.5, 0.5),
+            wo: vals(d * d, 953, -0.5, 0.5),
+            rope_base: 10_000.0,
+            lora: None,
+        };
+        let rank = 2usize;
+        let mk = |seed: u64, d_in: usize, d_out: usize| crate::lora::Update {
+            name: "blk.0.wq".into(),
+            rank,
+            d_in,
+            d_out,
+            scale: 1.0,
+            a: vals(rank * d_in, seed, -0.3, 0.3),
+            b: vals(d_out * rank, seed + 1, -0.3, 0.3),
+        };
+        let ads = [mk(960, d, d), mk(970, d, d), mk(980, d, d), mk(990, d, d)];
+        blk.lora = Some(Box::new(ads));
+
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 300 + i as u64, -0.5, 0.5)).collect();
+        let dout: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 310 + i as u64, -0.5, 0.5)).collect();
+        let loss = |b: &AttnBlock| -> f32 {
+            let c = b.forward(&xs);
+            c.out
+                .iter()
+                .zip(&dout)
+                .map(|(o, g)| o.iter().zip(g).map(|(x, y)| x * y).sum::<f32>())
+                .sum()
+        };
+
+        let grads = blk.backward(&blk.forward(&xs), &dout);
+        let dl = grads
+            .d_lora
+            .as_ref()
+            .expect("adapter gradients must be produced");
+        assert_eq!(dl.len(), 4);
+
+        let eps = 1e-3f32;
+        // one entry of A and one of B from the first projection: both sides of the product
+        for (slot, which) in [(0usize, 'a'), (0, 'b'), (3, 'b')] {
+            let (idx, len) = if which == 'a' {
+                (5usize, blk.lora.as_ref().unwrap()[slot].a.len())
+            } else {
+                (3usize, blk.lora.as_ref().unwrap()[slot].b.len())
+            };
+            assert!(idx < len);
+
+            let take = |b: &mut AttnBlock| -> f32 {
+                if which == 'a' {
+                    b.lora.as_mut().unwrap()[slot].a[idx]
+                } else {
+                    b.lora.as_mut().unwrap()[slot].b[idx]
+                }
+            };
+            let orig = take(&mut blk);
+            if which == 'a' {
+                blk.lora.as_mut().unwrap()[slot].a[idx] = orig + eps;
+            } else {
+                blk.lora.as_mut().unwrap()[slot].b[idx] = orig + eps;
+            }
+            let up = loss(&blk);
+            if which == 'a' {
+                blk.lora.as_mut().unwrap()[slot].a[idx] = orig - eps;
+            } else {
+                blk.lora.as_mut().unwrap()[slot].b[idx] = orig - eps;
+            }
+            let dn = loss(&blk);
+            if which == 'a' {
+                blk.lora.as_mut().unwrap()[slot].a[idx] = orig;
+            } else {
+                blk.lora.as_mut().unwrap()[slot].b[idx] = orig;
+            }
+            let numeric = (up - dn) / (2.0 * eps);
+            let analytic = if which == 'a' {
+                dl[slot].d_a[idx]
+            } else {
+                dl[slot].d_b[idx]
+            };
+            assert!(
+                (analytic - numeric).abs() < 2e-3 * (1.0 + numeric.abs()),
+                "slot {slot} {which}[{idx}]: analytic {analytic} vs numeric {numeric}"
+            );
+        }
+    }
+
+    /// No adapter means no adapter gradients, so a plain block pays nothing.
+    #[test]
+    fn a_block_without_an_adapter_reports_no_adapter_gradient() {
+        let blk = AttnBlock {
+            d: 8,
+            n_head: 2,
+            n_head_kv: 2,
+            wq: vals(64, 500, -0.5, 0.5),
+            wk: vals(64, 501, -0.5, 0.5),
+            wv: vals(64, 502, -0.5, 0.5),
+            wo: vals(64, 503, -0.5, 0.5),
+            rope_base: 10_000.0,
+            lora: None,
+        };
+        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(8, 400 + i as u64, -0.5, 0.5)).collect();
+        let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(8, 410 + i as u64, -0.5, 0.5)).collect();
+        let g = blk.backward(&blk.forward(&xs), &dout);
+        assert!(
+            g.d_lora.is_none(),
+            "a plain block must not allocate adapter gradients"
+        );
+    }
 }
 
 /// Rotate one head's vector at one position, neighbouring pairs, `dim = v.len()`.
@@ -435,6 +557,8 @@ pub struct AttnGrads {
     pub dwk: Vec<f32>,
     pub dwv: Vec<f32>,
     pub dwo: Vec<f32>,
+    /// Adapter gradients for `wq`, `wk`, `wv`, `wo`, summed over positions. `None` when the block has no adapter.
+    pub d_lora: Option<Vec<crate::lora::UpdateGrad>>,
 }
 
 pub struct AttnCache {
@@ -632,12 +756,50 @@ impl AttnBlock {
                 }
             }
         }
+        // Adapter gradients, computed from the same `x` and `dL/dy` each projection saw.
+        //
+        // Order matters and got this wrong once: `dq`/`dk` above are gradients with respect to the **post-rope**
+        // vectors until the `rope_backward` loop runs, and the adapter sits on the projection's output, which is
+        // pre-rope. So this has to come after that loop, where `dq[i]` already means `dL/d(wq x)`. Reaching for
+        // `cache.q[i]` here instead would need its own rope_backward and would be the second application of it.
+        let d_lora = self.lora.as_ref().map(|ads| {
+            let mut acc: Vec<crate::lora::UpdateGrad> = ads
+                .iter()
+                .map(|ad| crate::lora::UpdateGrad {
+                    d_a: vec![0f32; ad.rank * ad.d_in],
+                    d_b: vec![0f32; ad.d_out * ad.rank],
+                })
+                .collect();
+            for i in 0..t {
+                let x = &cache.xs[i];
+                // wq, wk, wv read the layer input; wo reads the attention output
+                let pairs: [(&[f32], &[f32]); 4] = [
+                    (x, &dq[i]),
+                    (x, &dk[i]),
+                    (x, &dv[i]),
+                    (&cache.att[i], &dout[i]),
+                ];
+                for (slot, (xs_i, dy_i)) in pairs.iter().enumerate() {
+                    if let Some((g, _)) = ads[slot].grad(xs_i, dy_i) {
+                        for (k, v) in g.d_a.iter().enumerate() {
+                            acc[slot].d_a[k] += v;
+                        }
+                        for (k, v) in g.d_b.iter().enumerate() {
+                            acc[slot].d_b[k] += v;
+                        }
+                    }
+                }
+            }
+            acc
+        });
+
         AttnGrads {
             dxs,
             dwq,
             dwk,
             dwv,
             dwo,
+            d_lora,
         }
     }
 }
