@@ -93,6 +93,12 @@ fn main() {
     let before_params = model.flatten();
 
     if let Some(rank) = lora {
+        // `run_lora` returns before the eval block, so accepting `--eval` here would skip it in silence. A flag
+        // the user passed and nothing acted on is worse than a refusal.
+        if eval {
+            die("--eval is not supported with --lora: the eval path reads a gguf model, and this run writes an \
+                 adapter. Drop --eval, or run llm-eval on the base file.");
+        }
         run_lora(
             &mut model,
             LoraRun {
@@ -453,8 +459,17 @@ fn parse_args(argv: &[String]) -> Args {
             "--save" => {
                 i += 1;
                 a.save = argv.get(i).cloned();
-                if a.save.is_none() {
+                let Some(save) = a.save.as_deref() else {
                     die("--save needs a path, e.g. --save adapter.bin or --save model.gguf");
+                };
+                // Which file lands here depends on whether --lora ran, and the two are not interchangeable: one is
+                // an f32 gguf, the other an LLARS/LoRA blob. Checking the extension at parse time catches the
+                // mistake before a run spends minutes training into a file nobody can load.
+                if save.ends_with(".gguf") && a.lora.is_some() {
+                    die("--lora writes an adapter, not a gguf; give --save a name without .gguf");
+                }
+                if !save.ends_with(".gguf") && a.lora.is_none() {
+                    die("--save without --lora writes a gguf model; name it *.gguf");
                 }
             }
             "--eval" => a.eval = true,
