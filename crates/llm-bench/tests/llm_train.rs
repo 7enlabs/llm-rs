@@ -603,3 +603,58 @@ fn save_extension_must_match_what_the_run_writes() {
     let _ = std::fs::remove_file("/tmp/out.gguf");
     let _ = std::fs::remove_file("/tmp/out.bin");
 }
+
+/// `--tokens` decides what the run trains on, and its guard has two halves that both matter.
+///
+/// Fourteen mutants survived in `llm-train.rs`, and this test covers the ones a run can reach: the argument count
+/// check, the `t.len() >= 2` guard that decides whether `--tokens` is used at all, and the window arithmetic that
+/// turns a token list into `(input, target)`. Without it, `--tokens` could be ignored, or the window could be
+/// off by one, and every existing test would still pass because none of them pass `--tokens`.
+#[test]
+fn tokens_set_the_window_and_a_short_list_falls_back() {
+    let dir = scratch("tokens");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 44, 1);
+    let g = gguf.to_str().unwrap();
+
+    // A list with 5 entries must be used: input is the first 4, target the last 4. The binary prints
+    //  as the input length, which is 4 for a 5 token sequence, not 5.
+    let (out, err, ok) = run(&[g, "--layers", "1", "--epochs", "1", "--tokens", "3,4,5,6,7"]);
+    assert!(
+        ok,
+        "a valid --tokens run failed\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        out.contains("seq=4"),
+        "--tokens 3,4,5,6,7 should give an input window of 4, output said:\n{out}"
+    );
+
+    // 1 entry cannot make an input/target pair, so the default 1..=8 window is used instead of panicking.
+    let (out, _, ok) = run(&[g, "--layers", "1", "--epochs", "1", "--tokens", "3"]);
+    assert!(ok, "a one-token --tokens run must fall back, not crash");
+    assert!(
+        out.contains("seq=7"),
+        "a one-token list should fall back to the default window of 8, giving input 7, output said:\n{out}"
+    );
+
+    // 2 entries is the smallest that works: input 1, target 1.
+    let (out, _, ok) = run(&[g, "--layers", "1", "--epochs", "1", "--tokens", "3,4"]);
+    assert!(ok, "a two-token --tokens run must work");
+    assert!(
+        out.contains("seq=1"),
+        "two tokens give one input, so seq=1, output said:\n{out}"
+    );
+}
+
+/// No arguments at all must print the usage and fail, not run with defaults.
+#[test]
+fn no_arguments_prints_usage_and_fails() {
+    let (out, err, ok) = run(&[]);
+    assert!(
+        !ok,
+        "running with no arguments was accepted\nstdout:\n{out}"
+    );
+    assert!(
+        format!("{out}{err}").contains("usage: llm-train"),
+        "no usage line on an empty command:\n{out}{err}"
+    );
+}
