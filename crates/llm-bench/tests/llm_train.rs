@@ -796,3 +796,93 @@ fn mla_eval_runs_the_quality_cases() {
         "the old refusal is still in place:\n{out}{err}"
     );
 }
+
+/// `--quant q4k` writes a file about a quarter the size that the engine can still load.
+///
+/// The point of step 4's second half is that a trained file is comparable to its source. Without it the writer
+/// emitted f32 and a 2.7 MB fixture came back as 2.7 MB; with it, 393 KB. The size is the claim, so the size is
+/// what this asserts, alongside a load that proves the bytes are still a model.
+#[test]
+fn quant_writes_a_smaller_file_that_still_loads() {
+    let dir = scratch("quant");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 63, 1);
+    let g = gguf.to_str().unwrap();
+    let f32_out = dir.join("o32.gguf");
+    let q4_out = dir.join("o4.gguf");
+
+    let (out, err, ok) = run(&[
+        g,
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--save",
+        f32_out.to_str().unwrap(),
+    ]);
+    assert!(ok, "the f32 save failed\n{out}{err}");
+
+    let (out, err, ok) = run(&[
+        g,
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--quant",
+        "q4k",
+        "--save",
+        q4_out.to_str().unwrap(),
+    ]);
+    assert!(ok, "the q4k save failed\n{out}{err}");
+    assert!(
+        out.contains("q4k"),
+        "the run did not report writing q4k:\n{out}"
+    );
+
+    let n32 = std::fs::metadata(&f32_out).expect("f32 file").len();
+    let n4 = std::fs::metadata(&q4_out).expect("q4k file").len();
+    assert!(
+        n4 * 4 < n32,
+        "q4k is {n4} bytes and f32 is {n32}: not even a 4x saving, so the quantiser did not run"
+    );
+
+    // A smaller file that cannot be read is not a result. Train on it, which goes through the full loader.
+    let (out, err, ok) = run(&[
+        q4_out.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--tokens",
+        "1,2,3,4",
+    ]);
+    assert!(
+        ok,
+        "the q4k file did not load back for training\n{out}{err}"
+    );
+    assert!(
+        out.contains("loss: first"),
+        "the q4k file loaded but produced no loss:\n{out}"
+    );
+}
+
+/// A `--quant` value other than q4k is refused, not silently treated as f32.
+#[test]
+fn an_unknown_quant_value_is_refused() {
+    let dir = scratch("quant-bad");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 64, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--epochs",
+        "1",
+        "--quant",
+        "q8",
+        "--save",
+        "/tmp/nope.gguf",
+    ]);
+    assert!(!ok, "an unknown --quant was accepted\n{out}");
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("q8") && both.contains("q4k"),
+        "the refusal did not name the value and the alternative:\n{both}"
+    );
+}

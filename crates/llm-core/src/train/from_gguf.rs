@@ -198,6 +198,20 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
 /// `max_layers` produces a file with that many layers, which is not the same model as the original; the caller
 /// asked for a smaller one.
 pub fn save(m: &Model<Layer>, source: &str, out: &str) -> Result<u64, String> {
+    save_with(m, source, out, Quant::F32)
+}
+
+/// How `save_with` writes the tensors.
+///
+/// `F32` is the original behaviour. `Q4K` quantises every 2-D tensor whose row length divides 256, which is what
+/// makes a trained file the same order of size as the checkpoint it came from instead of four times larger.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Quant {
+    F32,
+    Q4K,
+}
+
+pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Result<u64, String> {
     let g = Gguf::open(source).map_err(|e| format!("open {source}: {e}"))?;
     let a = arch(&g);
     let p = |s: &str| format!("{a}.{s}");
@@ -302,9 +316,38 @@ pub fn save(m: &Model<Layer>, source: &str, out: &str) -> Result<u64, String> {
         ));
     }
 
-    let tensors: Vec<crate::gguf_write::Tensor> = named
+    // Q4_K is a blocked type: 256 values per block, and a block writes 144 bytes instead of 1024. A tensor whose
+    // length is not a multiple of 256 keeps its f32 form rather than being padded, because a padded file would
+    // decode to the wrong row length and the loader would reject it later with a worse message.
+    let quantised: Vec<Option<Vec<u8>>> = named
         .iter()
-        .map(|(name, dims, data)| crate::gguf_write::Tensor { name, dims, data })
+        .map(|(_, _, data)| match quant {
+            Quant::F32 => None,
+            Quant::Q4K => crate::quant_q4k::quantise_q4_k(data).ok(),
+        })
+        .collect();
+    /// One tensor on its way to the writer: name, shape, f32 values, and an optional quantised payload.
+    type Out<'a> = (String, Vec<u64>, &'a [f32], Option<&'a [u8]>);
+    let written: Vec<Out> = named
+        .iter()
+        .enumerate()
+        .map(|(i, (name, dims, data))| {
+            (
+                name.clone(),
+                dims.clone(),
+                data.as_slice(),
+                quantised[i].as_deref(),
+            )
+        })
+        .collect();
+    let tensors: Vec<crate::gguf_write::Tensor> = written
+        .iter()
+        .map(|(name, dims, data, q)| crate::gguf_write::Tensor {
+            name,
+            dims,
+            data,
+            quantised: *q,
+        })
         .collect();
     let meta_refs: Vec<(&str, Value)> = metadata
         .iter()
