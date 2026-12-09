@@ -226,6 +226,7 @@ mod stack_tests {
                             gate: vals(d_hid * d, 570 + e as u64, -0.5, 0.5),
                             up: vals(d_hid * d, 580 + e as u64, -0.5, 0.5),
                             down: vals(d * d_hid, 590 + e as u64, -0.5, 0.5),
+                            lora: None,
                         })
                         .collect(),
                     top_k: 2,
@@ -513,6 +514,7 @@ mod stack_tests {
                             gate: vals(d_hid * d, 980 + e as u64, -0.4, 0.4),
                             up: vals(d_hid * d, 990 + e as u64, -0.4, 0.4),
                             down: vals(d * d_hid, 1000 + e as u64, -0.4, 0.4),
+                            lora: None,
                         })
                         .collect(),
                     top_k: 2,

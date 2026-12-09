@@ -6,7 +6,6 @@
 //! reaches the residual twice, once through the block and once straight through.
 
 use super::attn::{AttnBlock, AttnCache, AttnGrads};
-use super::expert::expert_backward;
 use super::moe::moe_backward;
 use super::rmsnorm_backward;
 use crate::model::rmsnorm;
@@ -15,6 +14,12 @@ pub struct Expert {
     pub gate: Vec<f32>,
     pub up: Vec<f32>,
     pub down: Vec<f32>,
+    /// Optional LoRA adapters for `gate`, `up`, `down`, in that order.
+    ///
+    /// `None` for every expert in a normal model, so the plain path allocates nothing and costs nothing.
+    /// When present the forward adds each adapter's delta and the backward returns its gradient, which is
+    /// what makes an MLP adapter trainable rather than merely attached.
+    pub lora: Option<Box<[crate::lora::Update; 3]>>,
 }
 
 pub struct Layer {
@@ -55,6 +60,10 @@ pub struct LayerGrads {
     pub d_router: Vec<Vec<f32>>,
     pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
     pub d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    /// The MLP adapters' gradients, one entry per expert, `None` for an expert with no adapter.
+    pub d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>>,
+    /// The shared expert's adapter gradients, separate from the mixture because it is a single dense MLP.
+    pub d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]>,
 }
 
 impl Layer {
@@ -127,6 +136,8 @@ impl Layer {
             .collect();
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
         let mut d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        let mut d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>> = vec![None; self.experts.len()];
+        let mut d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]> = None;
 
         for i in 0..t {
             let d_hn = route_and_mix_backward(
@@ -141,21 +152,36 @@ impl Layer {
                 &mut d_router,
                 &mut d_experts,
                 self.expert_scale,
+                &mut d_lora,
             );
             for (c, v) in d_hn.iter().enumerate() {
                 d_hn2[i][c] += v;
             }
             // The shared expert sees the same upstream gradient as the mixture and is a dense MLP.
             if let Some(sh) = &self.shexp {
-                let (dx, dg, du, dd) = expert_backward(
+                let (dx, dg, du, dd, dl) = super::expert::expert_backward_with_lora(
                     &cache.hn2[i],
-                    &sh.gate,
-                    &sh.up,
-                    &sh.down,
+                    sh,
                     self.d,
                     self.d_hid,
                     &dout[i],
                 );
+                // The shared expert is one MLP seen by every position, so its adapter gradient accumulates too.
+                if let Some(dl) = dl {
+                    match d_shexp_lora.as_mut() {
+                        None => d_shexp_lora = Some(dl),
+                        Some(acc) => {
+                            for (k, g) in dl.iter().enumerate() {
+                                for (a, b) in acc[k].d_a.iter_mut().zip(&g.d_a) {
+                                    *a += b;
+                                }
+                                for (a, b) in acc[k].d_b.iter_mut().zip(&g.d_b) {
+                                    *a += b;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (c, v) in dx.iter().enumerate() {
                     d_hn2[i][c] += v;
                 }
@@ -206,6 +232,8 @@ impl Layer {
             d_router,
             d_experts,
             d_shexp,
+            d_lora,
+            d_shexp_lora,
         }
     }
 }
@@ -234,21 +262,33 @@ pub(crate) fn expert_forward_pub(x: &[f32], ex: &Expert, d: usize, d_hid: usize)
 
 fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
     let mut act = vec![0f32; d_hid];
+    // The adapters add to the projections' outputs, not to the weights: gate and up are `d_hid` long, down is
+    // `d` long. Deltas are computed once here, before the activation, because that is where the output lives.
+    let mut dgate_delta = vec![0f32; d_hid];
+    let mut dup_delta = vec![0f32; d_hid];
+    let mut ddown_delta = vec![0f32; d];
+    if let Some(ads) = ex.lora.as_ref() {
+        ads[0].apply_into(x, &mut dgate_delta);
+        ads[1].apply_into(x, &mut dup_delta);
+    }
     for (h, slot) in act.iter_mut().enumerate() {
         let grow = &ex.gate[h * d..(h + 1) * d];
         let urow = &ex.up[h * d..(h + 1) * d];
-        let mut g = 0f32;
-        let mut u = 0f32;
+        let mut g = dgate_delta[h];
+        let mut u = dup_delta[h];
         for ((gw, xv), (uw, _)) in grow.iter().zip(x).zip(urow.iter().zip(x)) {
             g += gw * xv;
             u += uw * xv;
         }
         *slot = crate::model::silu(g) * u;
     }
+    if let Some(ads) = ex.lora.as_ref() {
+        ads[2].apply_into(&act, &mut ddown_delta);
+    }
     let mut out = vec![0f32; d];
     for (o, slot) in out.iter_mut().enumerate() {
         let row = &ex.down[o * d_hid..(o + 1) * d_hid];
-        *slot = row.iter().zip(&act).map(|(w, a)| w * a).sum();
+        *slot = ddown_delta[o] + row.iter().zip(&act).map(|(w, a)| w * a).sum::<f32>();
     }
     out
 }
@@ -285,6 +325,7 @@ mod layer_tests {
                     gate: vals(d_hid * d, 420 + e as u64, -0.5, 0.5),
                     up: vals(d_hid * d, 430 + e as u64, -0.5, 0.5),
                     down: vals(d * d_hid, 440 + e as u64, -0.5, 0.5),
+                    lora: None,
                 })
                 .collect(),
             top_k: 2,
@@ -414,6 +455,53 @@ mod layer_tests {
             );
         }
     }
+
+    /// `d_lora` has to come out of the layer's own `backward`, not just out of the expert helper.
+    ///
+    /// The wiring is the part that can silently do nothing: a `d_lora` field that stays `None` because the
+    /// accumulation was forgotten looks exactly like "no adapters in this layer".
+    #[test]
+    fn the_layer_backward_reports_the_mlp_adapter_gradients() {
+        let mut l = build();
+        let d = l.d;
+        let d_hid = l.d_hid;
+        let mk = |seed: u64, din: usize, dout: usize| crate::lora::Update {
+            name: "exp".into(),
+            rank: 2,
+            d_in: din,
+            d_out: dout,
+            scale: 1.0,
+            a: vals(2 * din, seed, -0.3, 0.3),
+            b: vals(dout * 2, seed + 40, -0.3, 0.3),
+        };
+        for (e, ex) in l.experts.iter_mut().enumerate() {
+            ex.lora = Some(Box::new([
+                mk(1900 + e as u64, d, d_hid),
+                mk(1910 + e as u64, d, d_hid),
+                mk(1920 + e as u64, d_hid, d),
+            ]));
+        }
+
+        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 1950 + i, -0.5, 0.5)).collect();
+        let cache = l.forward(&xs);
+        let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 1960 + i, -0.2, 0.2)).collect();
+        let g = l.backward(&cache, &dout);
+
+        let with_grad = g.d_lora.iter().filter(|x| x.is_some()).count();
+        assert!(
+            with_grad > 0,
+            "the layer reported no adapter gradient at all for {} experts",
+            l.experts.len()
+        );
+        // at least one expert must have a non-zero entry, otherwise the accumulation is wired to allocates only
+        let mut total = 0f32;
+        for slot in g.d_lora.iter().flatten() {
+            for gr in slot.iter() {
+                total += gr.d_a.iter().chain(&gr.d_b).map(|v| v.abs()).sum::<f32>();
+            }
+        }
+        assert!(total > 1e-8, "the adapter gradients are all zero: {total}");
+    }
 }
 
 /// Route one token, run the selected experts, and mix their outputs.
@@ -459,6 +547,7 @@ pub(crate) fn route_and_mix_backward(
     d_router: &mut [Vec<f32>],
     d_experts: &mut [(Vec<f32>, Vec<f32>, Vec<f32>)],
     scale: f32,
+    d_lora: &mut [Option<[crate::lora::UpdateGrad; 3]>],
 ) -> Vec<f32> {
     let (dr, d_exp_out, mut d_hn) = moe_backward(router, hn, selected, expert_out, dout, scale);
     for (e, row) in dr.iter().enumerate() {
@@ -468,8 +557,24 @@ pub(crate) fn route_and_mix_backward(
     }
     for (slot, &e) in selected.iter().enumerate() {
         let ex = &experts[e];
-        let (dx, dg, du, dd) =
-            expert_backward(hn, &ex.gate, &ex.up, &ex.down, d, d_hid, &d_exp_out[slot]);
+        let (dx, dg, du, dd, dl) =
+            super::expert::expert_backward_with_lora(hn, ex, d, d_hid, &d_exp_out[slot]);
+        // Accumulate the adapter gradient: one expert can be selected by several positions.
+        if let Some(dl) = dl {
+            match d_lora[e].as_mut() {
+                None => d_lora[e] = Some(dl),
+                Some(acc) => {
+                    for (k, g) in dl.iter().enumerate() {
+                        for (a, b) in acc[k].d_a.iter_mut().zip(&g.d_a) {
+                            *a += b;
+                        }
+                        for (a, b) in acc[k].d_b.iter_mut().zip(&g.d_b) {
+                            *a += b;
+                        }
+                    }
+                }
+            }
+        }
         for (c, v) in dx.iter().enumerate() {
             d_hn[c] += v;
         }

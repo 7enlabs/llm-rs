@@ -50,6 +50,7 @@ pub struct MlaLayerGrads {
     pub d_wo: Vec<f32>,
     pub d_router: Vec<Vec<f32>>,
     pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    pub d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>>,
     pub d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
@@ -188,6 +189,7 @@ impl MlaLayer {
             .collect();
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
         let mut d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        let mut d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>> = vec![None; self.experts.len()];
         for i in 0..t {
             let d_hn = route_and_mix_backward(
                 &self.router,
@@ -201,6 +203,7 @@ impl MlaLayer {
                 &mut d_router,
                 &mut d_experts,
                 self.expert_scale,
+                &mut d_lora,
             );
             for (c, v) in d_hn.iter().enumerate() {
                 d_hn2[i][c] += v;
@@ -312,6 +315,7 @@ impl MlaLayer {
             d_router,
             d_experts,
             d_shexp,
+            d_lora,
         }
     }
 }
@@ -393,6 +397,41 @@ impl LayerLike for MlaLayer {
             put(&mut e.up, &mut i);
             put(&mut e.down, &mut i);
         }
+    }
+}
+
+impl MlaLayer {
+    /// Attach MLP adapters to every expert, the same way `lora_freeze::attach_mlp` does for `Layer`.
+    ///
+    /// `B` starts at zero so the adapted model equals the base before the first step.
+    pub fn attach_mlp_adapters(&mut self, rank: usize, seed: u64) -> usize {
+        let mut st = seed;
+        let mut rnd = || {
+            st = st.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+            (st as f32 / 0x7FFF_FFFFu32 as f32 - 0.5) * 0.02
+        };
+        let (d, d_hid) = (self.d, self.d_hid);
+        let mut n = 0usize;
+        let mut attach_one = |ex: &mut super::layer::Expert| {
+            let mut mk = |d_in: usize, d_out: usize| crate::lora::Update {
+                name: "mla_expert".into(),
+                rank,
+                d_in,
+                d_out,
+                scale: 1.0,
+                a: (0..rank * d_in).map(|_| rnd()).collect(),
+                b: vec![0f32; d_out * rank],
+            };
+            ex.lora = Some(Box::new([mk(d, d_hid), mk(d, d_hid), mk(d_hid, d)]));
+            n += 3;
+        };
+        for ex in self.experts.iter_mut() {
+            attach_one(ex);
+        }
+        if let Some(sh) = self.shexp.as_mut() {
+            attach_one(sh);
+        }
+        n
     }
 }
 
@@ -481,6 +520,7 @@ mod mla_layer_tests {
                     gate: vals(d_hid * d, 820 + e as u64, -0.5, 0.5),
                     up: vals(d_hid * d, 830 + e as u64, -0.5, 0.5),
                     down: vals(d * d_hid, 840 + e as u64, -0.5, 0.5),
+                    lora: None,
                 })
                 .collect(),
             top_k: 2,
@@ -724,6 +764,7 @@ mod mla_layer_tests {
             gate: vals(l.d_hid * l.d, 1100, -0.5, 0.5),
             up: vals(l.d_hid * l.d, 1101, -0.5, 0.5),
             down: vals(l.d * l.d_hid, 1102, -0.5, 0.5),
+            lora: None,
         });
         l
     }
@@ -847,5 +888,82 @@ mod mla_layer_tests {
                 "{name}: {got} vs {num}"
             );
         }
+    }
+
+    /// The MLA layer computes `d_lora`; before this there was no stepper, so the field was written and thrown away.
+    ///
+    /// The check is the same shape as the `Layer` one: a gradient has to come out of the layer's own backward,
+    /// it has to be non-zero, and stepping has to move the adapter while leaving every base weight alone.
+    #[test]
+    fn the_mla_layer_gradients_reach_a_stepper_and_move_only_the_adapter() {
+        let mut l = build();
+        let n = l.attach_mlp_adapters(2, 33);
+        assert!(n > 0, "attach_mlp_adapters attached nothing");
+
+        // Snapshot every base weight, so a move in any of them is caught.
+        let snap = |l: &MlaLayer| -> Vec<Vec<f32>> {
+            let mut v: Vec<Vec<f32>> = vec![l.norm1.clone(), l.norm2.clone(), l.wo.clone()];
+            for e in &l.experts {
+                v.push(e.gate.clone());
+                v.push(e.up.clone());
+                v.push(e.down.clone());
+            }
+            v
+        };
+        let base_before = snap(&l);
+        let d = l.d;
+        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 2100 + i, -0.5, 0.5)).collect();
+        let cache = l.forward(&xs);
+        let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 2110 + i, -0.2, 0.2)).collect();
+        let g = l.backward(&cache, &dout);
+
+        assert!(
+            g.d_lora.iter().any(|x| x.is_some()),
+            "the MLA backward reported no adapter gradient"
+        );
+
+        let cfg = crate::train::LoraConfig {
+            rank: 2,
+            lr: 5e-2,
+            clip: 1.0,
+            ..crate::train::LoraConfig::default()
+        };
+        let mut adam: Vec<Vec<(crate::train::AdamW, crate::train::AdamW)>> = l
+            .experts
+            .iter()
+            .map(|ex| {
+                ex.lora
+                    .as_ref()
+                    .expect("attached")
+                    .iter()
+                    .map(|ad| {
+                        (
+                            crate::train::AdamW::new(ad.a.len(), cfg.lr),
+                            crate::train::AdamW::new(ad.b.len(), cfg.lr),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let norm = crate::train::step_lora_grads(&mut l.experts, &g.d_lora, &mut adam, &cfg);
+        assert!(
+            norm.is_some(),
+            "step_lora_grads refused a gradient it was given"
+        );
+
+        let base_after = snap(&l);
+        assert_eq!(
+            base_before, base_after,
+            "a base weight moved during an adapter step"
+        );
+
+        let moved: f32 = l
+            .experts
+            .iter()
+            .filter_map(|ex| ex.lora.as_ref())
+            .flat_map(|ads| ads.iter())
+            .map(|ad| ad.b.iter().map(|v| v.abs()).sum::<f32>())
+            .sum();
+        assert!(moved > 0.0, "the adapter did not move at all");
     }
 }
