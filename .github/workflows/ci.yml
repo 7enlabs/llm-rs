@@ -41,6 +41,12 @@ jobs:
       - name: environment is read once, in config.rs
         run: bash scripts/check-hotpath.sh
 
+      # The release job reads its description out of CHANGELOG.md with this script. A regex that crosses a
+      # newline silently dropped the first bullet of a section, which is the kind of quiet wrong answer a
+      # release page then publishes, so the parser is tested on every push rather than on the tag.
+      - name: the changelog parser reads whole sections
+        run: python3 scripts/test_release_notes.py
+
       # Portability stops being a claim here. It was 17 build errors deep while the tree still read
       # as portable, and once it compiled, the first aarch64 run found a test that reached an
       # x86-only branch. So this job builds for aarch64 *and* runs the tests there under qemu:
