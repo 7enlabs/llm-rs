@@ -17,7 +17,7 @@ use crate::train::attn::AttnBlock;
 use crate::train::layer::{Expert, Layer};
 use crate::train::stack::Model;
 
-fn u(g: &Gguf, key: &str) -> Result<usize, String> {
+pub(super) fn u(g: &Gguf, key: &str) -> Result<usize, String> {
     match g.kv.get(key) {
         Some(Value::U(v)) => Ok(*v as usize),
         Some(Value::I(v)) => Ok(*v as usize),
@@ -25,11 +25,11 @@ fn u(g: &Gguf, key: &str) -> Result<usize, String> {
     }
 }
 
-fn u_or(g: &Gguf, key: &str, dflt: usize) -> usize {
+pub(super) fn u_or(g: &Gguf, key: &str, dflt: usize) -> usize {
     u(g, key).unwrap_or(dflt)
 }
 
-fn f_or(g: &Gguf, key: &str, dflt: f32) -> f32 {
+pub(super) fn f_or(g: &Gguf, key: &str, dflt: f32) -> f32 {
     match g.kv.get(key) {
         Some(Value::F(v)) => *v as f32,
         _ => dflt,
@@ -44,7 +44,13 @@ fn arch(g: &Gguf) -> String {
 }
 
 /// `rows x cols` dequantised to f32, by name.
-fn dense(g: &Gguf, path: &str, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+pub(super) fn dense(
+    g: &Gguf,
+    path: &str,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, String> {
     let m = mat_from_tensor(g, path, name, rows, cols).map_err(|e| format!("{name}: {e}"))?;
     if m.rows() != rows || m.cols() != cols {
         return Err(format!(
