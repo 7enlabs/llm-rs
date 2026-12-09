@@ -282,6 +282,7 @@ mod tests {
                     gate: rnd(hid * d),
                     up: rnd(hid * d),
                     down: rnd(d * hid),
+                    lora: None,
                 }],
                 top_k: 1,
                 expert_scale: 1.0,

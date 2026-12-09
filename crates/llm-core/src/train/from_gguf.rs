@@ -157,6 +157,7 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
                 gate: gate.clone(),
                 up: up.clone(),
                 down: down.clone(),
+                lora: None,
             }],
             top_k: 1,
             expert_scale: 1.0,
