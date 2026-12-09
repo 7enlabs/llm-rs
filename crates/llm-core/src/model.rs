@@ -769,7 +769,22 @@ impl Mat {
                 }
                 out
             }
-            Mat::F32 { data, cols, .. } => data[r * cols..(r + 1) * cols].to_vec(),
+            Mat::F32 { data, cols, .. } => {
+                // A tensor whose declared `cols` does not divide its data is a file the loader misread, which is
+                // what happens when a latent-attention checkpoint is opened as multi-head. Indexing straight into
+                // the slice turned that into `range end index 800 out of range for slice of length 768` from
+                // inside the engine, naming neither the tensor nor the cause. This path has no Result to carry
+                // the reason, so it zeroes the row and lets the shapes downstream disagree visibly.
+                let end = (r + 1) * cols;
+                if end > data.len() {
+                    eprintln!(
+                        "llm-rs: row {r} of a {cols}-column tensor needs {end} values, the tensor holds {};                          this file does not match the architecture it is being read as",
+                        data.len()
+                    );
+                    return vec![0f32; *cols];
+                }
+                data[r * cols..end].to_vec()
+            }
             Mat::Raw {
                 raw,
                 kind,

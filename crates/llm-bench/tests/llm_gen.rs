@@ -334,3 +334,182 @@ fn a_bad_model_is_an_error_not_output() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.is_empty(), "a bad model must say why on stderr");
 }
+
+/// A tiny latent-attention checkpoint: one layer, one expert, no shared expert.
+///
+/// Written by hand against the same byte layout `write_gguf_gqa` uses, because the point is to exercise the
+/// loader that reads a real DeepSeek-family file. The shapes are small enough to train on in seconds but every
+/// one of them is distinct, so a loader that swaps two tensors produces a shape error rather than passing.
+pub fn write_gguf_mla(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
+    // d=32, 2 heads, nope 8, rope 4, kv_lora 16, value_len 8
+    let (d, n_head, nope, rope_dim, kv_lora, value_len, d_hid, vocab) = (
+        32usize, 2usize, 8usize, 4usize, 16usize, 8usize, 64usize, 64usize,
+    );
+
+    fn noise(rows: usize, cols: usize, mut st: u32, amp: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(rows * cols);
+        for _ in 0..rows * cols {
+            st = st.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+            out.push(((st as f32 / 0x7FFF_FFFFu32 as f32) - 0.5) * amp);
+        }
+        out
+    }
+
+    struct T {
+        name: String,
+        rows: usize,
+        cols: usize,
+        vals: Vec<f32>,
+    }
+    let mut tensors: Vec<T> = Vec::new();
+    let mut push = |name: String, rows: usize, cols: usize, s: u32, amp: f32| {
+        tensors.push(T {
+            vals: noise(rows, cols, s, amp),
+            name,
+            rows,
+            cols,
+        });
+    };
+
+    push("token_embd.weight".into(), vocab, d, seed, 0.9);
+    push("output_norm.weight".into(), 1, d, seed + 1, 0.05);
+    push("output.weight".into(), vocab, d, seed + 2, 0.9);
+
+    for il in 0..n_layer {
+        let p = |x: &str| format!("blk.{il}.{x}");
+        let s = seed + 100 * (il as u32 + 1);
+        push(p("attn_norm.weight"), 1, d, s, 0.05);
+        // wq: n_head * (nope + rope_dim) x d
+        push(
+            p("attn_q.weight"),
+            n_head * (nope + rope_dim),
+            d,
+            s + 1,
+            0.5,
+        );
+        // the compressed KV: kv_lora + rope_dim rows
+        push(p("attn_kv_a_mqa.weight"), kv_lora + rope_dim, d, s + 2, 0.5);
+        push(p("attn_kv_a_norm.weight"), 1, kv_lora, s + 3, 0.05);
+        // the expansion: n_head * (nope + value_len) from the latent
+        push(
+            p("attn_kv_b.weight"),
+            n_head * (nope + value_len),
+            kv_lora,
+            s + 4,
+            0.5,
+        );
+        push(p("attn_output.weight"), d, n_head * value_len, s + 5, 0.5);
+        push(p("ffn_norm.weight"), 1, d, s + 6, 0.05);
+        // a single expert packed as a plain matrix, which the loader takes for n_expert == 1
+        push(p("ffn_gate_exps.0.weight"), d_hid, d, s + 7, 0.5);
+        push(p("ffn_up_exps.0.weight"), d_hid, d, s + 8, 0.5);
+        push(p("ffn_down_exps.0.weight"), d, d_hid, s + 9, 0.5);
+    }
+
+    fn kv_str(s: &str) -> Vec<u8> {
+        let mut o = (s.len() as u64).to_le_bytes().to_vec();
+        o.extend_from_slice(s.as_bytes());
+        o
+    }
+    fn s(k: &str, v: &str) -> Vec<u8> {
+        let mut o = kv_str(k);
+        o.extend_from_slice(&8u32.to_le_bytes());
+        o.extend_from_slice(&kv_str(v));
+        o
+    }
+    fn u(k: &str, v: u32) -> Vec<u8> {
+        let mut o = kv_str(k);
+        o.extend_from_slice(&4u32.to_le_bytes());
+        o.extend_from_slice(&v.to_le_bytes());
+        o
+    }
+    fn f(k: &str, v: f32) -> Vec<u8> {
+        let mut o = kv_str(k);
+        o.extend_from_slice(&6u32.to_le_bytes());
+        o.extend_from_slice(&v.to_le_bytes());
+        o
+    }
+    fn arr_str(k: &str, items: &[String]) -> Vec<u8> {
+        let mut p = 8u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for it in items {
+            p.extend_from_slice(&kv_str(it));
+        }
+        let mut o = kv_str(k);
+        o.extend_from_slice(&9u32.to_le_bytes());
+        o.extend_from_slice(&p);
+        o
+    }
+    fn arr_i32(k: &str, items: &[i32]) -> Vec<u8> {
+        let mut p = 5u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for it in items {
+            p.extend_from_slice(&it.to_le_bytes());
+        }
+        let mut o = kv_str(k);
+        o.extend_from_slice(&9u32.to_le_bytes());
+        o.extend_from_slice(&p);
+        o
+    }
+
+    let vocab_items: Vec<String> = (0..vocab).map(|i| format!("\u{2581}{i}")).collect();
+    let kvs: Vec<Vec<u8>> = vec![
+        s("general.architecture", "deepseek2"),
+        s("general.name", "llm-mla-test"),
+        u("deepseek2.block_count", n_layer as u32),
+        u("deepseek2.embedding_length", d as u32),
+        u("deepseek2.feed_forward_length", d_hid as u32),
+        u("deepseek2.attention.head_count", n_head as u32),
+        u("deepseek2.attention.kv_lora_rank", kv_lora as u32),
+        u("deepseek2.attention.qk_nope_head_dim", nope as u32),
+        u("deepseek2.attention.qk_rope_head_dim", rope_dim as u32),
+        u("deepseek2.attention.value_length_mla", value_len as u32),
+        u("deepseek2.expert_count", 1),
+        u("deepseek2.expert_used_count", 1),
+        f("deepseek2.attention.layer_norm_rms_epsilon", 1e-6),
+        f("deepseek2.rope.freq_base", 10000.0),
+        u("deepseek2.context_length", 128),
+        arr_str("tokenizer.ggml.tokens", &vocab_items),
+        arr_i32("tokenizer.ggml.token_type", &vec![1; vocab]),
+        arr_str("tokenizer.ggml.merges", &[]),
+    ];
+    let body: Vec<u8> = kvs.concat();
+
+    let mut infos = Vec::new();
+    let mut data = Vec::new();
+    for t in &tensors {
+        infos.extend_from_slice(&(t.name.len() as u64).to_le_bytes());
+        infos.extend_from_slice(t.name.as_bytes());
+        let dims: Vec<u64> = if t.rows == 1 {
+            vec![t.cols as u64]
+        } else {
+            vec![t.cols as u64, t.rows as u64]
+        };
+        infos.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in &dims {
+            infos.extend_from_slice(&d.to_le_bytes());
+        }
+        infos.extend_from_slice(&0u32.to_le_bytes());
+        infos.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        for v in &t.vals {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let mut head = Vec::new();
+    head.extend_from_slice(b"GGUF");
+    head.extend_from_slice(&3u32.to_le_bytes());
+    head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    head.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    head.extend_from_slice(&body);
+    head.extend_from_slice(&infos);
+    while head.len() % 32 != 0 {
+        head.push(0);
+    }
+
+    let path = dir.join(format!("mla{n_layer}.gguf"));
+    let mut fh = std::fs::File::create(&path).expect("create mla gguf");
+    fh.write_all(&head).expect("head");
+    fh.write_all(&data).expect("data");
+    path
+}
