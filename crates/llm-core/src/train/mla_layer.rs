@@ -435,6 +435,106 @@ impl MlaLayer {
     }
 }
 
+impl MlaLayer {
+    /// Write this layer's MLP adapters in the `LLRSLORA` format, named so `attach_mlp_from_lora` can read them
+    /// back into a `Layer`.
+    ///
+    /// The names use the same `blk.{layer}.exp{expert}.{tag}` shape the `Layer` path uses, because the format has
+    /// one `blk.` convention and a second one would be a trap: a reader would have to know which layer type wrote
+    /// the file to pick a parser.
+    ///
+    /// The shared expert, if any, is written as `exp{last+1}` so it does not collide with the mixture experts.
+    pub fn save_mlp_adapters(&self, layer_index: usize) -> crate::lora::Lora {
+        let mut updates = Vec::new();
+        for (ei, ex) in self.experts.iter().enumerate() {
+            let Some(ads) = ex.lora.as_ref() else {
+                continue;
+            };
+            for (slot, tag) in ["gate", "up", "down"].iter().enumerate() {
+                let mut u = ads[slot].clone();
+                u.name = format!("blk.{layer_index}.exp{ei}.{tag}");
+                updates.push(u);
+            }
+        }
+        if let Some(sh) = self.shexp.as_ref() {
+            if let Some(ads) = sh.lora.as_ref() {
+                let ei = self.experts.len();
+                for (slot, tag) in ["gate", "up", "down"].iter().enumerate() {
+                    let mut u = ads[slot].clone();
+                    u.name = format!("blk.{layer_index}.exp{ei}.{tag}");
+                    updates.push(u);
+                }
+            }
+        }
+        crate::lora::Lora { updates }
+    }
+
+    /// Load MLP adapters written by [`Self::save_mlp_adapters`] back onto this layer's experts.
+    ///
+    /// Returns `(attached, unmatched)` with the same meaning as `attach_mlp_from_lora`: a caller must be able to
+    /// tell "3 of 3" from "0 of 3 and no error".
+    pub fn load_mlp_adapters(
+        &mut self,
+        layer_index: usize,
+        lora: &crate::lora::Lora,
+    ) -> (usize, Vec<String>) {
+        let mut attached = 0usize;
+        let mut unmatched: Vec<String> = Vec::new();
+        let (d, d_hid) = (self.d, self.d_hid);
+
+        let mut apply = |ei: usize, ex: &mut super::layer::Expert| {
+            let mut picked: [Option<crate::lora::Update>; 3] = [None, None, None];
+            for (slot, tag) in ["gate", "up", "down"].iter().enumerate() {
+                let want = format!("blk.{layer_index}.exp{ei}.{tag}");
+                let hit = lora.updates.iter().find(|u| u.name == want);
+                match hit {
+                    Some(u) => {
+                        let (d_in, d_out) = if slot == 2 { (d_hid, d) } else { (d, d_hid) };
+                        if u.fits(d_in, d_out) {
+                            picked[slot] = Some(u.clone());
+                            attached += 1;
+                        } else {
+                            unmatched.push(format!(
+                                "{want}: shape {}x{} does not fit {d_in}x{d_out}",
+                                u.d_out, u.d_in
+                            ));
+                        }
+                    }
+                    None => unmatched.push(format!("{want}: not in the file")),
+                }
+            }
+            if picked.iter().any(|p| p.is_some()) {
+                ex.lora = Some(Box::new([
+                    picked[0].take().unwrap_or_else(no_update),
+                    picked[1].take().unwrap_or_else(no_update),
+                    picked[2].take().unwrap_or_else(no_update),
+                ]));
+            }
+        };
+
+        for (ei, ex) in self.experts.iter_mut().enumerate() {
+            apply(ei, ex);
+        }
+        if let Some(sh) = self.shexp.as_mut() {
+            apply(self.experts.len(), sh);
+        }
+        (attached, unmatched)
+    }
+}
+
+/// An adapter that adds nothing, to fill a slot the file did not carry.
+fn no_update() -> crate::lora::Update {
+    crate::lora::Update {
+        name: "unloaded".into(),
+        rank: 1,
+        d_in: 1,
+        d_out: 1,
+        scale: 0.0,
+        a: vec![0.0],
+        b: vec![0.0],
+    }
+}
+
 impl GradsLike for MlaLayerGrads {
     fn flatten(&self) -> Vec<f32> {
         let mut out = Vec::new();
@@ -965,5 +1065,91 @@ mod mla_layer_tests {
             .map(|ad| ad.b.iter().map(|v| v.abs()).sum::<f32>())
             .sum();
         assert!(moved > 0.0, "the adapter did not move at all");
+    }
+
+    /// Save an MLA layer's adapters, load them into a second copy, and check the gradients match.
+    ///
+    /// Comparing gradients rather than the stored floats is the stronger check: it proves the loaded adapters are
+    /// in the right slots and wired into the graph, not merely present in the struct.
+    #[test]
+    fn mla_adapters_survive_a_save_and_load() {
+        let mut a = build();
+        let n = a.attach_mlp_adapters(2, 55);
+        assert!(n > 0, "nothing attached");
+
+        // move the adapters off zero, so a load that drops them is visible
+        for ex in a.experts.iter_mut() {
+            if let Some(ads) = ex.lora.as_mut() {
+                for ad in ads.iter_mut() {
+                    for (k, v) in ad.b.iter_mut().enumerate() {
+                        *v = 0.01 * (k as f32 + 1.0);
+                    }
+                }
+            }
+        }
+
+        let blob = a.save_mlp_adapters(0);
+        assert_eq!(
+            blob.updates.len(),
+            3 * a.experts.len(),
+            "wrong number of updates saved"
+        );
+
+        let mut b = build();
+        let (attached, unmatched) = b.load_mlp_adapters(0, &blob);
+        assert_eq!(
+            attached,
+            blob.updates.len(),
+            "attached {attached} of {}: {unmatched:?}",
+            blob.updates.len()
+        );
+        assert!(unmatched.is_empty(), "unexpected misses: {unmatched:?}");
+
+        let d = a.d;
+        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 2200 + i, -0.4, 0.4)).collect();
+        let dout: Vec<Vec<f32>> = (0..2).map(|i| vals(d, 2210 + i, -0.2, 0.2)).collect();
+
+        let ga = a.backward(&a.forward(&xs), &dout);
+        let gb = b.backward(&b.forward(&xs), &dout);
+
+        for (e, (la, lb)) in ga.d_lora.iter().zip(&gb.d_lora).enumerate() {
+            let (Some(la), Some(lb)) = (la, lb) else {
+                panic!("expert {e}: one side has no adapter gradient");
+            };
+            for slot in 0..3 {
+                assert_eq!(
+                    la[slot].d_b.len(),
+                    lb[slot].d_b.len(),
+                    "expert {e} slot {slot}: length"
+                );
+                for (k, (x, y)) in la[slot].d_b.iter().zip(&lb[slot].d_b).enumerate() {
+                    assert!(
+                        (x - y).abs() <= 1e-6 * x.abs().max(1.0),
+                        "expert {e} slot {slot} b[{k}]: {x} vs {y}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A file written for a different layer index must report the misses, not attach to the wrong experts.
+    #[test]
+    fn mla_load_for_the_wrong_layer_reports_every_miss() {
+        let mut a = build();
+        a.attach_mlp_adapters(1, 66);
+        let blob = a.save_mlp_adapters(0);
+
+        let mut b = build();
+        let (attached, unmatched) = b.load_mlp_adapters(7, &blob);
+        assert_eq!(
+            attached, 0,
+            "it attached {attached} updates meant for another layer"
+        );
+        assert_eq!(
+            unmatched.len(),
+            blob.updates.len(),
+            "every update should be reported missing, got {}",
+            unmatched.len()
+        );
     }
 }
