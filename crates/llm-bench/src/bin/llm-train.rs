@@ -15,7 +15,7 @@
 use llm_core::model::KvCache;
 use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
-use llm_core::train::{load_for_training, run, TrainConfig};
+use llm_core::train::{attach_mlp, load_for_training, run, LoraConfig, Target, TrainConfig};
 
 #[path = "../usage.rs"]
 mod usage;
@@ -57,6 +57,7 @@ fn main() {
     let cfg = parsed.cfg;
     let tokens = parsed.tokens;
     let eval = parsed.eval;
+    let lora = parsed.lora;
 
     // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
     // on a file this binary cannot use at all.
@@ -101,6 +102,20 @@ fn main() {
     );
 
     let before_params = model.flatten();
+
+    if let Some(rank) = lora {
+        run_lora(
+            &mut model,
+            rank,
+            &cfg,
+            &input,
+            &target,
+            &mask,
+            &before_params,
+        );
+        return;
+    }
+
     let report = run(&mut model, &[(input, target, mask)], &cfg);
     let after_params = model.flatten();
     let moved = before_params
@@ -125,6 +140,121 @@ fn main() {
     }
 
     println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
+}
+
+/// The `--lora` path: attach MLP adapters, train only them, and refuse to report success if a base weight moved.
+///
+/// Split out of `main` because one optimiser per (expert, slot), the stepping loop, and the base-did-not-move
+/// check are a page of code with nothing to do with argument parsing.
+fn run_lora(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    rank: usize,
+    cfg: &TrainConfig,
+    input: &[usize],
+    target: &[usize],
+    mask: &[bool],
+    before_params: &[f32],
+) {
+    let lora = rank;
+    let _ = lora;
+    let lcfg = LoraConfig {
+        rank,
+        lr: cfg.lr,
+        clip: 1.0,
+        target: Target::Mlp,
+        seed: 7,
+        ..LoraConfig::default()
+    };
+    let n = attach_mlp(&mut model.layers, rank, u64::from(lcfg.seed));
+    if n == 0 {
+        die("--lora attached nothing: no expert in the loaded layers took an adapter");
+    }
+    // One optimiser pair per (expert, slot): the three slots have different shapes, so a single pair sized
+    // from slot 0 would hand a 2048-wide gradient to a 1024-wide parameter.
+    let mut adam: Vec<Vec<Vec<(llm_core::train::AdamW, llm_core::train::AdamW)>>> = model
+        .layers
+        .iter()
+        .map(|l| {
+            l.experts
+                .iter()
+                .map(|ex| {
+                    ex.lora
+                        .as_ref()
+                        .expect("just attached")
+                        .iter()
+                        .map(|ad| {
+                            (
+                                llm_core::train::AdamW::new(ad.a.len(), lcfg.lr),
+                                llm_core::train::AdamW::new(ad.b.len(), lcfg.lr),
+                            )
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    println!("lora: rank={rank} adapters={n} target=mlp");
+
+    let mut norms = Vec::new();
+    let mut steps = 0usize;
+    for _ in 0..cfg.epochs {
+        let cache = model.forward(input);
+        let (loss, dlogits) = llm_core::train::masked_loss(&cache.logits, target, mask);
+        println!("lora loss: {loss:.4}");
+        let grads = model.backward(&cache, &dlogits);
+        for (li, g) in grads.d_layers.iter().enumerate() {
+            let l = &mut model.layers[li];
+            let slot_grads = &g.d_lora;
+            let mut norm_sq = 0f32;
+            for slot in slot_grads.iter().flatten() {
+                for gr in slot.iter() {
+                    norm_sq += gr.d_a.iter().chain(&gr.d_b).map(|v| v * v).sum::<f32>();
+                }
+            }
+            let norm = norm_sq.sqrt();
+            norms.push(norm);
+            let k = if lcfg.clip > 0.0 && norm > lcfg.clip {
+                lcfg.clip / norm
+            } else {
+                1.0
+            };
+            for (e, slot) in slot_grads.iter().enumerate() {
+                let Some(slot) = slot else { continue };
+                let Some(ads) = l.experts[e].lora.as_mut() else {
+                    continue;
+                };
+                for (i, ad) in ads.iter_mut().enumerate() {
+                    let (sa, sb) = &mut adam[li][e][i];
+                    sa.lr = lcfg.lr;
+                    sb.lr = lcfg.lr;
+                    let d_a: Vec<f32> = slot[i].d_a.iter().map(|v| v * k).collect();
+                    let d_b: Vec<f32> = slot[i].d_b.iter().map(|v| v * k).collect();
+                    if d_a.len() == ad.a.len() {
+                        sa.step(&mut ad.a, &d_a);
+                    }
+                    if d_b.len() == ad.b.len() {
+                        sb.step(&mut ad.b, &d_b);
+                    }
+                }
+            }
+            steps += 1;
+        }
+    }
+    let after = model.flatten();
+    let moved = before_params
+        .iter()
+        .zip(&after)
+        .filter(|(a, b)| (*a - *b).abs() > 1e-9)
+        .count();
+    println!("lora layer-steps: {steps}, epoch-losses: {}", cfg.epochs);
+    if let (Some(a), Some(b)) = (norms.first(), norms.last()) {
+        println!("lora grad norm: first {a:.4} last {b:.4} (before clipping)");
+    }
+    println!("base params moved: {moved}/{}", before_params.len());
+    if moved != 0 {
+        die("the base moved during a --lora run, which is the one thing this path must not do");
+    }
+    println!("note: only the MLP adapters moved. Nothing was written to disk.");
 }
 
 /// The `llm-eval` path, run from here so a training run can report both halves of issue #99's step-3 gate.
@@ -182,6 +312,8 @@ struct Args {
     cfg: TrainConfig,
     tokens: Option<Vec<usize>>,
     eval: bool,
+    /// When set, attach MLP adapters of this rank and train only them.
+    lora: Option<usize>,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -195,6 +327,7 @@ fn parse_args(argv: &[String]) -> Args {
         },
         tokens: None,
         eval: false,
+        lora: None,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -221,6 +354,13 @@ fn parse_args(argv: &[String]) -> Args {
                         .filter_map(|t| t.trim().parse::<usize>().ok())
                         .collect()
                 });
+            }
+            "--lora" => {
+                i += 1;
+                a.lora = argv.get(i).and_then(|v| v.parse().ok());
+                if a.lora.is_none() {
+                    die("--lora needs a rank, e.g. --lora 4");
+                }
             }
             "--eval" => a.eval = true,
             other => die(&format!("unknown argument {other}")),
