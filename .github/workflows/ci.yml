@@ -74,9 +74,14 @@ jobs:
       - name: cppcheck for a complete aislop scan
         run: sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck
 
-      - name: ai slop, new findings only
+      # The scan is kept: it is a quality gate. What the repository does not carry is the tool's own
+      # workspace directory. The baseline lives at ci/quality-baseline.json, and the config that points
+      # at it is written here, on the runner, so `.aislop/` never enters the tree.
+      - name: quality baseline scan, new findings only
         run: |
           npm install -g aislop@0.24.0
+          mkdir -p .aislop
+          printf 'ci:\n  baseline: ci/quality-baseline.json\n' > .aislop/config.yml
           aislop ci
 
       - name: tests
