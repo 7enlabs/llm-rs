@@ -13,17 +13,15 @@ use std::process::Command;
 #[allow(dead_code)]
 mod gen;
 
+/// The binary Cargo built for this test.
+///
+/// `CARGO_BIN_EXE_<name>` is set by Cargo's test harness and points at the binary built from this package's
+/// sources **for this build**. Deriving the path from `current_exe` instead works, but it made the binary an
+/// undeclared dependency: a mutation to `llm-train.rs` did not force a relink, and `cargo mutants` then ran 91
+/// mutants against a stale binary and reported 0 caught. With this env var the dependency is explicit and the
+/// rebuild follows.
 fn train_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("current_exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join(if cfg!(windows) {
-        "llm-train.exe"
-    } else {
-        "llm-train"
-    })
+    PathBuf::from(env!("CARGO_BIN_EXE_llm-train"))
 }
 
 fn scratch(name: &str) -> PathBuf {
