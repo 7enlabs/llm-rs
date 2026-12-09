@@ -58,6 +58,7 @@ fn main() {
     let tokens = parsed.tokens;
     let eval = parsed.eval;
     let lora = parsed.lora;
+    let save = parsed.save;
 
     // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
     // on a file this binary cannot use at all.
@@ -106,11 +107,14 @@ fn main() {
     if let Some(rank) = lora {
         run_lora(
             &mut model,
-            rank,
-            &cfg,
-            &input,
-            &target,
-            &mask,
+            LoraRun {
+                rank,
+                cfg: &cfg,
+                input: &input,
+                target: &target,
+                mask: &mask,
+                save: save.as_deref(),
+            },
             &before_params,
         );
         return;
@@ -142,19 +146,35 @@ fn main() {
     println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
 }
 
+/// Everything `run_lora` needs that came from the command line, grouped so the signature stays under the
+/// argument limit and the call site reads as one thing. It borrows rather than owns: cloning a `TrainConfig`
+/// only for a function call would need a `Clone` impl that nothing else asks for.
+struct LoraRun<'a> {
+    rank: usize,
+    cfg: &'a TrainConfig,
+    input: &'a [usize],
+    target: &'a [usize],
+    mask: &'a [bool],
+    save: Option<&'a str>,
+}
+
 /// The `--lora` path: attach MLP adapters, train only them, and refuse to report success if a base weight moved.
 ///
 /// Split out of `main` because one optimiser per (expert, slot), the stepping loop, and the base-did-not-move
 /// check are a page of code with nothing to do with argument parsing.
 fn run_lora(
     model: &mut llm_core::train::Model<llm_core::train::Layer>,
-    rank: usize,
-    cfg: &TrainConfig,
-    input: &[usize],
-    target: &[usize],
-    mask: &[bool],
+    args: LoraRun<'_>,
     before_params: &[f32],
 ) {
+    let LoraRun {
+        rank,
+        cfg,
+        input,
+        target,
+        mask,
+        save,
+    } = args;
     let lora = rank;
     let _ = lora;
     let lcfg = LoraConfig {
@@ -254,7 +274,34 @@ fn run_lora(
     if moved != 0 {
         die("the base moved during a --lora run, which is the one thing this path must not do");
     }
-    println!("note: only the MLP adapters moved. Nothing was written to disk.");
+    match save {
+        None => println!("note: only the MLP adapters moved. Nothing was written to disk."),
+        Some(path) => {
+            // Every adapter in every layer becomes one `Update`, named by layer and slot so a load can put it
+            // back where it came from.
+            let mut updates = Vec::new();
+            for (li, l) in model.layers.iter().enumerate() {
+                for (ei, ex) in l.experts.iter().enumerate() {
+                    let Some(ads) = ex.lora.as_ref() else {
+                        continue;
+                    };
+                    for (slot, tag) in ["gate", "up", "down"].iter().enumerate() {
+                        let mut u = ads[slot].clone();
+                        u.name = format!("blk.{li}.exp{ei}.{tag}");
+                        updates.push(u);
+                    }
+                }
+            }
+            let lora = llm_core::lora::Lora { updates };
+            match lora.save(path) {
+                Ok(n) => println!(
+                    "lora saved: {path} ({n} bytes, {} updates)",
+                    lora.updates.len()
+                ),
+                Err(e) => die(&format!("save adapter: {e}")),
+            }
+        }
+    }
 }
 
 /// The `llm-eval` path, run from here so a training run can report both halves of issue #99's step-3 gate.
@@ -314,6 +361,8 @@ struct Args {
     eval: bool,
     /// When set, attach MLP adapters of this rank and train only them.
     lora: Option<usize>,
+    /// Where to write the trained adapter. Only meaningful together with `--lora`.
+    save: Option<String>,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -328,6 +377,7 @@ fn parse_args(argv: &[String]) -> Args {
         tokens: None,
         eval: false,
         lora: None,
+        save: None,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -360,6 +410,13 @@ fn parse_args(argv: &[String]) -> Args {
                 a.lora = argv.get(i).and_then(|v| v.parse().ok());
                 if a.lora.is_none() {
                     die("--lora needs a rank, e.g. --lora 4");
+                }
+            }
+            "--save" => {
+                i += 1;
+                a.save = argv.get(i).cloned();
+                if a.save.is_none() {
+                    die("--save needs a path, e.g. --save adapter.bin");
                 }
             }
             "--eval" => a.eval = true,
