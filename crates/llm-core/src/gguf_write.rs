@@ -25,7 +25,11 @@ pub struct Tensor<'a> {
     pub name: &'a str,
     /// Innermost dimension first, as gguf stores it.
     pub dims: &'a [u64],
+    /// The values, used when `quantised` is `None`.
     pub data: &'a [f32],
+    /// A pre-quantised payload, written verbatim as its own ggml type. `dims` still describe the logical shape,
+    /// which is what the reader checks; the byte count comes from this slice.
+    pub quantised: Option<&'a [u8]>,
 }
 
 /// What to write.
@@ -58,16 +62,37 @@ pub fn write(path: &str, f: &File_) -> io::Result<u64> {
             ));
         }
         let n: u64 = t.dims.iter().product();
-        if n != t.data.len() as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{}: dims {:?} need {n} values, the slice has {}",
-                    t.name,
-                    t.dims,
-                    t.data.len()
-                ),
-            ));
+        match t.quantised {
+            None => {
+                if n != t.data.len() as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{}: dims {:?} need {n} values, the slice has {}",
+                            t.name,
+                            t.dims,
+                            t.data.len()
+                        ),
+                    ));
+                }
+            }
+            Some(q) => {
+                // One Q4_K block covers 256 values and occupies 144 bytes. Anything else means the caller passed
+                // a payload that does not describe this shape, and writing it would produce a file whose tensor
+                // reads back the wrong length.
+                let want = (n as usize / crate::dequant::QK_K) * crate::quant_q4k::Q4_K_SIZE;
+                if !n.is_multiple_of(256) || q.len() != want {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{}: {n} values need {want} Q4_K bytes, the payload is {} (and the count must be a \
+                             multiple of 256)",
+                            t.name,
+                            q.len()
+                        ),
+                    ));
+                }
+            }
         }
     }
 
@@ -83,11 +108,17 @@ pub fn write(path: &str, f: &File_) -> io::Result<u64> {
     }
 
     // Offsets are relative to the data section, each tensor starting at the next ALIGN boundary.
+    let nbytes = |t: &Tensor| -> u64 {
+        match t.quantised {
+            Some(q) => q.len() as u64,
+            None => (t.data.len() as u64) * 4,
+        }
+    };
     let mut offsets = Vec::with_capacity(f.tensors.len());
     let mut cursor = 0u64;
     for t in f.tensors {
         offsets.push(cursor);
-        cursor = (cursor + (t.data.len() as u64) * 4).div_ceil(ALIGN) * ALIGN;
+        cursor = (cursor + nbytes(t)).div_ceil(ALIGN) * ALIGN;
     }
 
     for (t, off) in f.tensors.iter().zip(&offsets) {
@@ -96,7 +127,9 @@ pub fn write(path: &str, f: &File_) -> io::Result<u64> {
         for d in t.dims {
             out.extend_from_slice(&d.to_le_bytes());
         }
-        out.extend_from_slice(&0u32.to_le_bytes()); // F32
+        // ggml type ids: 0 = F32, 12 = Q4_K.
+        let ty: u32 = if t.quantised.is_some() { 12 } else { 0 };
+        out.extend_from_slice(&ty.to_le_bytes());
         out.extend_from_slice(&off.to_le_bytes());
     }
 
@@ -111,8 +144,13 @@ pub fn write(path: &str, f: &File_) -> io::Result<u64> {
         if *off > now {
             out.extend(std::iter::repeat_n(0u8, (*off - now) as usize));
         }
-        for v in t.data {
-            out.extend_from_slice(&v.to_le_bytes());
+        match t.quantised {
+            Some(q) => out.extend_from_slice(q),
+            None => {
+                for v in t.data {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
         }
     }
 
@@ -231,11 +269,13 @@ mod tests {
                 name: "small.weight",
                 dims: &[4, 2],
                 data: &a,
+                quantised: None,
             },
             Tensor {
                 name: "wide.weight",
                 dims: &[3, 4],
                 data: &b,
+                quantised: None,
             },
         ];
         let n = write(
@@ -286,6 +326,7 @@ mod tests {
             name: "bad",
             dims: &[4, 2],
             data: &data,
+            quantised: None,
         }];
         let e = write(
             path.to_str().unwrap(),
@@ -316,16 +357,19 @@ mod tests {
                 name: "a",
                 dims: &[3],
                 data: &a,
+                quantised: None,
             },
             Tensor {
                 name: "b",
                 dims: &[7],
                 data: &b,
+                quantised: None,
             },
             Tensor {
                 name: "c",
                 dims: &[1],
                 data: &c,
+                quantised: None,
             },
         ];
         write(

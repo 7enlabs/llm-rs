@@ -63,6 +63,7 @@ fn main() {
     let save = parsed.save;
     let load = parsed.load;
     let mla = parsed.mla;
+    let quant_q4k = parsed.quant_q4k;
 
     // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
     // on a file this binary cannot use at all.
@@ -70,7 +71,7 @@ fn main() {
         // A latent-attention checkpoint has a compressed KV and a split rope, which `Model<Layer>` cannot hold, so
         // it takes a different loader and a different layer type. Refusing here with the reason beats reading it
         // as multi-head and training on nonsense.
-        return run_mla(path, layers, &cfg, &tokens, eval);
+        return run_mla(path, layers, &cfg, &tokens, eval, save.as_deref());
     }
 
     let mut model = match load_for_training(path, layers) {
@@ -145,13 +146,7 @@ fn main() {
     println!("params moved: {moved}/{}", before_params.len());
 
     if let Some(out) = &save {
-        match llm_core::train::save_for_training(&model, path, out) {
-            Ok(n) => println!(
-                "wrote: {out} ({n} bytes, f32, {} layers)",
-                model.layers.len()
-            ),
-            Err(e) => die(&format!("save {out}: {e}")),
-        }
+        save_model(&model, path, out, quant_q4k);
     }
 
     if eval {
@@ -188,6 +183,28 @@ struct LoraRun<'a> {
 ///
 /// Split out of `main` because one optimiser per (expert, slot), the stepping loop, and the base-did-not-move
 /// check are a page of code with nothing to do with argument parsing.
+/// Write the trained dense model, reporting the size and the format it actually used.
+fn save_model(
+    model: &llm_core::train::Model<llm_core::train::Layer>,
+    src: &str,
+    out: &str,
+    q4k: bool,
+) {
+    let mode = if q4k {
+        llm_core::train::Quant::Q4K
+    } else {
+        llm_core::train::Quant::F32
+    };
+    match llm_core::train::save_for_training_with(model, src, out, mode) {
+        Ok(n) => println!(
+            "wrote: {out} ({n} bytes, {}, {} layers)",
+            if q4k { "q4k" } else { "f32" },
+            model.layers.len()
+        ),
+        Err(e) => die(&format!("save {out}: {e}")),
+    }
+}
+
 /// Train a latent-attention checkpoint. Same report as the dense path, different layer type.
 ///
 /// The tokenizer is needed for `--eval`, and an MLA file carries one; a file without it fails the same way the
@@ -198,6 +215,7 @@ fn run_mla(
     cfg: &TrainConfig,
     tokens: &Option<Vec<usize>>,
     eval: bool,
+    save: Option<&str>,
 ) {
     let mut model = match load_mla_for_training(path, layers) {
         Ok(m) => m,
@@ -218,6 +236,13 @@ fn run_mla(
     let input = seq[..seq.len() - 1].to_vec();
     let target = seq[1..].to_vec();
     let mask = vec![true; input.len()];
+
+    // No writer for a latent-attention checkpoint exists yet: `save_for_training` builds a `Model<Layer>` file and
+    // an MLA layer's tensor set is different. Refusing here names that, rather than accepting the flag, training,
+    // and writing nothing.
+    if save.is_some() {
+        die("--save has no latent-attention writer yet: the gguf writer builds dense models only");
+    }
 
     let before = model.flatten();
     let report = run(&mut model, &[(input, target, mask)], cfg);
@@ -476,6 +501,8 @@ struct Args {
     load: Option<String>,
     /// Read the checkpoint as a Mixture-of-Latent-Attention file, which the plain loader cannot represent.
     mla: bool,
+    /// Write the saved tensors as Q4_K instead of f32, so the file is about a quarter the size.
+    quant_q4k: bool,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -493,6 +520,7 @@ fn parse_args(argv: &[String]) -> Args {
         save: None,
         load: None,
         mla: false,
+        quant_q4k: false,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -552,6 +580,14 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--eval" => a.eval = true,
             "--mla" => a.mla = true,
+            "--quant" => {
+                i += 1;
+                match argv.get(i).map(|s| s.as_str()) {
+                    Some("q4k") => a.quant_q4k = true,
+                    Some(other) => die(&format!("unknown --quant {other}; the only value is q4k")),
+                    None => die("--quant needs a value, e.g. --quant q4k"),
+                }
+            }
             other => die(&format!("unknown argument {other}")),
         }
         i += 1;
