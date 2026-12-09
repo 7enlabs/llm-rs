@@ -290,3 +290,98 @@ fn save_without_a_path_is_refused() {
         "the refusal did not name the problem:\n{both}"
     );
 }
+
+/// Save, load, and train again: the second run must start from the first run's adapter, not from scratch.
+///
+/// A `--load` that parses and attaches nothing is indistinguishable from one that works, if all you check is
+/// that the run succeeded. The tell is the starting loss: a freshly attached adapter has `B = 0` and reproduces
+/// the base loss exactly, while a loaded one starts lower. This compares the two directly.
+#[test]
+fn load_starts_from_the_saved_adapter_not_from_scratch() {
+    let dir = scratch("lora-load");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 27, 1);
+    let path = dir.join("adapter.bin");
+
+    // first run: train, save
+    let (out1, err1, ok1) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "6",
+        "--lr",
+        "5e-2",
+        "--lora",
+        "4",
+        "--save",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        ok1,
+        "the saving run failed\nstdout:\n{out1}\nstderr:\n{err1}"
+    );
+    let first_loss = |out: &str| -> Option<f32> {
+        out.lines()
+            .find_map(|l| l.strip_prefix("lora loss: "))
+            .and_then(|v| v.trim().parse().ok())
+    };
+    let fresh_start = first_loss(&out1).expect("no loss in the first run");
+
+    // second run: same checkpoint, but load the adapter. Its first loss must be lower than a fresh start.
+    let (out2, err2, ok2) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--lr",
+        "5e-2",
+        "--lora",
+        "4",
+        "--load",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        ok2,
+        "the loading run failed\nstdout:\n{out2}\nstderr:\n{err2}"
+    );
+    assert!(
+        out2.contains("lora loaded:"),
+        "the run did not report loading the adapter:\n{out2}"
+    );
+    assert!(
+        out2.contains("(3 updates)"),
+        "expected 3 updates loaded:\n{out2}"
+    );
+    let loaded_start = first_loss(&out2).expect("no loss in the second run");
+
+    assert!(
+        loaded_start < fresh_start,
+        "the loaded run started at {loaded_start}, the fresh run at {fresh_start}: \
+         loading changed nothing, so the adapter was attached but not applied"
+    );
+}
+
+/// `--load` with a missing file must fail loudly, not train a fresh adapter and report success.
+#[test]
+fn load_of_a_missing_file_fails() {
+    let dir = scratch("lora-load-missing");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 28, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--lora",
+        "4",
+        "--load",
+        "/nonexistent/adapter.bin",
+    ]);
+    assert!(!ok, "a missing adapter file was accepted\nstdout:\n{out}");
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("load adapter"),
+        "the failure did not name the adapter load:\n{both}"
+    );
+}

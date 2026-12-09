@@ -59,6 +59,7 @@ fn main() {
     let eval = parsed.eval;
     let lora = parsed.lora;
     let save = parsed.save;
+    let load = parsed.load;
 
     // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
     // on a file this binary cannot use at all.
@@ -114,6 +115,7 @@ fn main() {
                 target: &target,
                 mask: &mask,
                 save: save.as_deref(),
+                load: load.as_deref(),
             },
             &before_params,
         );
@@ -156,6 +158,7 @@ struct LoraRun<'a> {
     target: &'a [usize],
     mask: &'a [bool],
     save: Option<&'a str>,
+    load: Option<&'a str>,
 }
 
 /// The `--lora` path: attach MLP adapters, train only them, and refuse to report success if a base weight moved.
@@ -174,6 +177,7 @@ fn run_lora(
         target,
         mask,
         save,
+        load,
     } = args;
     let lora = rank;
     let _ = lora;
@@ -185,7 +189,24 @@ fn run_lora(
         seed: 7,
         ..LoraConfig::default()
     };
-    let n = attach_mlp(&mut model.layers, rank, u64::from(lcfg.seed));
+    let n = match load {
+        None => attach_mlp(&mut model.layers, rank, u64::from(lcfg.seed)),
+        Some(path) => {
+            let l = llm_core::lora::Lora::load(path)
+                .unwrap_or_else(|e| die(&format!("load adapter {path}: {e}")));
+            println!("lora loaded: {path} ({} updates)", l.updates.len());
+            let (n, unmatched) = llm_core::train::attach_mlp_from_lora(&mut model.layers, &l);
+            if !unmatched.is_empty() {
+                // Report rather than fail: a file trained on a different layer count will not match everything,
+                // and the count is what tells the caller how much of it landed.
+                println!("lora unmatched: {}", unmatched.len());
+                for u in unmatched.iter().take(3) {
+                    println!("  {u}");
+                }
+            }
+            n
+        }
+    };
     if n == 0 {
         die("--lora attached nothing: no expert in the loaded layers took an adapter");
     }
@@ -363,6 +384,8 @@ struct Args {
     lora: Option<usize>,
     /// Where to write the trained adapter. Only meaningful together with `--lora`.
     save: Option<String>,
+    /// An adapter to attach before training instead of building fresh ones.
+    load: Option<String>,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -378,6 +401,7 @@ fn parse_args(argv: &[String]) -> Args {
         eval: false,
         lora: None,
         save: None,
+        load: None,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -410,6 +434,13 @@ fn parse_args(argv: &[String]) -> Args {
                 a.lora = argv.get(i).and_then(|v| v.parse().ok());
                 if a.lora.is_none() {
                     die("--lora needs a rank, e.g. --lora 4");
+                }
+            }
+            "--load" => {
+                i += 1;
+                a.load = argv.get(i).cloned();
+                if a.load.is_none() {
+                    die("--load needs a path, e.g. --load adapter.bin");
                 }
             }
             "--save" => {
