@@ -452,7 +452,7 @@ mod tests {
             let mut block = [0u8; BLOCK_SIZE];
             block[0] = 0x7F - b; // a spread of exponents, including large ones
             for j in 0..QK / 2 {
-                block[1 + j] = (b.wrapping_mul(37).wrapping_add(j as u8 * 11)) & 0xFF;
+                block[1 + j] = b.wrapping_mul(37).wrapping_add(j as u8 * 11);
             }
             raw.extend_from_slice(&block);
         }

@@ -109,17 +109,25 @@ mod tests {
         want.iter().zip(dy).map(|(w, y)| w * y).sum()
     }
 
-    fn gradients_numeric(
-        a: &[f32],
-        b: &[f32],
+    /// The three numbers that describe an adapter's shape. They always travel together, and passing them as
+    /// three arguments is what pushed `gradients_numeric` past the argument limit.
+    #[derive(Clone, Copy)]
+    struct LoraShape {
         rank: usize,
         d_in: usize,
         d_out: usize,
+    }
+
+    fn gradients_numeric(
+        a: &[f32],
+        b: &[f32],
+        sh: LoraShape,
         x: &[f32],
         want: &[f32],
         scale: f32,
         h: f32,
     ) -> (Vec<f32>, Vec<f32>) {
+        let LoraShape { rank, d_in, d_out } = sh;
         let mut da = vec![0f32; a.len()];
         for i in 0..a.len() {
             let mut plus = a.to_vec();
@@ -167,7 +175,15 @@ mod tests {
 
         let shape = Shape { rank, d_in, d_out };
         let (da, db) = lora_backward(shape, &a, &b, &x, &want, scale);
-        let (na, nb) = gradients_numeric(&a, &b, rank, d_in, d_out, &x, &want, scale, 1e-3);
+        let (na, nb) = gradients_numeric(
+            &a,
+            &b,
+            LoraShape { rank, d_in, d_out },
+            &x,
+            &want,
+            scale,
+            1e-3,
+        );
 
         for i in 0..da.len() {
             assert!(

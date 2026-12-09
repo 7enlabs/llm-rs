@@ -534,8 +534,13 @@ fn sampling_matches_the_target_distribution() {
             for b in 0..cells {
                 let ua = (a as f64 + 0.5) / cells as f64;
                 let ub = (b as f64 + 0.5) / cells as f64;
-                let out = verify_sampled(&[d as u32], &[pl.clone()], &[ql.clone()], &[ua, ub])
-                    .expect("verify");
+                let out = verify_sampled(
+                    &[d as u32],
+                    std::slice::from_ref(&pl),
+                    std::slice::from_ref(&ql),
+                    &[ua, ub],
+                )
+                .expect("verify");
                 got[out.tokens[0] as usize] += pd as f64 / (cells * cells) as f64;
             }
         }
@@ -608,17 +613,29 @@ fn sampling_refuses_inconsistent_input() {
     let q = l(&[0.5, 0.5]);
     let p = l(&[0.5, 0.5]);
     assert!(
-        verify_sampled(&[0], &[p.clone()], &[q.clone()], &[]).is_err(),
+        verify_sampled(
+            &[0],
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&q),
+            &[]
+        )
+        .is_err(),
         "no uniform"
     );
     assert!(
-        verify_sampled(&[0], &[p.clone()], &[q.clone()], &[0.5]).is_err(),
+        verify_sampled(
+            &[0],
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&q),
+            &[0.5]
+        )
+        .is_err(),
         "one uniform, two needed"
     );
     assert!(
         verify_sampled(
             &[0, 1],
-            &[p.clone()],
+            std::slice::from_ref(&p),
             &[q.clone(), q.clone()],
             &[0.1, 0.2, 0.3, 0.4]
         )
@@ -628,11 +645,7 @@ fn sampling_refuses_inconsistent_input() {
     assert!(verify_sampled(&[], &[], &[], &[]).is_err(), "empty");
     // a token index outside the target's vocabulary cannot be compared
     let narrow = l(&[0.5, 0.3, 0.2]);
-    assert!(verify_sampled(&[5], &[p.clone()], &[narrow], &[0.5, 0.5]).is_err());
-}
-
-fn softmax_f64(d: &[f32]) -> Vec<f64> {
-    softmax(d)
+    assert!(verify_sampled(&[5], std::slice::from_ref(&p), &[narrow], &[0.5, 0.5]).is_err());
 }
 
 /// A sampled batched round must keep the target's distribution, and must still be one pass.

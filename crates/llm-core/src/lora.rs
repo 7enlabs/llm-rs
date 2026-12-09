@@ -843,10 +843,7 @@ mod tests {
         let mut y = vec![0f32; 2];
         assert_eq!(l.invoke("blk.3.ffn_down", &[2.0, 5.0], &mut y), 1);
         assert_eq!(y, vec![2.0, 2.0], "A x = 2.0, then B scales by 1.0");
-        assert_eq!(
-            l.invoke("blk.9.ffn_down", &[2.0, 5.0], &mut vec![0f32; 2]),
-            0
-        );
+        assert_eq!(l.invoke("blk.9.ffn_down", &[2.0, 5.0], &mut [0f32; 2]), 0);
     }
 
     /// The analytic gradient must match a finite difference of the same loss.

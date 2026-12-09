@@ -307,8 +307,8 @@ mod tests {
     fn the_interleave_is_per_sub_block() {
         let mut block = [0u8; BLOCK_SIZE];
         // every scale 1.0 (scaled after the halving, so 0x40 gives 1.0)
-        for s in 0..4 {
-            block[s] = 0x40;
+        for byte in block.iter_mut().take(4) {
+            *byte = 0x40;
         }
         // sub-block 0, byte 0: low nibble index 1 (0.5), high nibble index 7 (6.0)
         block[4] = 0x71;
@@ -545,7 +545,7 @@ mod tests {
         packed[3] = 0xb8;
         let mut scales = vec![0u8; 512 / 16];
         scales[0] = 0x72;
-        let m = NvidiaMatrix::new(packed, scales, 37705.64453125, 1, 512).expect("pack");
+        let m = NvidiaMatrix::new(packed, scales, 37_705.645, 1, 512).expect("pack");
         let mut out = vec![0f32; 512];
         assert!(m.dequant_row(0, &mut out));
 
@@ -574,7 +574,7 @@ mod tests {
         let mut scales = vec![0u8; 512 / 16];
         scales[0] = 0x72;
         scales[1] = 0x40;
-        let m = NvidiaMatrix::new(packed, scales, 37705.64453125, 1, 512).expect("pack");
+        let m = NvidiaMatrix::new(packed, scales, 37_705.645, 1, 512).expect("pack");
         let x: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.013).cos()).collect();
 
         let mut deq = vec![0f32; 512];

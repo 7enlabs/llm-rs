@@ -178,43 +178,6 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A real checkpoint, when this box has one.
-    ///
-    /// A fixture writer does not exist in `gguf`, and writing one here would test the writer rather than the loader.
-    /// The box keeps a 4.7 MB llama file from earlier work; when it is absent the test says so instead of passing on
-    /// nothing, because a silent skip is how a loader stays broken.
-    fn real_file() -> Option<String> {
-        for p in ["/tmp/tiny-llama.gguf", "/tmp/ds2-q2k.gguf"] {
-            if std::path::Path::new(p).exists() {
-                return Some(p.to_string());
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn a_real_llama_file_loads_into_the_training_stack() {
-        let Some(path) = real_file() else {
-            eprintln!("no checkpoint on this box; the loader is unproven here");
-            return;
-        };
-        let m = load(&path, Some(1)).expect("load one layer");
-        assert!(m.d > 0 && m.vocab > 0, "loaded an empty model");
-        assert_eq!(m.layers.len(), 1);
-        assert_eq!(m.embed.len(), m.vocab * m.d);
-        // the loop trains this vector, so it has to be the right size and survive a round trip
-        let flat = m.flatten();
-        assert_eq!(flat.len(), m.n_params());
-        let mut again = m;
-        again.unflatten(&flat);
-        assert_eq!(again.flatten(), flat);
-    }
-}
-
 /// Write a trained model back as an f32 gguf that the inference engine can load.
 ///
 /// This is the missing half of issue #99 step 4: without it, `llm-train --eval` reads the file on disk and measures
@@ -349,4 +312,41 @@ pub fn save(m: &Model<Layer>, source: &str, out: &str) -> Result<u64, String> {
         },
     )
     .map_err(|e| format!("write {out}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real checkpoint, when this box has one.
+    ///
+    /// A fixture writer does not exist in `gguf`, and writing one here would test the writer rather than the loader.
+    /// The box keeps a 4.7 MB llama file from earlier work; when it is absent the test says so instead of passing on
+    /// nothing, because a silent skip is how a loader stays broken.
+    fn real_file() -> Option<String> {
+        for p in ["/tmp/tiny-llama.gguf", "/tmp/ds2-q2k.gguf"] {
+            if std::path::Path::new(p).exists() {
+                return Some(p.to_string());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_real_llama_file_loads_into_the_training_stack() {
+        let Some(path) = real_file() else {
+            eprintln!("no checkpoint on this box; the loader is unproven here");
+            return;
+        };
+        let m = load(&path, Some(1)).expect("load one layer");
+        assert!(m.d > 0 && m.vocab > 0, "loaded an empty model");
+        assert_eq!(m.layers.len(), 1);
+        assert_eq!(m.embed.len(), m.vocab * m.d);
+        // the loop trains this vector, so it has to be the right size and survive a round trip
+        let flat = m.flatten();
+        assert_eq!(flat.len(), m.n_params());
+        let mut again = m;
+        again.unflatten(&flat);
+        assert_eq!(again.flatten(), flat);
+    }
 }
