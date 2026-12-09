@@ -724,3 +724,75 @@ fn an_mla_file_without_the_flag_fails_with_a_reason() {
         "the failure did not point at a tensor or the architecture mismatch:\n{both}"
     );
 }
+
+/// A layer with a shared expert must report and flatten the same number of parameters.
+///
+/// `n_params` sized the optimizer and `flatten` produced the vector it optimises. Both skipped `shexp`, so the
+/// first AdamW step panicked with `left: 12816, right: 18960` on any file carrying a shared expert, which is
+/// most real DeepSeek-family files. The fixture here has one, so the run itself is the check.
+#[test]
+fn a_shared_expert_is_counted_so_the_first_step_does_not_panic() {
+    let dir = scratch("shexp");
+    let gguf = gen::write_gguf_mla(&dir, 1, 3);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--mla",
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--tokens",
+        "1,2,3,4",
+    ]);
+    assert!(
+        ok,
+        "the run with a shared expert failed\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        !format!("{out}{err}").contains("panicked"),
+        "the first step panicked, which is the shared expert missing from the parameter count:\n{out}{err}"
+    );
+    let moved = out
+        .lines()
+        .find_map(|l| l.strip_prefix("params moved: "))
+        .and_then(|v| v.split('/').next())
+        .and_then(|v| v.parse::<usize>().ok());
+    assert!(moved.is_some_and(|m| m > 0), "nothing moved:\n{out}");
+}
+
+/// `--mla --eval` reaches the inference engine, which has its own latent block.
+///
+/// The eval used to be refused with "the inference engine reads multi-head files only", which was true of the
+/// training path and false of the engine: `Model` carries `ds2` and the forward dispatches on it. The fixture now
+/// declares what that engine needs, so this asserts the eval actually produced answers rather than a refusal.
+#[test]
+fn mla_eval_runs_the_quality_cases() {
+    let dir = scratch("mla-eval");
+    let gguf = gen::write_gguf_mla(&dir, 1, 5);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--mla",
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--eval",
+    ]);
+    assert!(
+        ok,
+        "the mla eval exited non-zero\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        out.contains("eval target:") || format!("{out}{err}").contains("eval target:"),
+        "--eval never reached the engine:\n{out}{err}"
+    );
+    // The fixture is 12k random parameters, so the answers are nonsense; what matters is that answers exist.
+    assert!(
+        out.contains("capital-france"),
+        "the quality cases did not run:\n{out}"
+    );
+    assert!(
+        !format!("{out}{err}").contains("has no latent-attention path"),
+        "the old refusal is still in place:\n{out}{err}"
+    );
+}
