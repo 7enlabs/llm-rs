@@ -43,7 +43,7 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens *** [--eval]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--tokens ***] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--eval]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;

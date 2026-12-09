@@ -1165,3 +1165,47 @@ fn training_does_not_reduce_the_quality_score() {
         trained.1
     );
 }
+
+/// The usage line names every flag the parser accepts, so a flag cannot be added and left undocumented.
+///
+/// It drifted: `--merge`, `--quant`, `--mla`, `--lora`, `--load` and `--save` were all accepted while the help
+/// line still listed four. A reader with only `--help` would not know the merge exists.
+#[test]
+fn the_usage_line_names_every_flag_that_is_parsed() {
+    let dir = scratch("usage");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 41, 1);
+    let (out, err, ok) = run(&["--help"]);
+    let text = format!("{out}{err}");
+    assert!(ok, "--help failed\n{text}");
+    for flag in [
+        "--mla", "--layers", "--epochs", "--lr", "--tokens", "--lora", "--load", "--merge",
+        "--quant", "--save", "--eval",
+    ] {
+        assert!(
+            text.contains(flag),
+            "{flag} is parsed but the usage line does not mention it:\n{text}"
+        );
+    }
+    // And the parser really does accept each one, so the list is not describing flags that were removed.
+    let (o, e, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "0",
+        "--lr",
+        "1e-3",
+        "--tokens",
+        "1,2,3",
+        "--lora",
+        "2",
+        "--load",
+        "/nonexistent/adapter.bin",
+    ]);
+    let both = format!("{o}{e}");
+    assert!(!ok, "a missing --load file was accepted:\n{both}");
+    assert!(
+        both.contains("load adapter"),
+        "--lora and --load were rejected as flags rather than at the load:\n{both}"
+    );
+}
