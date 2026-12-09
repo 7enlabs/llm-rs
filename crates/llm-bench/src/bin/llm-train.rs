@@ -63,19 +63,6 @@ fn main() {
 
     // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
     // on a file this binary cannot use at all.
-    let quant = if eval {
-        let m = llm_core::model::Model::load(path, false).unwrap_or_else(|e| {
-            die(&format!("--eval needs a loadable model: {e}"));
-        });
-        let tk = Tokenizer::from_gguf(&llm_core::Gguf::open(path).unwrap_or_else(|e| {
-            die(&format!("open {path}: {e}"));
-        }))
-        .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
-        Some((m, tk))
-    } else {
-        None
-    };
-
     let mut model = match load_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load {path}: {e}")),
@@ -141,7 +128,27 @@ fn main() {
     println!("grad norm: max {max_norm:.4} (before clipping)");
     println!("params moved: {moved}/{}", before_params.len());
 
-    if let Some((m, tk)) = quant {
+    if let Some(out) = &save {
+        match llm_core::train::save_for_training(&model, path, out) {
+            Ok(n) => println!(
+                "wrote: {out} ({n} bytes, f32, {} layers)",
+                model.layers.len()
+            ),
+            Err(e) => die(&format!("save {out}: {e}")),
+        }
+    }
+
+    if eval {
+        // Eval the file that was just written when there is one, since that is the model this run produced. Falling
+        // back to the source is what made the two numbers describe different models before `--save` existed.
+        let target = save.as_deref().unwrap_or(path);
+        let m = llm_core::model::Model::load(target, false)
+            .unwrap_or_else(|e| die(&format!("--eval needs a loadable model: {e}")));
+        let tk = Tokenizer::from_gguf(
+            &llm_core::Gguf::open(target).unwrap_or_else(|e| die(&format!("open {target}: {e}"))),
+        )
+        .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
+        println!("eval target: {target}");
         run_eval(&m, &tk);
     }
 
@@ -370,9 +377,9 @@ fn run_eval(m: &llm_core::model::Model, tk: &Tokenizer) {
     if !failed.is_empty() {
         println!("eval failed: {}", failed.join(" | "));
     }
-    println!("note: the eval reads the file from disk. This binary never writes trained weights back, so that");
-    println!("      number describes the base model, not the one this run trained. Step 4 (merge + requantise)");
-    println!("      is what would make the two comparable.");
+    println!("note: f32, not quantised. The line above is the trained weights, and comparing it against the same");
+    println!("      run without --save is the before/after step 4 asks for. Requantising back to Q4_K is the");
+    println!("      remaining half, and it is what would make the two files the same size.");
 }
 
 struct Args {
@@ -382,7 +389,7 @@ struct Args {
     eval: bool,
     /// When set, attach MLP adapters of this rank and train only them.
     lora: Option<usize>,
-    /// Where to write the trained adapter. Only meaningful together with `--lora`.
+    /// Where to write. With `--lora` it holds the adapter; without, the trained weights (step 4 of #99).
     save: Option<String>,
     /// An adapter to attach before training instead of building fresh ones.
     load: Option<String>,
@@ -447,7 +454,7 @@ fn parse_args(argv: &[String]) -> Args {
                 i += 1;
                 a.save = argv.get(i).cloned();
                 if a.save.is_none() {
-                    die("--save needs a path, e.g. --save adapter.bin");
+                    die("--save needs a path, e.g. --save adapter.bin or --save model.gguf");
                 }
             }
             "--eval" => a.eval = true,
