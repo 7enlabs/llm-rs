@@ -570,7 +570,10 @@ pub use optim::{clip_global_norm, lr_at, masked_loss, AdamW};
 pub use rope::{rotate, rotate_inv, RopeCfg};
 mod from_gguf;
 mod lora_freeze;
-pub use lora_freeze::{attach, optimiser, step as lora_step, Adapter, LoraConfig, Target};
+pub use lora_freeze::{
+    attach, optimiser, step as lora_step, step_from_block as lora_step_from_block, Adapter,
+    LoraConfig, Target,
+};
 mod runner;
 pub use from_gguf::load as load_for_training;
 pub use runner::{run, RunReport, TrainConfig};

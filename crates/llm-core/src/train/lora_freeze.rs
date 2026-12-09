@@ -25,6 +25,7 @@
 //! pass with a step that also moved the base. So the tests here snapshot every base parameter and assert it is
 //! **bit identical** after the run, and a separate test confirms the adapter did move.
 
+use super::attn::AttnBlock;
 use super::layer::Layer;
 use super::optim::AdamW;
 use super::stack::Model;
@@ -60,6 +61,49 @@ impl Target {
     }
 }
 
+/// One step that uses `AttnBlock`'s own backward, not a hand-made gradient.
+///
+/// This is the difference between "the adapter is attached" and "the adapter learns": the gradient here comes out of
+/// the same backward pass the base weights use, so a mistake in the block is a mistake here.
+///
+/// Returns the adapter gradient norm before clipping, or `None` when the block has no adapter.
+pub fn step_from_block(
+    attn: &mut AttnBlock,
+    xs: &[Vec<f32>],
+    dout: &[Vec<f32>],
+    adam: &mut [(AdamW, AdamW)],
+    cfg: &LoraConfig,
+) -> Option<f32> {
+    let cache = attn.forward(xs);
+    let grads = attn.backward(&cache, dout);
+    let dl = grads.d_lora?;
+    let norm = dl
+        .iter()
+        .map(|g| g.d_a.iter().chain(g.d_b.iter()).map(|v| v * v).sum::<f32>())
+        .sum::<f32>()
+        .sqrt();
+    // clip before the step, so one runaway gradient cannot be mistaken for learning
+    let mut clipped = dl;
+    if cfg.clip > 0.0 && norm > cfg.clip {
+        let k = cfg.clip / norm;
+        for g in clipped.iter_mut() {
+            for v in g.d_a.iter_mut().chain(g.d_b.iter_mut()) {
+                *v *= k;
+            }
+        }
+    }
+    let mut ads = *attn.lora.take()?;
+    for (i, ad) in ads.iter_mut().enumerate() {
+        let (sa, sb) = &mut adam[i];
+        sa.lr = cfg.lr;
+        sb.lr = cfg.lr;
+        sa.step(&mut ad.a, &clipped[i].d_a);
+        sb.step(&mut ad.b, &clipped[i].d_b);
+    }
+    attn.lora = Some(Box::new(ads));
+    Some(norm)
+}
+
 /// A LoRA configuration.
 #[derive(Debug, Clone)]
 pub struct LoraConfig {
@@ -67,9 +111,10 @@ pub struct LoraConfig {
     /// `alpha / rank` is the scale applied to `B A x`.
     pub alpha: f32,
     pub target: Target,
-    /// `W x` for a parameter that has no adapter.
     pub lr: f32,
     pub weight_decay: f32,
+    /// Gradient norm to clip at. Zero disables clipping.
+    pub clip: f32,
     pub seed: u32,
 }
 
@@ -81,6 +126,7 @@ impl Default for LoraConfig {
             target: Target::Attn,
             lr: 1e-3,
             weight_decay: 0.0,
+            clip: 1.0,
             seed: 1,
         }
     }
@@ -422,6 +468,85 @@ mod tests {
             moved(&before, &after),
             0,
             "`step` cannot move the base: it has no reference to it"
+        );
+    }
+    /// An adapter trained through `AttnBlock`'s own backward must lower the loss.
+    ///
+    /// This is the test the whole module exists for. Every earlier version of it failed at 2.0344872 to seven
+    /// digits, because the adapter was attached to the forward and nothing fed its gradient back. With `d_lora` out
+    /// of `AttnGrads`, the loss has to move.
+    #[test]
+    fn an_adapter_learns_through_the_blocks_own_backward() {
+        let (d, n_head, t) = (8usize, 2usize, 4usize);
+        let cfg = LoraConfig {
+            rank: 2,
+            lr: 5e-2,
+            target: Target::All,
+            ..LoraConfig::default()
+        };
+        let mut blk = AttnBlock {
+            d,
+            n_head,
+            n_head_kv: n_head,
+            wq: vals(d * d, 600, -0.5, 0.5),
+            wk: vals(d * d, 601, -0.5, 0.5),
+            wv: vals(d * d, 602, -0.5, 0.5),
+            wo: vals(d * d, 603, -0.5, 0.5),
+            rope_base: 10_000.0,
+            lora: None,
+        };
+        let mk = |seed: u64| crate::lora::Update {
+            name: "blk.0.wq".into(),
+            rank: 2,
+            d_in: d,
+            d_out: d,
+            scale: 1.0,
+            a: vals(2 * d, seed, -0.3, 0.3),
+            b: vec![0.0; d * 2],
+        };
+        blk.lora = Some(Box::new([mk(610), mk(620), mk(630), mk(640)]));
+        let base_wq = blk.wq.clone();
+        let mut adam: Vec<(AdamW, AdamW)> = (0..4)
+            .map(|_| (AdamW::new(2 * d, cfg.lr), AdamW::new(d * 2, cfg.lr)))
+            .collect();
+
+        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 700 + i as u64, -0.5, 0.5)).collect();
+        // a fixed target output: the block should learn to produce this, and the loss is its squared error
+        let target: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 740 + i as u64, -0.2, 0.2)).collect();
+        let loss_of = |b: &AttnBlock| -> f32 {
+            let c = b.forward(&xs);
+            c.out
+                .iter()
+                .zip(&target)
+                .map(|(o, g)| o.iter().zip(g).map(|(x, y)| (x - y) * (x - y)).sum::<f32>())
+                .sum()
+        };
+
+        let mut losses = Vec::new();
+        for _ in 0..40 {
+            losses.push(loss_of(&blk));
+            // dL/dy = 2 (y - target)
+            let c = blk.forward(&xs);
+            let dout: Vec<Vec<f32>> = c
+                .out
+                .iter()
+                .zip(&target)
+                .map(|(o, g)| o.iter().zip(g).map(|(x, y)| 2.0 * (x - y)).collect())
+                .collect();
+            let n =
+                step_from_block(&mut blk, &xs, &dout, &mut adam, &cfg).expect("adapter gradients");
+            assert!(n.is_finite());
+        }
+
+        assert_eq!(
+            blk.wq, base_wq,
+            "the base weight moved; it is supposed to be frozen"
+        );
+        let first: f32 = losses[..5].iter().sum::<f32>() / 5.0;
+        let last: f32 = losses[losses.len() - 5..].iter().sum::<f32>() / 5.0;
+        assert!(
+            last < first * 0.9,
+            "the adapter did not learn through the block: first five mean {first}, last five mean {last}"
         );
     }
 }
