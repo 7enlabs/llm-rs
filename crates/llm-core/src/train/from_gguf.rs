@@ -128,12 +128,27 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
         let b = |s: &str| format!("blk.{il}.{s}");
         let norm1 = dense(&g, path, &b("attn_norm.weight"), 1, d)?;
         let norm2 = dense(&g, path, &b("ffn_norm.weight"), 1, d)?;
-        let wq = dense(&g, path, &b("attn_q.weight"), d, d)?;
-        // A grouped file stores one K and one V head per `n_head_kv`, not per query head.
-        let kvw = n_head_kv * (d / n_head);
-        let wk = dense(&g, path, &b("attn_k.weight"), kvw, d)?;
-        let wv = dense(&g, path, &b("attn_v.weight"), kvw, d)?;
-        let wo = dense(&g, path, &b("attn_output.weight"), d, d)?;
+        // The head width is `attention.key_length`, not `d / n_head`. Qwen3-0.6B declares 1024 hidden over 16 heads
+        // with 128-wide heads, so `d / n_head` is 64 and reading with that took half of every q row and half of
+        // every head.
+        let hd = u_or(&g, &p("attention.key_length"), d / n_head).max(1);
+        // The QK norm is one vector per head, and Qwen3's is as wide as `d / n_head`, not as wide as the head it
+        // normalises. The file is the authority: read the width it declares.
+        let head_dim_meta = g
+            .tensors
+            .iter()
+            .find(|t| t.name == b("attn_q_norm.weight"))
+            .and_then(|t| t.dims.first().copied())
+            .map(|n| n as usize)
+            .unwrap_or(hd);
+        let wq = dense(&g, path, &b("attn_q.weight"), n_head * hd, d)?;
+        // The head width is `attention.key_length`, not `d / n_head`. Qwen3-0.6B declares 1024 hidden over 16 heads
+        // with 128-wide heads: the logits differed from the engine's own forward by 18 and the shape never
+        // complained, because 1024 columns then 1024 rows is a valid matrix.
+        let vd = u_or(&g, &p("attention.value_length"), hd).max(1);
+        let wk = dense(&g, path, &b("attn_k.weight"), n_head_kv * hd, d)?;
+        let wv = dense(&g, path, &b("attn_v.weight"), n_head_kv * vd, d)?;
+        let wo = dense(&g, path, &b("attn_output.weight"), d, n_head * vd)?;
         // `ffn_gate`/`ffn_up`/`ffn_down` are llama's SwiGLU names; the training `Layer` holds one expert with the
         // gate and up sides, and a one-row router, so the mixture arithmetic reduces to the dense case.
         let gate = dense(&g, path, &b("ffn_gate.weight"), d_hid, d)?;
@@ -152,6 +167,14 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
                 wv,
                 wo,
                 rope_base,
+                // QK-norm, which Qwen3 and Gemma 2 carry and llama does not. The engine reads the same names, so a
+                // file trained here and run there agrees.
+                q_norm: dense(&g, path, &b("attn_q_norm.weight"), 1, head_dim_meta).ok(),
+                k_norm: dense(&g, path, &b("attn_k_norm.weight"), 1, head_dim_meta).ok(),
+                // The same rule the engine uses, from the same function: `llama` and `mistral` pair adjacent
+                // values, everything else pairs `i` with `i + d/2`. Hard-coding the interleaved form made a trained
+                // Qwen differ from the engine's own forward on the same file.
+                rope_interleaved: crate::model::rope_is_interleaved(&a),
                 // a loaded checkpoint has no adapter until one is attached
                 lora: None,
             },
@@ -276,20 +299,29 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
     ));
     for (il, layer) in m.layers.iter().enumerate() {
         let b = |s: &str| format!("blk.{il}.{s}");
-        let hd = layer.attn.head_dim();
         named.push((b("attn_norm.weight"), vec![d as u64], layer.norm1.clone()));
         named.push((b("ffn_norm.weight"), vec![d as u64], layer.norm2.clone()));
+        // The row counts come from the tensors, not from `d`: Qwen3-0.6B has 2048 q rows and 2048 output columns
+        // where `d` is 1024. Writing `d x d` here produced a file whose own loader rejected it with
+        // "need 1048576 values, the slice has 2097152".
+        let qw = layer.attn.q_dim() * layer.attn.n_head;
+        let kvw = layer.attn.kv_dim() * layer.attn.n_head_kv;
         named.push((
             b("attn_q.weight"),
-            vec![d as u64, d as u64],
+            vec![d as u64, qw as u64],
             layer.attn.wq.clone(),
         ));
-        let kvw = layer.attn.n_head_kv * hd;
+        if let Some(n) = &layer.attn.q_norm {
+            named.push((b("attn_q_norm.weight"), vec![n.len() as u64], n.clone()));
+        }
         named.push((
             b("attn_k.weight"),
             vec![d as u64, kvw as u64],
             layer.attn.wk.clone(),
         ));
+        if let Some(n) = &layer.attn.k_norm {
+            named.push((b("attn_k_norm.weight"), vec![n.len() as u64], n.clone()));
+        }
         named.push((
             b("attn_v.weight"),
             vec![d as u64, kvw as u64],
@@ -297,7 +329,7 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
         ));
         named.push((
             b("attn_output.weight"),
-            vec![d as u64, d as u64],
+            vec![d as u64, qw as u64],
             layer.attn.wo.clone(),
         ));
         // the training layer holds one expert, which is the dense FFN

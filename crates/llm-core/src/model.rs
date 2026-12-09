@@ -2791,7 +2791,10 @@ impl Model {
         let mut x = self.tok_embd.row(token as usize);
         let mut scores = Vec::new();
         let mut attn = vec![0f32; q_dim];
-        let mut head_buf = Vec::new();
+        // Sized like `forward` does: `rmsnorm_into` writes as many values as `out` holds, so an empty buffer
+        // panics on the first QK-normed head. Qwen3 carries one, and every model with `attn_q_norm` hit this
+        // path through `forward_layers` while `forward` kept working, which is why it survived.
+        let mut head_buf = vec![0f32; c.head_dim];
 
         for (li, layer) in self.layers.iter().enumerate().take(n) {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
@@ -4262,6 +4265,32 @@ mod tests {
         assert_eq!(gelu(0.0), 0.0);
         assert!((gelu(1.0) - 0.841_191_9).abs() < 1e-5);
         assert!((gelu(-1.0) + 0.158_808_f32).abs() < 1e-5);
+    }
+
+    /// `forward_layers` must agree with `forward` when a layer carries a QK norm.
+    ///
+    /// `forward_layers` allocated `head_buf` as an empty `Vec` while `forward` allocated `head_dim` values.
+    /// `rmsnorm_into` writes as many values as the destination holds, so it wrote nothing and `copy_from_slice`
+    /// panicked on the first normalised head. Every Qwen3 file carries `attn_q_norm`, so the layered path panicked
+    /// on exactly the model it was written for, while `forward` kept working and no test compared the two.
+    ///
+    /// The fixture gives the heads a norm and keeps `n_head * head_dim == n_embd`, so a shape mistake cannot stand
+    /// in for the allocation mistake: the only way this passes is a sized buffer.
+    #[test]
+    fn forward_layers_agrees_with_forward_under_qk_norm() {
+        let mut m = tiny_llama();
+        for l in m.layers.iter_mut() {
+            l.q_norm = Some(vec![1.0; m.cfg.head_dim]);
+            l.k_norm = Some(vec![1.0; m.cfg.head_dim]);
+        }
+        let mut kv_a = KvCache::new(m.cfg.n_layer, 4, m.cfg.n_head_kv * m.cfg.head_dim);
+        let a = m.forward(3, 0, &mut kv_a);
+        let mut kv_b = KvCache::new(m.cfg.n_layer, 4, m.cfg.n_head_kv * m.cfg.head_dim);
+        let b = m.forward_layers(3, 0, m.cfg.n_layer, &mut kv_b);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-4, "{x} vs {y}");
+        }
     }
 
     #[test]
