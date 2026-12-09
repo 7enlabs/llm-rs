@@ -120,7 +120,13 @@ jobs:
           echo "version $manifest matches the tag"
 
       - name: build
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin llm-gen --bin kinds
+        # The front set: generate text, score a prompt, measure perplexity, and report the kernel kinds the
+        # binary picks. Together they let someone outside the project decide whether a GGUF file works and what
+        # an extra quantisation cost, without building anything. `llm-train`, `llm-serve` and the probes are
+        # tools for work on the engine, not for using it, so they stay out of the archive.
+        run: >-
+          cargo build --release --locked --target ${{ matrix.target }}
+          --bin llm-gen --bin llm-ppl --bin llm-eval --bin kinds
 
       - name: package
         shell: bash
@@ -130,8 +136,9 @@ jobs:
           mkdir -p "$stage"
           ext=""
           case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
-          cp "target/${{ matrix.target }}/release/llm-gen$ext" "$stage/"
-          cp "target/${{ matrix.target }}/release/kinds$ext" "$stage/"
+          for bin in llm-gen llm-ppl llm-eval kinds; do
+            cp "target/${{ matrix.target }}/release/$bin$ext" "$stage/"
+          done
           cp README.md "$stage/" 2>/dev/null || true
           # MIT carries an attribution requirement; shipping a binary archive without the licence
           # text is a defect in the artefact, not a documentation nicety.
@@ -156,7 +163,7 @@ jobs:
         with:
           subject-path: "${{ env.asset }}"
 
-      - name: the archive carries the licence
+      - name: the archive carries the licence and every binary
         shell: bash
         run: |
           set -euo pipefail
@@ -168,6 +175,24 @@ jobs:
             *)   listing=$(tar tzf "$asset") ;;
           esac
           echo "$listing" | grep -q "LICENSE" || { echo "$asset has no LICENSE" >&2; exit 1; }
+          for bin in llm-gen llm-ppl llm-eval kinds; do
+            echo "$listing" | grep -q "$bin" || { echo "$asset has no $bin" >&2; exit 1; }
+          done
+
+      - name: every shipped binary runs on this platform
+        if: matrix.target != 'aarch64-unknown-linux-gnu' && matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `--help` exiting 0 is the cheapest proof the binary executes here, and it catches the case an archive
+          # carries a file that cannot run on the platform it was built for. The two targets left out need a
+          # translator (qemu, Rosetta) which a stock runner does not have, and they are covered by the build
+          # plus the licence and file checks above.
+          ext=""
+          case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
+          for bin in llm-gen llm-ppl llm-eval kinds; do
+            "./target/${{ matrix.target }}/release/$bin$ext" --help >/dev/null
+          done
 
       - uses: actions/upload-artifact@v4
         with:
