@@ -234,13 +234,23 @@ fn run_mla(
     println!("params moved: {moved}/{}", before.len());
 
     if eval {
-        // The eval runs the inference engine, which has no latent-attention path, so it cannot describe this
-        // model. Saying so is the honest answer; evaluating the base file instead would report two numbers about
-        // a model this run never touched.
-        die(
-            "--eval has no latent-attention path: the inference engine reads multi-head files only",
-        );
+        // The inference engine carries its own latent-attention block: `Model` holds `ds2: Option<Ds2>` and the
+        // forward dispatches on it, so evaluating a deepseek2 file has always worked. What did not exist was a
+        // training path that could produce one. Both halves read the same file.
+        eval_file(path);
     }
+}
+
+/// Run the quality cases against a file, through the same loader and tokenizer the dense `--eval` uses.
+fn eval_file(path: &str) {
+    let m = llm_core::model::Model::load(path, false)
+        .unwrap_or_else(|e| die(&format!("--eval needs a loadable model: {e}")));
+    let tk = Tokenizer::from_gguf(
+        &llm_core::Gguf::open(path).unwrap_or_else(|e| die(&format!("open {path}: {e}"))),
+    )
+    .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
+    println!("eval target: {path}");
+    run_eval(&m, &tk);
 }
 
 fn run_lora(
