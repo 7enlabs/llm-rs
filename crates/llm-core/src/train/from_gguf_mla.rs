@@ -83,12 +83,46 @@ pub fn load_mla(path: &str, max_layers: Option<usize>) -> Result<Model<MlaLayer>
         };
         let router: Vec<Vec<f32>> = router_flat.chunks(d).map(|r| r.to_vec()).collect();
         let mut experts = Vec::with_capacity(n_expert);
+        // Two layouts exist: the engine's, one stacked tensor with dims `[cols, rows, n_expert]`, and the older
+        // one-tensor-per-expert form. A loader that knows only the second cannot open a file that runs, so both
+        // are read and the stacked form wins when present.
+        // `dense` refuses a three-dimensional tensor because the column count it checks is the 2-D one, so the
+        // raw bytes are read here and dequantised whole. Only f32 is handled: a quantised mixture tensor needs
+        // the block layout per expert slice, which is a separate job and not what this loader was written for.
+        let stacked = |name: &str, rows: usize, cols: usize, e: usize| -> Option<Vec<f32>> {
+            let t = g.tensors.iter().find(|t| t.name == name)?;
+            if t.dims.len() < 3 || t.dims[2] as usize <= e {
+                return None;
+            }
+            if t.kind != "F32" && t.kind != "f32" {
+                return None;
+            }
+            let raw = g.read_tensor(path, name).ok()?;
+            let flat: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let per = rows * cols;
+            if flat.len() < per * (e + 1) {
+                return None;
+            }
+            Some(flat[e * per..(e + 1) * per].to_vec())
+        };
         for e in 0..n_expert {
-            let t = |s: &str| format!("blk.{il}.{s}.{e}.weight");
+            let split = |s: &str| format!("blk.{il}.{s}.{e}.weight");
+            let pick =
+                |name: &str, rows: usize, cols: usize, tag: &str| -> Result<Vec<f32>, String> {
+                    if let Some(v) = stacked(&b(name), rows, cols, e) {
+                        return Ok(v);
+                    }
+                    dense(&g, path, &split(tag), rows, cols)
+                };
             experts.push(Expert {
-                gate: dense(&g, path, &t("ffn_gate_exps"), d_hid, d)?,
-                up: dense(&g, path, &t("ffn_up_exps"), d_hid, d)?,
-                down: dense(&g, path, &t("ffn_down_exps"), d, d_hid)?,
+                gate: pick("ffn_gate_exps.weight", d_hid, d, "ffn_gate_exps")?,
+                up: pick("ffn_up_exps.weight", d_hid, d, "ffn_up_exps")?,
+                down: pick("ffn_down_exps.weight", d, d_hid, "ffn_down_exps")?,
                 lora: None,
             });
         }

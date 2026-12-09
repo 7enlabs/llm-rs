@@ -352,6 +352,13 @@ impl LayerLike for MlaLayer {
                 .iter()
                 .map(|e| e.gate.len() + e.up.len() + e.down.len())
                 .sum::<usize>()
+            // The shared expert holds real parameters and the optimizer sizes itself from this count, so
+            // leaving it out made `flatten().len() != n_params()` and the first AdamW step panicked with
+            // `left: 12816, right: 18960`.
+            + self
+                .shexp
+                .as_ref()
+                .map_or(0, |e| e.gate.len() + e.up.len() + e.down.len())
     }
 
     fn flatten(&self) -> Vec<f32> {
@@ -367,6 +374,11 @@ impl LayerLike for MlaLayer {
             out.extend_from_slice(r);
         }
         for e in &self.experts {
+            out.extend_from_slice(&e.gate);
+            out.extend_from_slice(&e.up);
+            out.extend_from_slice(&e.down);
+        }
+        if let Some(e) = self.shexp.as_ref() {
             out.extend_from_slice(&e.gate);
             out.extend_from_slice(&e.up);
             out.extend_from_slice(&e.down);
@@ -393,6 +405,12 @@ impl LayerLike for MlaLayer {
             put(r, &mut i);
         }
         for e in self.experts.iter_mut() {
+            put(&mut e.gate, &mut i);
+            put(&mut e.up, &mut i);
+            put(&mut e.down, &mut i);
+        }
+        // Same order as flatten, or the weights land in the wrong place.
+        if let Some(e) = self.shexp.as_mut() {
             put(&mut e.gate, &mut i);
             put(&mut e.up, &mut i);
             put(&mut e.down, &mut i);

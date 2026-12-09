@@ -359,51 +359,76 @@ pub fn write_gguf_mla(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
         name: String,
         rows: usize,
         cols: usize,
+        /// `n_expert` above 1 makes the tensor three-dimensional: `[cols, rows, n_expert]`.
+        n_expert: usize,
         vals: Vec<f32>,
     }
     let mut tensors: Vec<T> = Vec::new();
-    let mut push = |name: String, rows: usize, cols: usize, s: u32, amp: f32| {
+    // One closure with the expert count as a parameter. Two closures over the same Vec cannot both hold a
+    // mutable borrow, and the single-expert case is just `n = 1`.
+    let mut push = |name: String, rows: usize, cols: usize, n: usize, s: u32, amp: f32| {
         tensors.push(T {
-            vals: noise(rows, cols, s, amp),
+            vals: noise(rows * n, cols, s, amp),
             name,
             rows,
             cols,
+            n_expert: n,
         });
     };
 
-    push("token_embd.weight".into(), vocab, d, seed, 0.9);
-    push("output_norm.weight".into(), 1, d, seed + 1, 0.05);
-    push("output.weight".into(), vocab, d, seed + 2, 0.9);
+    push("token_embd.weight".into(), vocab, d, 1, seed, 0.9);
+    push("output_norm.weight".into(), 1, d, 1, seed + 1, 0.05);
+    push("output.weight".into(), vocab, d, 1, seed + 2, 0.9);
 
     for il in 0..n_layer {
         let p = |x: &str| format!("blk.{il}.{x}");
         let s = seed + 100 * (il as u32 + 1);
-        push(p("attn_norm.weight"), 1, d, s, 0.05);
-        // wq: n_head * (nope + rope_dim) x d
+        push(p("attn_norm.weight"), 1, d, 1, s, 0.05);
         push(
             p("attn_q.weight"),
             n_head * (nope + rope_dim),
             d,
+            1,
             s + 1,
             0.5,
         );
-        // the compressed KV: kv_lora + rope_dim rows
-        push(p("attn_kv_a_mqa.weight"), kv_lora + rope_dim, d, s + 2, 0.5);
-        push(p("attn_kv_a_norm.weight"), 1, kv_lora, s + 3, 0.05);
-        // the expansion: n_head * (nope + value_len) from the latent
+        push(
+            p("attn_kv_a_mqa.weight"),
+            kv_lora + rope_dim,
+            d,
+            1,
+            s + 2,
+            0.5,
+        );
+        push(p("attn_kv_a_norm.weight"), 1, kv_lora, 1, s + 3, 0.05);
         push(
             p("attn_kv_b.weight"),
             n_head * (nope + value_len),
             kv_lora,
+            1,
             s + 4,
             0.5,
         );
-        push(p("attn_output.weight"), d, n_head * value_len, s + 5, 0.5);
-        push(p("ffn_norm.weight"), 1, d, s + 6, 0.05);
-        // a single expert packed as a plain matrix, which the loader takes for n_expert == 1
-        push(p("ffn_gate_exps.0.weight"), d_hid, d, s + 7, 0.5);
-        push(p("ffn_up_exps.0.weight"), d_hid, d, s + 8, 0.5);
-        push(p("ffn_down_exps.0.weight"), d, d_hid, s + 9, 0.5);
+        push(
+            p("attn_output.weight"),
+            d,
+            n_head * value_len,
+            1,
+            s + 5,
+            0.5,
+        );
+        push(p("ffn_norm.weight"), 1, d, 1, s + 6, 0.05);
+        // The inference engine reads a router even for one expert, and one stacked tensor per projection with
+        // dims [cols, rows, n_expert]. Writing `...exps.0.weight` loads through the training path and then fails
+        // at eval, so the fixture carries the shape both loaders agree on.
+        push(p("ffn_gate_inp.weight"), 1, d, 1, s + 6, 0.1);
+        push(p("ffn_gate_exps.weight"), d_hid, d, 1, s + 7, 0.5);
+        push(p("ffn_up_exps.weight"), d_hid, d, 1, s + 8, 0.5);
+        push(p("ffn_down_exps.weight"), d, d_hid, 1, s + 9, 0.5);
+        // The engine reads a shared expert unconditionally, so the fixture carries one.
+        push(p("ffn_gate_shexp.weight"), d_hid, d, 1, s + 10, 0.5);
+        push(p("ffn_up_shexp.weight"), d_hid, d, 1, s + 11, 0.5);
+        push(p("ffn_down_shexp.weight"), d, d_hid, 1, s + 12, 0.5);
     }
 
     fn kv_str(s: &str) -> Vec<u8> {
@@ -464,7 +489,13 @@ pub fn write_gguf_mla(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
         u("deepseek2.attention.qk_nope_head_dim", nope as u32),
         u("deepseek2.attention.qk_rope_head_dim", rope_dim as u32),
         u("deepseek2.attention.value_length_mla", value_len as u32),
+        // Read by the inference engine. Without it, `Ds2::load` refuses the file as declaring no attention shape.
+        u("deepseek2.attention.key_length", (nope + rope_dim) as u32),
+        u("deepseek2.rope.dimension_count", rope_dim as u32),
         u("deepseek2.expert_count", 1),
+        // The engine reads the per-expert width from this key; without it  is 0 and the stacked
+        // tensor has no row size it can work out.
+        u("deepseek2.expert_feed_forward_length", d_hid as u32),
         u("deepseek2.expert_used_count", 1),
         f("deepseek2.attention.layer_norm_rms_epsilon", 1e-6),
         f("deepseek2.rope.freq_base", 10000.0),
@@ -480,7 +511,9 @@ pub fn write_gguf_mla(dir: &Path, n_layer: usize, seed: u32) -> PathBuf {
     for t in &tensors {
         infos.extend_from_slice(&(t.name.len() as u64).to_le_bytes());
         infos.extend_from_slice(t.name.as_bytes());
-        let dims: Vec<u64> = if t.rows == 1 {
+        let dims: Vec<u64> = if t.n_expert > 0 {
+            vec![t.cols as u64, t.rows as u64, t.n_expert as u64]
+        } else if t.rows == 1 {
             vec![t.cols as u64]
         } else {
             vec![t.cols as u64, t.rows as u64]
