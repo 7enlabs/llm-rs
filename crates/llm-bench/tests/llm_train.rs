@@ -1038,3 +1038,68 @@ fn a_saved_mla_file_opens_in_the_engine() {
         Err(why) => panic!("the engine cannot open a file this writer produced: {why}"),
     }
 }
+
+/// Every numeric flag reaches the config with the value given, and two flags in one command do not collide.
+///
+/// `parse_args` advances an index with `i += 1` before reading each value. Twelve mutants of that `+=` survived
+/// because every test used the defaults or a single flag: changing it to `-=` walks backwards, but with one flag
+/// the loop body runs once either way and the output is identical. This checks the values that come out.
+#[test]
+fn numeric_flags_reach_the_config() {
+    let dir = scratch("flags");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 66, 1);
+    let g = gguf.to_str().unwrap();
+
+    // The banner echoes what the run is about to use, so it is the observable form of the parsed config.
+    let (out, err, ok) = run(&[
+        g, "--layers", "1", "--epochs", "7", "--lr", "0.125", "--tokens", "1,2,3,4",
+    ]);
+    assert!(ok, "the run failed\n{out}{err}");
+    assert!(
+        out.contains("epochs=7"),
+        "the run did not use --epochs 7:\n{out}"
+    );
+    assert!(
+        out.contains("lr=0.125"),
+        "the run did not use --lr 0.125:\n{out}"
+    );
+    assert!(
+        out.contains("layers=1"),
+        "the run did not load the one layer it was told to:\n{out}"
+    );
+
+    // A second set of values, so a parser that ignores its argument and keeps a default cannot pass both.
+    let (out2, err2, ok2) = run(&[
+        g, "--layers", "1", "--epochs", "2", "--lr", "0.5", "--tokens", "1,2,3",
+    ]);
+    assert!(ok2, "the second run failed\n{out2}{err2}");
+    assert!(
+        out2.contains("epochs=2") && out2.contains("lr=0.5"),
+        "the second run kept the first run's values, so the flags were not read:\n{out2}"
+    );
+    assert!(
+        out2 != out,
+        "two runs with different flags produced the same report"
+    );
+}
+
+/// An unparsable number leaves the default in place instead of becoming zero.
+#[test]
+fn a_bad_number_keeps_the_default() {
+    let dir = scratch("flags-bad");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 67, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "not-a-number",
+        "--tokens",
+        "1,2,3",
+    ]);
+    assert!(ok, "a bad --epochs stopped the run\n{out}{err}");
+    assert!(
+        !out.contains("epochs=0"),
+        "a bad --epochs became zero, so the loop would run no steps at all:\n{out}"
+    );
+}
