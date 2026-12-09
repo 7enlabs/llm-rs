@@ -14,6 +14,10 @@ on:
 
 permissions:
   contents: write
+  # Signing the provenance: the runner mints an OIDC token the transparency log records, so an archive can be
+  # traced to this workflow and this commit rather than merely to a file name someone could overwrite.
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -93,11 +97,40 @@ jobs:
           cp specs/004-production-engine/review-2026-12-03.md "$stage/ENGINE-NOTES.md" 2>/dev/null || true
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a "$stage.zip" "$stage" >/dev/null
-            echo "asset=$stage.zip" >> "$GITHUB_ENV"
+            asset="$stage.zip"
           else
             tar czf "$stage.tar.gz" "$stage"
-            echo "asset=$stage.tar.gz" >> "$GITHUB_ENV"
+            asset="$stage.tar.gz"
           fi
+          echo "asset=$asset" >> "$GITHUB_ENV"
+          # One line per platform, collected into SHA256SUMS by the summary job. `check` runs the hash again so a
+          # truncated write fails here rather than on a user's machine.
+          sha256sum "$asset" | tee "$asset.sha256"
+          sha256sum -c "$asset.sha256"
+
+      - name: sign the provenance of the archive
+        uses: actions/attest@v4
+        with:
+          subject-path: "${{ env.asset }}"
+
+      - name: the archive carries the licence
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `cp LICENSE` above would have failed if the file were missing, but the archive is what ships, so the
+          # check runs on the archive. Four releases went out without the MIT text because the file was absent
+          # from those commits and nothing looked inside the result.
+          case "${{ matrix.archive }}" in
+            zip) listing=$(7z l "$asset") ;;
+            *)   listing=$(tar tzf "$asset") ;;
+          esac
+          echo "$listing" | grep -q "LICENSE" || { echo "$asset has no LICENSE" >&2; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksum-${{ matrix.target }}
+          path: "${{ env.asset }}.sha256"
+          if-no-files-found: error
 
       - name: attach to the release
         shell: bash
@@ -120,4 +153,27 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
           fi
-          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber"
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: checksum-*
+          merge-multiple: true
+      - name: one line per archive, attached to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # One file for the whole release: a reader downloads SHA256SUMS beside the archive and checks it with
+          # `sha256sum -c SHA256SUMS`, no per-file hunting.
+          cat ./*.sha256 > SHA256SUMS
+          # Sorted so the file is identical for the same set of archives, which makes a diff between two
+          # releases say something.
+          sort -k2 SHA256SUMS -o SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber
