@@ -43,45 +43,56 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens 1,2,3] [--eval]",
+            "llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens *** [--eval]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens 1,2,3] [--eval]");
+        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens *** [--eval]");
     }
     let path = &argv[1];
 
     let parsed = parse_args(&argv);
-    let layers = parsed.layers;
-    let cfg = parsed.cfg;
-    let tokens = parsed.tokens;
-    let eval = parsed.eval;
-    let lora = parsed.lora;
-    let save = parsed.save;
-    let load = parsed.load;
-    let mla = parsed.mla;
-    let quant_q4k = parsed.quant_q4k;
-
-    // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
-    // on a file this binary cannot use at all.
-    if mla {
+    if parsed.mla {
         // A latent-attention checkpoint has a compressed KV and a split rope, which `Model<Layer>` cannot hold, so
         // it takes a different loader and a different layer type. Refusing here with the reason beats reading it
         // as multi-head and training on nonsense.
-        return run_mla(path, layers, &cfg, &tokens, eval, save.as_deref());
+        return run_mla(
+            path,
+            parsed.layers,
+            &parsed.cfg,
+            &parsed.tokens,
+            parsed.eval,
+            parsed.save.as_deref(),
+            parsed.quant_q4k,
+        );
     }
 
+    run_dense(&parsed, path);
+}
+
+/// The dense path: load, train, optionally LoRA, optionally save, optionally evaluate.
+///
+/// Split out of `main` so the dispatcher stays readable: `main` chooses dense or latent attention and nothing more.
+fn run_dense(parsed: &Args, path: &str) {
+    let layers = parsed.layers;
+    let cfg = &parsed.cfg;
+    let tokens = &parsed.tokens;
+    let eval = parsed.eval;
+    let lora = parsed.lora;
+    let save = parsed.save.as_deref();
+    let load = parsed.load.as_deref();
+    let quant_q4k = parsed.quant_q4k;
     let mut model = match load_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load {path}: {e}")),
     };
 
-    let seq = match tokens {
-        Some(t) if t.len() >= 2 => t,
-        _ => (1..=8).collect::<Vec<usize>>(),
+    let seq: Vec<usize> = match tokens {
+        Some(t) if t.len() >= 2 => t.clone(),
+        _ => (1..=8).collect(),
     };
     let input = seq[..seq.len() - 1].to_vec();
     let target = seq[1..].to_vec();
@@ -114,19 +125,19 @@ fn main() {
             &mut model,
             LoraRun {
                 rank,
-                cfg: &cfg,
+                cfg,
                 input: &input,
                 target: &target,
                 mask: &mask,
-                save: save.as_deref(),
-                load: load.as_deref(),
+                save,
+                load,
             },
             &before_params,
         );
         return;
     }
 
-    let report = run(&mut model, &[(input, target, mask)], &cfg);
+    let report = run(&mut model, &[(input, target, mask)], cfg);
     let after_params = model.flatten();
     let moved = before_params
         .iter()
@@ -152,7 +163,7 @@ fn main() {
     if eval {
         // Eval the file that was just written when there is one, since that is the model this run produced. Falling
         // back to the source is what made the two numbers describe different models before `--save` existed.
-        let target = save.as_deref().unwrap_or(path);
+        let target = save.unwrap_or(path);
         let m = llm_core::model::Model::load(target, false)
             .unwrap_or_else(|e| die(&format!("--eval needs a loadable model: {e}")));
         let tk = Tokenizer::from_gguf(
@@ -216,6 +227,7 @@ fn run_mla(
     tokens: &Option<Vec<usize>>,
     eval: bool,
     save: Option<&str>,
+    quant_q4k: bool,
 ) {
     let mut model = match load_mla_for_training(path, layers) {
         Ok(m) => m,
@@ -237,13 +249,6 @@ fn run_mla(
     let target = seq[1..].to_vec();
     let mask = vec![true; input.len()];
 
-    // No writer for a latent-attention checkpoint exists yet: `save_for_training` builds a `Model<Layer>` file and
-    // an MLA layer's tensor set is different. Refusing here names that, rather than accepting the flag, training,
-    // and writing nothing.
-    if save.is_some() {
-        die("--save has no latent-attention writer yet: the gguf writer builds dense models only");
-    }
-
     let before = model.flatten();
     let report = run(&mut model, &[(input, target, mask)], cfg);
     let moved = before
@@ -258,12 +263,86 @@ fn run_mla(
     }
     println!("params moved: {moved}/{}", before.len());
 
+    if let Some(out) = save {
+        // Quantising a 3-D expert tensor produces a file the engine cannot open, so the flag is refused here rather
+        // than accepted and silently ignored, or accepted and producing an unreadable file.
+        if quant_q4k {
+            die(
+                "--quant q4k is not supported with --mla: the loader reads quantised rows 2-D only",
+            );
+        }
+        let mode = if quant_q4k {
+            llm_core::train::Quant::Q4K
+        } else {
+            llm_core::train::Quant::F32
+        };
+        let (toks, extra) = source_tokenizer(path);
+        match llm_core::train::save_mla_with_tokens(&model, out, mode, toks.as_deref(), &extra) {
+            Ok(n) => println!(
+                "wrote: {out} ({n} bytes, {}, {} mla layers)",
+                if quant_q4k { "q4k" } else { "f32" },
+                model.layers.len()
+            ),
+            Err(e) => die(&format!("save {out}: {e}")),
+        }
+    }
+
     if eval {
         // The inference engine carries its own latent-attention block: `Model` holds `ds2: Option<Ds2>` and the
         // forward dispatches on it, so evaluating a deepseek2 file has always worked. What did not exist was a
         // training path that could produce one. Both halves read the same file.
-        eval_file(path);
+        //
+        // A file just written is the one to evaluate when `--save` is given: the input is what the run started
+        // from, and comparing the two is the point.
+        eval_file(save.unwrap_or(path));
     }
+}
+
+/// The tokenizer a file declares, so a saved copy keeps the vocabulary and the merge table it was trained with.
+///
+/// Only the names are not enough: a file with `tokenizer.ggml.tokens` and no `token_type` or `merges` loads and
+/// evaluates, but it stops at a different place, and comparing the two runs then says nothing about the writer.
+fn source_tokenizer(
+    path: &str,
+) -> (
+    Option<Vec<String>>,
+    Vec<(&'static str, llm_core::gguf::Value)>,
+) {
+    let Some(g) = llm_core::Gguf::open(path).ok() else {
+        return (None, Vec::new());
+    };
+    let toks = match g.kv.get("tokenizer.ggml.tokens") {
+        Some(llm_core::gguf::Value::Arr(a)) => Some(
+            a.iter()
+                .filter_map(|v| match v {
+                    llm_core::gguf::Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    // Every key the writer does not set itself, copied verbatim: `context_length`, the token types, the merges,
+    // and anything else a checkpoint carries. Listing two keys by hand left the file without `context_length`,
+    // and the run then generated a different length from the source, which is the whole thing being compared.
+    let mut extra: Vec<(&'static str, llm_core::gguf::Value)> = Vec::new();
+    for (k, v) in &g.kv {
+        if k.starts_with("tokenizer.ggml.") || k.ends_with(".context_length") {
+            extra.push((Box::leak(k.clone().into_boxed_str()), v.clone()));
+        }
+    }
+    // A declared zero is a fact about the checkpoint that the tensor set can contradict: this fixture ships a
+    // shared-expert tensor while saying it has none, and the engine reads the count. Pass it through so the saved
+    // file keeps the source's answer.
+    let share_key = "declared.expert_shared_count";
+    extra.push((
+        share_key,
+        match g.kv.get("deepseek2.expert_shared_count") {
+            Some(v) => v.clone(),
+            None => llm_core::gguf::Value::U(0),
+        },
+    ));
+    (toks, extra)
 }
 
 /// Run the quality cases against a file, through the same loader and tokenizer the dense `--eval` uses.
