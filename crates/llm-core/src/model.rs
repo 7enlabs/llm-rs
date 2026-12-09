@@ -4236,7 +4236,7 @@ mod tests {
     fn gelu_matches_the_tanh_form() {
         assert_eq!(gelu(0.0), 0.0);
         assert!((gelu(1.0) - 0.841_191_9).abs() < 1e-5);
-        assert!((gelu(-1.0) + 0.158_808_0_f32).abs() < 1e-5);
+        assert!((gelu(-1.0) + 0.158_808_f32).abs() < 1e-5);
     }
 
     #[test]

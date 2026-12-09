@@ -349,8 +349,8 @@ mod mla_tests {
         let dkeys: Vec<Vec<f32>> = (0..m.n_head)
             .map(|h| {
                 let mut v = vec![0f32; m.key_len()];
-                for i in m.nope..m.key_len() {
-                    v[i] = if h == 0 { 1.0 } else { 2.0 };
+                for slot in v.iter_mut().take(m.key_len()).skip(m.nope) {
+                    *slot = if h == 0 { 1.0 } else { 2.0 };
                 }
                 v
             })

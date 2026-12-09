@@ -340,7 +340,7 @@ mod tests {
             "tie_word_embeddings":true,"torch_dtype":"bfloat16","model_type":"qwen2"}"#,
         );
         assert_eq!((q2.n_layer, q2.n_head, q2.n_head_kv), (24, 14, 2));
-        assert_eq!(q2.head_dim, 896 / 14 + if 896 % 14 == 0 { 0 } else { 0 });
+        assert_eq!(q2.head_dim, (896 / 14));
         assert_eq!(q2.head_dim, 64, "896/14 is 64 exactly");
         assert!(q2.tie_word_embeddings);
         assert_eq!(q2.q_width(), 14 * 64);

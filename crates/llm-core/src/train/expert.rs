@@ -75,6 +75,103 @@ pub fn expert_backward(
     (dx, d_gate, d_up, d_down)
 }
 
+/// The expert's backward with adapters, returning `(dx, d_gate, d_up, d_down, d_lora)`.
+///
+/// The base gradients come from [`expert_backward`] unchanged, so an expert with no adapter behaves exactly as
+/// before and that function keeps its signature. The adapter gradients need the **pre-activation** values
+/// `g = gate x + dgate`, `u = up x + dup` and the post-activation `act`, because the chain rule passes through
+/// `silu(g) * u`. Recomputing them here is cheaper than threading them out of the base backward.
+///
+/// `d_lora` is `None` when the expert has no adapter, so a caller can tell "no adapter" from "zero gradient".
+///
+/// Slot order is `gate`, `up`, `down`, matching [`crate::train::layer::Expert::lora`].
+/// What one expert's backward produces: `dx`, then the base gradients `gate`, `up`, `down`, then the adapters'.
+pub type ExpertBackward = (
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Option<[crate::lora::UpdateGrad; 3]>,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub fn expert_backward_with_lora(
+    x: &[f32],
+    ex: &crate::train::layer::Expert,
+    d_in: usize,
+    d_hid: usize,
+    dout: &[f32],
+) -> ExpertBackward {
+    let (dx, d_gate, d_up, d_down) =
+        expert_backward(x, &ex.gate, &ex.up, &ex.down, d_in, d_hid, dout);
+
+    let ads = match ex.lora.as_ref() {
+        None => return (dx, d_gate, d_up, d_down, None),
+        Some(a) => a,
+    };
+
+    // The forward pieces the adapter chain rule needs, with the adapter deltas included so they match what the
+    // forward actually saw.
+    let d_out = dout.len();
+    let mut dgate_delta = vec![0f32; d_hid];
+    let mut dup_delta = vec![0f32; d_hid];
+    ads[0].apply_into(x, &mut dgate_delta);
+    ads[1].apply_into(x, &mut dup_delta);
+    let mut g = vec![0f32; d_hid];
+    let mut u = vec![0f32; d_hid];
+    let mut act = vec![0f32; d_hid];
+    for h in 0..d_hid {
+        let mut sg = dgate_delta[h];
+        let mut su = dup_delta[h];
+        for (i, xv) in x.iter().enumerate() {
+            sg += ex.gate[h * d_in + i] * xv;
+            su += ex.up[h * d_in + i] * xv;
+        }
+        g[h] = sg;
+        u[h] = su;
+        act[h] = crate::model::silu(sg) * su;
+    }
+
+    let mut d_act = vec![0f32; d_hid];
+    for (o, d_out_v) in dout.iter().enumerate().take(d_out) {
+        for (h, slot) in d_act.iter_mut().enumerate() {
+            *slot += ex.down[o * d_hid + h] * d_out_v;
+        }
+    }
+    let mut dg = vec![0f32; d_hid];
+    let mut du = vec![0f32; d_hid];
+    for h in 0..d_hid {
+        dg[h] = d_act[h] * u[h] * silu_grad(g[h]);
+        du[h] = d_act[h] * crate::model::silu(g[h]);
+    }
+
+    // `gate` and `up` consume `x` and produce `d_hid`; `down` consumes `act` and produces `d_out`.
+    let mut empty = || crate::lora::UpdateGrad {
+        d_a: Vec::new(),
+        d_b: Vec::new(),
+    };
+    let d_gate_ad = ads[0]
+        .grad(x, &dg)
+        .map(|(gr, _)| gr)
+        .unwrap_or_else(&mut empty);
+    let d_up_ad = ads[1]
+        .grad(x, &du)
+        .map(|(gr, _)| gr)
+        .unwrap_or_else(&mut empty);
+    let d_down_ad = ads[2]
+        .grad(&act, dout)
+        .map(|(gr, _)| gr)
+        .unwrap_or_else(&mut empty);
+
+    (
+        dx,
+        d_gate,
+        d_up,
+        d_down,
+        Some([d_gate_ad, d_up_ad, d_down_ad]),
+    )
+}
+
 #[cfg(test)]
 mod expert_tests {
     use super::*;
@@ -425,101 +522,4 @@ mod expert_tests {
             "the MLP adapter did not learn: first five mean {first}, last five mean {last}"
         );
     }
-}
-
-/// The expert's backward with adapters, returning `(dx, d_gate, d_up, d_down, d_lora)`.
-///
-/// The base gradients come from [`expert_backward`] unchanged, so an expert with no adapter behaves exactly as
-/// before and that function keeps its signature. The adapter gradients need the **pre-activation** values
-/// `g = gate x + dgate`, `u = up x + dup` and the post-activation `act`, because the chain rule passes through
-/// `silu(g) * u`. Recomputing them here is cheaper than threading them out of the base backward.
-///
-/// `d_lora` is `None` when the expert has no adapter, so a caller can tell "no adapter" from "zero gradient".
-///
-/// Slot order is `gate`, `up`, `down`, matching [`crate::train::layer::Expert::lora`].
-/// What one expert's backward produces: `dx`, then the base gradients `gate`, `up`, `down`, then the adapters'.
-pub type ExpertBackward = (
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Option<[crate::lora::UpdateGrad; 3]>,
-);
-
-#[allow(clippy::too_many_arguments)]
-pub fn expert_backward_with_lora(
-    x: &[f32],
-    ex: &crate::train::layer::Expert,
-    d_in: usize,
-    d_hid: usize,
-    dout: &[f32],
-) -> ExpertBackward {
-    let (dx, d_gate, d_up, d_down) =
-        expert_backward(x, &ex.gate, &ex.up, &ex.down, d_in, d_hid, dout);
-
-    let ads = match ex.lora.as_ref() {
-        None => return (dx, d_gate, d_up, d_down, None),
-        Some(a) => a,
-    };
-
-    // The forward pieces the adapter chain rule needs, with the adapter deltas included so they match what the
-    // forward actually saw.
-    let d_out = dout.len();
-    let mut dgate_delta = vec![0f32; d_hid];
-    let mut dup_delta = vec![0f32; d_hid];
-    ads[0].apply_into(x, &mut dgate_delta);
-    ads[1].apply_into(x, &mut dup_delta);
-    let mut g = vec![0f32; d_hid];
-    let mut u = vec![0f32; d_hid];
-    let mut act = vec![0f32; d_hid];
-    for h in 0..d_hid {
-        let mut sg = dgate_delta[h];
-        let mut su = dup_delta[h];
-        for (i, xv) in x.iter().enumerate() {
-            sg += ex.gate[h * d_in + i] * xv;
-            su += ex.up[h * d_in + i] * xv;
-        }
-        g[h] = sg;
-        u[h] = su;
-        act[h] = crate::model::silu(sg) * su;
-    }
-
-    let mut d_act = vec![0f32; d_hid];
-    for (o, d_out_v) in dout.iter().enumerate().take(d_out) {
-        for (h, slot) in d_act.iter_mut().enumerate() {
-            *slot += ex.down[o * d_hid + h] * d_out_v;
-        }
-    }
-    let mut dg = vec![0f32; d_hid];
-    let mut du = vec![0f32; d_hid];
-    for h in 0..d_hid {
-        dg[h] = d_act[h] * u[h] * silu_grad(g[h]);
-        du[h] = d_act[h] * crate::model::silu(g[h]);
-    }
-
-    // `gate` and `up` consume `x` and produce `d_hid`; `down` consumes `act` and produces `d_out`.
-    let mut empty = || crate::lora::UpdateGrad {
-        d_a: Vec::new(),
-        d_b: Vec::new(),
-    };
-    let d_gate_ad = ads[0]
-        .grad(x, &dg)
-        .map(|(gr, _)| gr)
-        .unwrap_or_else(&mut empty);
-    let d_up_ad = ads[1]
-        .grad(x, &du)
-        .map(|(gr, _)| gr)
-        .unwrap_or_else(&mut empty);
-    let d_down_ad = ads[2]
-        .grad(&act, dout)
-        .map(|(gr, _)| gr)
-        .unwrap_or_else(&mut empty);
-
-    (
-        dx,
-        d_gate,
-        d_up,
-        d_down,
-        Some([d_gate_ad, d_up_ad, d_down_ad]),
-    )
 }

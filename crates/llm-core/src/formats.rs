@@ -456,7 +456,7 @@ mod dot_tests {
             // Leave the two half floats at the end as sane values: random bits there can encode NaN,
             // and a NaN payload compares by bits in a way that says nothing about the arithmetic.
             if i >= 80 {
-                *byte = if i < 82 { 0x00 } else { 0x00 };
+                *byte = 0x00;
                 continue;
             }
             seed = seed

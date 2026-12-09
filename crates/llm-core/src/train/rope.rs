@@ -191,7 +191,7 @@ mod rope_tests {
     #[test]
     fn plain_rope_is_the_scale_free_rotation() {
         let cfg = RopeCfg::default();
-        let mut v = vec![0.3f32, -0.7, 1.1, 0.2, -0.4, 0.9, 0.05, -1.3];
+        let v = vec![0.3f32, -0.7, 1.1, 0.2, -0.4, 0.9, 0.05, -1.3];
         let orig = v.clone();
         for pos in [1usize, 5] {
             let mut w = orig.clone();
@@ -259,7 +259,7 @@ mod rope_tests {
         let half_ext: [(usize, f32); 4] = [
             (0, 8.765625),
             (1, 0.8765625),
-            (2, 0.0670703125),
+            (2, 0.067_070_31),
             (3, 0.0046484375),
         ];
         for (i, want_theta) in half_ext {
@@ -346,17 +346,9 @@ mod rope_tests {
 
         let cases: [(f32, usize, usize, f32, f32, f32, f32); 3] = [
             // factor, orig_ctx, rope_dim, freq_scale, attn, corr[0], corr[1]
-            (4.0, 32768, 64, 0.25, 0.87824886, 17.69696071, 29.73816053),
-            (
-                8.0,
-                131072,
-                128,
-                0.125,
-                0.82785284,
-                45.02688127,
-                69.10928093,
-            ),
-            (2.0, 2048, 32, 0.5, 0.93517837, 4.03200042, 10.05260034),
+            (4.0, 32768, 64, 0.25, 0.878_248_9, 17.696_96, 29.738_161),
+            (8.0, 131072, 128, 0.125, 0.82785284, 45.026_882, 69.109_28),
+            (2.0, 2048, 32, 0.5, 0.935_178_4, 4.032_000_5, 10.052_6),
         ];
         for (factor, ctx, dim, want_fs, want_attn, want_start, want_end) in cases {
             let cfg = RopeCfg::from_yarn(factor, ctx, dim, 10_000.0);
@@ -405,7 +397,7 @@ mod rope_tests {
             cfg.corr[0]
         );
         assert!(
-            (cfg.corr[1] - 9.6145611).abs() <= 1e-4,
+            (cfg.corr[1] - 9.614_561).abs() <= 1e-4,
             "corr[1] {} want 9.6145611",
             cfg.corr[1]
         );
@@ -418,7 +410,7 @@ mod rope_tests {
             cfg.corr[1]
         );
         assert!(
-            (cfg.corr[0] - 10.7866812).abs() <= 1e-4,
+            (cfg.corr[0] - 10.786_681).abs() <= 1e-4,
             "corr[0] {} want 10.7866812",
             cfg.corr[0]
         );

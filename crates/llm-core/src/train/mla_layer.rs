@@ -747,7 +747,7 @@ mod mla_layer_tests {
         let ws: Vec<Vec<f32>> = (0..t)
             .map(|i| vals(d, 1210 + i as u64, -2.0, 2.0))
             .collect();
-        let h = 5e-3f32;
+        let _h = 5e-3f32;
 
         let c = l.forward(&xs);
         let g = l.backward(&c, &ws);
@@ -1054,10 +1054,10 @@ mod mla_layer_tests {
             -0.0040147034,
             -0.0033665067,
             0.0038394677,
-            0.0098556913,
+            0.009_855_691,
             -0.0079458505,
-            0.0095524024,
-            0.0094036311,
+            0.009_552_402,
+            0.009_403_631,
         ];
         for (i, (got, exp)) in a.iter().zip(want).enumerate() {
             assert!(

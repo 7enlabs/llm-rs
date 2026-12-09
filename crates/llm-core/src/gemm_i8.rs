@@ -400,7 +400,7 @@ mod tests {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             matmul(&rep, &views, out.as_mut_ptr(), rows)
         }));
-        let payload = caught.err().expect("24 output rows must be refused");
+        let payload = caught.expect_err("24 output rows must be refused");
         let text = payload
             .downcast_ref::<String>()
             .cloned()

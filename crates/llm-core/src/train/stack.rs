@@ -455,10 +455,10 @@ mod stack_tests {
 
         let mut scale = 0f32;
         let mut pairs = Vec::with_capacity(n);
-        for k in 0..n {
+        for (k, g) in gflat.iter().enumerate().take(n) {
             let num = (loss_at(k, h) - loss_at(k, -h)) / (2.0 * h);
             scale = scale.max(num.abs());
-            pairs.push((k, gflat[k], num));
+            pairs.push((k, *g, num));
         }
         assert!(scale > 1e-3, "loss too flat: {scale}");
         for (k, got, num) in pairs {
@@ -558,10 +558,10 @@ mod stack_tests {
         };
         let mut scale = 0f32;
         let mut pairs = Vec::with_capacity(n);
-        for k in 0..n {
+        for (k, g) in gflat.iter().enumerate().take(n) {
             let num = (loss_at(k, h) - loss_at(k, -h)) / (2.0 * h);
             scale = scale.max(num.abs());
-            pairs.push((k, gflat[k], num));
+            pairs.push((k, *g, num));
         }
         assert!(scale > 1e-3, "loss too flat: {scale}");
         for (k, got, num) in pairs {
