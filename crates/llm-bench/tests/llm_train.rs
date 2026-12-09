@@ -954,3 +954,10 @@ fn the_lora_run_is_reproducible_so_its_seed_is_observable() {
         "a LoRA run moved base parameters:\n{a}"
     );
 }
+
+#[test]
+fn zz_mla() {
+    let d = std::path::PathBuf::from("/tmp/mlafix");
+    let _ = std::fs::create_dir_all(&d);
+    println!("M={}", gen::write_gguf_mla(&d, 1, 7).display());
+}
