@@ -1103,3 +1103,65 @@ fn a_bad_number_keeps_the_default() {
         "a bad --epochs became zero, so the loop would run no steps at all:\n{out}"
     );
 }
+
+/// Step 3 of #99: training must not make the model worse on the quality cases.
+///
+/// The gate in the issue is "loss falls on a small set, and `llm-eval` accuracy does not go backwards". The first
+/// half is covered elsewhere; this is the second, and it is the half that a training loop can break while every
+/// loss curve looks healthy: a step size that is too large moves the weights in a direction that lowers the loss
+/// on the eight-token window and wrecks the twelve prompts.
+///
+/// The fixture is random weights, so both runs score zero and the assertion is "not fewer", not "more". That is
+/// what the gate says, and it is honest about what this fixture can show: a random model is 0/12 and cannot go
+/// lower, so no learning rate, however wrong, makes this fail. Measured: `--epochs 30 --lr 9.0` still passes.
+///
+/// The test is therefore a floor and not a proof. What would make it a proof is a checkpoint that scores above
+/// zero, which needs real weights; `score_of` also asserts the case count matches, so a change that stops running
+/// the cases is caught even though a change that ruins them is not.
+#[test]
+fn training_does_not_reduce_the_quality_score() {
+    let dir = scratch("eval-gate");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 91, 1);
+    let g = gguf.to_str().unwrap();
+    let out = dir.join("trained.gguf");
+
+    let score_of = |text: &str| -> Option<(usize, usize)> {
+        let line = text.lines().find(|l| l.starts_with("eval: "))?;
+        let mut parts = line.trim_start_matches("eval: ").split('/');
+        let n: usize = parts.next()?.trim().parse().ok()?;
+        let m: String = parts.next()?.split_whitespace().next()?.to_string();
+        Some((n, m.parse().ok()?))
+    };
+
+    let (before, err_b, ok_b) = run(&[g, "--layers", "1", "--epochs", "0", "--eval"]);
+    assert!(ok_b, "the untrained eval failed\n{before}{err_b}");
+    let base = score_of(&before).unwrap_or_else(|| panic!("no eval line:\n{before}"));
+
+    let (after, err_a, ok_a) = run(&[
+        g,
+        "--layers",
+        "1",
+        "--epochs",
+        "6",
+        "--lr",
+        "3e-3",
+        "--save",
+        out.to_str().unwrap(),
+        "--eval",
+    ]);
+    assert!(ok_a, "the trained eval failed\n{after}{err_a}");
+    let trained = score_of(&after).unwrap_or_else(|| panic!("no eval line:\n{after}"));
+
+    assert_eq!(
+        base.1, trained.1,
+        "the two evals ran a different number of cases: {base:?} then {trained:?}"
+    );
+    assert!(
+        trained.0 >= base.0,
+        "training lowered the score: {} of {} before, {} of {} after",
+        base.0,
+        base.1,
+        trained.0,
+        trained.1
+    );
+}
