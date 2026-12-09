@@ -1,2 +1,0 @@
-ci:
-  baseline: .aislop/ci-baseline.json

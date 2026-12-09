@@ -1,2 +1,6 @@
 target/
 __pycache__/
+
+# agent and tool workspaces: config in ci/, never the tool home
+.aislop/
+.hermes/
