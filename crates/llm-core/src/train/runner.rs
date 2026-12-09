@@ -177,6 +177,7 @@ mod tests {
                         gate: rnd(2 * d * d),
                         up: rnd(2 * d * d),
                         down: rnd(d * 2 * d),
+                        lora: None,
                     })
                     .collect(),
                 top_k: 1,

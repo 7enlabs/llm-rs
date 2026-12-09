@@ -50,6 +50,7 @@ pub struct MlaLayerGrads {
     pub d_wo: Vec<f32>,
     pub d_router: Vec<Vec<f32>>,
     pub d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    pub d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>>,
     pub d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
@@ -188,6 +189,7 @@ impl MlaLayer {
             .collect();
         let mut d_hn2 = vec![vec![0f32; self.d]; t];
         let mut d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        let mut d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>> = vec![None; self.experts.len()];
         for i in 0..t {
             let d_hn = route_and_mix_backward(
                 &self.router,
@@ -201,6 +203,7 @@ impl MlaLayer {
                 &mut d_router,
                 &mut d_experts,
                 self.expert_scale,
+                &mut d_lora,
             );
             for (c, v) in d_hn.iter().enumerate() {
                 d_hn2[i][c] += v;
@@ -312,6 +315,7 @@ impl MlaLayer {
             d_router,
             d_experts,
             d_shexp,
+            d_lora,
         }
     }
 }
@@ -481,6 +485,7 @@ mod mla_layer_tests {
                     gate: vals(d_hid * d, 820 + e as u64, -0.5, 0.5),
                     up: vals(d_hid * d, 830 + e as u64, -0.5, 0.5),
                     down: vals(d * d_hid, 840 + e as u64, -0.5, 0.5),
+                    lora: None,
                 })
                 .collect(),
             top_k: 2,
@@ -724,6 +729,7 @@ mod mla_layer_tests {
             gate: vals(l.d_hid * l.d, 1100, -0.5, 0.5),
             up: vals(l.d_hid * l.d, 1101, -0.5, 0.5),
             down: vals(l.d * l.d_hid, 1102, -0.5, 0.5),
+            lora: None,
         });
         l
     }
