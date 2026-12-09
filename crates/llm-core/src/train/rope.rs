@@ -230,4 +230,129 @@ mod rope_tests {
             );
         }
     }
+
+    /// `angle` has to produce specific numbers, not just numbers that survive a round trip.
+    ///
+    /// `cargo mutants` left 17 of 168 mutants alive in this file, all of them inside `angle` and
+    /// `from_yarn`. Every test above is an invariant, and an invariant holds for a whole family of
+    /// wrong functions: a round trip inverts any angle, and the adjoint identity holds for any
+    /// rotation matrix. Planting `* -> +` inside the exponent leaves all three green.
+    ///
+    /// These expected values were computed independently, outside this crate, then pinned here.
+    #[test]
+    fn the_angle_and_scale_are_these_numbers() {
+        let cases: [(RopeCfg, usize, usize, f32, f32); 6] = [
+            (RopeCfg::default(), 1, 0, 1.0, 1.0),
+            (RopeCfg::default(), 17, 3, 0.017, 1.0),
+            (RopeCfg::default(), 0, 0, 0.0, 1.0),
+            (yarn(), 1, 0, 1.0, 1.3465736),
+            (yarn(), 17, 3, 0.015864224, 1.3465736),
+            (yarn(), 4096, 7, 0.0003275034, 1.3465736),
+        ];
+        for (cfg, pos, i, want_theta, want_scale) in cases {
+            let (theta, scale) = cfg.angle(pos, i, 4);
+            assert!(
+                (theta - want_theta).abs() <= 1e-6 * want_theta.abs().max(1.0),
+                "theta at pos {pos} i {i} ext {}: got {theta}, want {want_theta}",
+                cfg.ext
+            );
+            assert!(
+                (scale - want_scale).abs() <= 1e-6,
+                "scale at pos {pos} i {i} ext {}: got {scale}, want {want_scale}",
+                cfg.ext
+            );
+        }
+    }
+
+    /// The `corr` window degenerates when both ends are equal; the `.max(0.001)` guard is what keeps
+    /// the divide finite there, and nothing else in the file exercises it.
+    #[test]
+    fn a_collapsed_correlation_window_stays_finite() {
+        let cfg = RopeCfg {
+            corr: [7.0, 7.0],
+            ..yarn()
+        };
+        let (theta, scale) = cfg.angle(3, 2, 4);
+        assert!(
+            theta.is_finite() && scale.is_finite(),
+            "theta {theta} scale {scale}"
+        );
+        assert!((theta - 0.03).abs() <= 1e-6, "theta {theta}, want 0.03");
+    }
+
+    /// `from_yarn` after the value test above: 24 of 168 mutants still survived here, all in the
+    /// `corr_dim` window and the `factor <= 1` early return.
+    ///
+    /// The early return is the sharpest one. Mutating `<=` to `>` or swapping the body for
+    /// `Default::default()` changes nothing for `factor > 1`, so only a case at or below 1 catches it.
+    /// Expected values computed outside this crate.
+    #[test]
+    fn from_yarn_is_these_numbers() {
+        // factor <= 1 returns the plain config and ignores everything else.
+        for factor in [1.0f32, 0.5] {
+            let cfg = RopeCfg::from_yarn(factor, 4096, 64, 10_000.0);
+            assert_eq!(
+                cfg.freq_scale, 1.0,
+                "factor {factor} must not scale frequencies"
+            );
+            assert_eq!(cfg.ext, 0.0, "factor {factor} must not enable yarn");
+            assert_eq!(
+                cfg.corr,
+                [0.0, 0.0],
+                "factor {factor} must not set a corr window"
+            );
+        }
+
+        let cases: [(f32, usize, usize, f32, f32, f32, f32); 3] = [
+            // factor, orig_ctx, rope_dim, freq_scale, attn, corr[0], corr[1]
+            (4.0, 32768, 64, 0.25, 0.87824886, 17.69696071, 29.73816053),
+            (
+                8.0,
+                131072,
+                128,
+                0.125,
+                0.82785284,
+                45.02688127,
+                69.10928093,
+            ),
+            (2.0, 2048, 32, 0.5, 0.93517837, 4.03200042, 10.05260034),
+        ];
+        for (factor, ctx, dim, want_fs, want_attn, want_start, want_end) in cases {
+            let cfg = RopeCfg::from_yarn(factor, ctx, dim, 10_000.0);
+            assert!(
+                (cfg.freq_scale - want_fs).abs() <= 1e-7,
+                "factor {factor} freq_scale {}",
+                cfg.freq_scale
+            );
+            assert!(
+                (cfg.attn - want_attn).abs() <= 1e-6,
+                "factor {factor} attn {} want {want_attn}",
+                cfg.attn
+            );
+            assert!(
+                (cfg.corr[0] - want_start).abs() <= 1e-4,
+                "factor {factor} corr[0] {} want {want_start}",
+                cfg.corr[0]
+            );
+            assert!(
+                (cfg.corr[1] - want_end).abs() <= 1e-4,
+                "factor {factor} corr[1] {} want {want_end}",
+                cfg.corr[1]
+            );
+            assert!(cfg.ext == 1.0, "factor {factor} must enable yarn");
+        }
+
+        // The two clamps: `start` cannot go below 0, `end` cannot exceed rope_dim - 1.
+        let cfg = RopeCfg::from_yarn(8.0, 512, 16, 10_000.0);
+        assert!(
+            cfg.corr[0] >= 0.0,
+            "corr[0] {} went below zero",
+            cfg.corr[0]
+        );
+        assert!(
+            cfg.corr[1] <= 15.0,
+            "corr[1] {} exceeded rope_dim - 1",
+            cfg.corr[1]
+        );
+    }
 }
