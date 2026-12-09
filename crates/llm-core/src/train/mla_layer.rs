@@ -1017,4 +1017,53 @@ mod mla_layer_tests {
             unmatched.len()
         );
     }
+
+    /// `attach_mlp_adapters` fills `A` from a seeded generator, and the numbers are part of the contract: a
+    /// training run is not reproducible if the generator can change without a test noticing.
+    ///
+    /// Eight mutants survived here, all in the generator: `&` -> `|` and `&` -> `^` on the mask, `*` -> `+` and
+    /// `*` -> `/` on the multiply, `-` -> `+` and `-` -> `/` on the centring, and `/` -> `%` and `/` -> `*` on the
+    /// normalisation. Every one of them changes `A` while leaving the shape, the rank and the zeroed `B` intact,
+    /// which is exactly what the old test checked.
+    #[test]
+    fn attach_mlp_adapters_writes_these_specific_values() {
+        let mut l = build();
+        let n = l.attach_mlp_adapters(2, 7);
+        assert_eq!(
+            n,
+            3 * (l.experts.len() + usize::from(l.shexp.is_some())),
+            "count"
+        );
+
+        let ads = l.experts[0].lora.as_ref().expect("attached");
+        assert_eq!((ads[0].d_in, ads[0].d_out), (l.d, l.d_hid), "gate shape");
+        assert_eq!((ads[2].d_in, ads[2].d_out), (l.d_hid, l.d), "down shape");
+        for (k, ad) in ads.iter().enumerate() {
+            assert!(
+                ad.b.iter().all(|v| *v == 0.0),
+                "slot {k}: B is not zeroed, so the adapted model is not the base at step 0"
+            );
+            assert_eq!(ad.a.len(), 2 * ad.d_in, "slot {k}: A length");
+        }
+
+        // The generator's first values for seed 7, rank 2, d_in 4. Pinned so any change to the multiply, the
+        // mask, the centring or the normalisation shows up as a number that moved.
+        let a = &ads[0].a;
+        let want = [
+            0.0019411206f32,
+            -0.0040147034,
+            -0.0033665067,
+            0.0038394677,
+            0.0098556913,
+            -0.0079458505,
+            0.0095524024,
+            0.0094036311,
+        ];
+        for (i, (got, exp)) in a.iter().zip(want).enumerate() {
+            assert!(
+                (got - exp).abs() < 1e-7,
+                "A[{i}] = {got}, want {exp}: the attach generator changed"
+            );
+        }
+    }
 }
