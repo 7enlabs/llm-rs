@@ -656,3 +656,71 @@ fn no_arguments_prints_usage_and_fails() {
         "no usage line on an empty command:\n{out}{err}"
     );
 }
+
+/// `--mla` trains a latent-attention checkpoint, which the plain loader cannot read at all.
+///
+/// Before `--mla` existed, every DeepSeek-family file failed with "missing attention.head_count_kv" or loaded as
+/// multi-head with the wrong shapes. This runs the whole path: load, one step, a loss that moved.
+#[test]
+fn mla_loads_and_trains_through_the_cli() {
+    let dir = scratch("mla");
+    let gguf = gen::write_gguf_mla(&dir, 1, 7);
+    let g = gguf.to_str().unwrap();
+
+    let (out, err, ok) = run(&[
+        g, "--mla", "--layers", "1", "--epochs", "2", "--tokens", "1,2,3,4",
+    ]);
+    assert!(ok, "the mla run failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        out.contains("model: mla"),
+        "it did not report loading through the mla path:\n{out}"
+    );
+    assert!(out.contains("layers=1"), "wrong layer count:\n{out}");
+    // Two epochs over a 4 token window must move parameters and report a loss pair.
+    assert!(out.contains("steps: 2"), "expected 2 steps:\n{out}");
+    assert!(out.contains("loss: first"), "no loss series:\n{out}");
+    let moved = out
+        .lines()
+        .find_map(|l| l.strip_prefix("params moved: "))
+        .and_then(|v| v.split('/').next())
+        .and_then(|v| v.parse::<usize>().ok());
+    assert!(
+        moved.is_some_and(|m| m > 0),
+        "nothing moved, so the run did not train:\n{out}"
+    );
+}
+
+/// Without `--mla` the same file must fail with a reason, not load as something else.
+///
+/// This is the guard against the worse failure: reading a latent checkpoint as multi-head would train on
+/// tensors that are not the ones the file names.
+#[test]
+fn an_mla_file_without_the_flag_fails_with_a_reason() {
+    let dir = scratch("mla-nf");
+    let gguf = gen::write_gguf_mla(&dir, 1, 11);
+    let (out, err, ok) = run(&[gguf.to_str().unwrap(), "--layers", "1", "--epochs", "1"]);
+    assert!(
+        !ok,
+        "an mla file loaded through the dense path\nstdout:\n{out}"
+    );
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("load"),
+        "the failure did not name the load:\n{both}"
+    );
+    assert!(
+        !out.contains("model: d="),
+        "it announced a dense model before failing:\n{out}"
+    );
+    // A file this mismatched used to panic inside the engine with
+    // `range end index 800 out of range for slice of length 768`, which named neither the tensor nor the file.
+    // A named error is the requirement; a backtrace from inside `Mat::row` is not.
+    assert!(
+        !both.contains("panicked"),
+        "reading an mla file as multi-head panicked instead of failing:\n{both}"
+    );
+    assert!(
+        both.contains("attn_k") || both.contains("does not match the architecture"),
+        "the failure did not point at a tensor or the architecture mismatch:\n{both}"
+    );
+}

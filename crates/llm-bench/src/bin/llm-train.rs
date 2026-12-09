@@ -15,7 +15,9 @@
 use llm_core::model::KvCache;
 use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
-use llm_core::train::{attach_mlp, load_for_training, run, LoraConfig, Target, TrainConfig};
+use llm_core::train::{
+    attach_mlp, load_for_training, load_mla_for_training, run, LoraConfig, Target, TrainConfig,
+};
 
 #[path = "../usage.rs"]
 mod usage;
@@ -60,9 +62,17 @@ fn main() {
     let lora = parsed.lora;
     let save = parsed.save;
     let load = parsed.load;
+    let mla = parsed.mla;
 
     // The eval needs the inference engine and a tokenizer, so it is built before the training model to fail early
     // on a file this binary cannot use at all.
+    if mla {
+        // A latent-attention checkpoint has a compressed KV and a split rope, which `Model<Layer>` cannot hold, so
+        // it takes a different loader and a different layer type. Refusing here with the reason beats reading it
+        // as multi-head and training on nonsense.
+        return run_mla(path, layers, &cfg, &tokens, eval);
+    }
+
     let mut model = match load_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load {path}: {e}")),
@@ -178,6 +188,61 @@ struct LoraRun<'a> {
 ///
 /// Split out of `main` because one optimiser per (expert, slot), the stepping loop, and the base-did-not-move
 /// check are a page of code with nothing to do with argument parsing.
+/// Train a latent-attention checkpoint. Same report as the dense path, different layer type.
+///
+/// The tokenizer is needed for `--eval`, and an MLA file carries one; a file without it fails the same way the
+/// dense path does rather than guessing a tokenisation.
+fn run_mla(
+    path: &str,
+    layers: Option<usize>,
+    cfg: &TrainConfig,
+    tokens: &Option<Vec<usize>>,
+    eval: bool,
+) {
+    let mut model = match load_mla_for_training(path, layers) {
+        Ok(m) => m,
+        Err(e) => die(&format!("load mla {path}: {e}")),
+    };
+    println!(
+        "model: mla d={} vocab={} layers={} params={}",
+        model.d,
+        model.vocab,
+        model.layers.len(),
+        model.n_params()
+    );
+
+    let seq: Vec<usize> = match tokens {
+        Some(t) if t.len() >= 2 => t.clone(),
+        _ => (1..=8).collect(),
+    };
+    let input = seq[..seq.len() - 1].to_vec();
+    let target = seq[1..].to_vec();
+    let mask = vec![true; input.len()];
+
+    let before = model.flatten();
+    let report = run(&mut model, &[(input, target, mask)], cfg);
+    let moved = before
+        .iter()
+        .zip(&model.flatten())
+        .filter(|(a, b)| (*a - *b).abs() > 1e-9)
+        .count();
+
+    println!("steps: {}", report.steps);
+    if let (Some(first), Some(last)) = (report.loss.first(), report.loss.last()) {
+        println!("loss: first {first:.4} last {last:.4}");
+    }
+    println!("params moved: {moved}/{}", before.len());
+
+    if eval {
+        // The eval runs the inference engine, which has no latent-attention path, so it cannot describe this
+        // model. Saying so is the honest answer; evaluating the base file instead would report two numbers about
+        // a model this run never touched.
+        die(
+            "--eval has no latent-attention path: the inference engine reads multi-head files only",
+        );
+    }
+}
+
 fn run_lora(
     model: &mut llm_core::train::Model<llm_core::train::Layer>,
     args: LoraRun<'_>,
@@ -399,6 +464,8 @@ struct Args {
     save: Option<String>,
     /// An adapter to attach before training instead of building fresh ones.
     load: Option<String>,
+    /// Read the checkpoint as a Mixture-of-Latent-Attention file, which the plain loader cannot represent.
+    mla: bool,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -415,6 +482,7 @@ fn parse_args(argv: &[String]) -> Args {
         lora: None,
         save: None,
         load: None,
+        mla: false,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -473,6 +541,7 @@ fn parse_args(argv: &[String]) -> Args {
                 }
             }
             "--eval" => a.eval = true,
+            "--mla" => a.mla = true,
             other => die(&format!("unknown argument {other}")),
         }
         i += 1;
