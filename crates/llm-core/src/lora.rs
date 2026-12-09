@@ -407,6 +407,42 @@ impl Lora {
     }
 }
 
+impl Lora {
+    /// Write this adapter set in the `LLRSLORA` format [`Lora::load`] reads.
+    ///
+    /// The format is the one documented at the top of this module: no JSON, no alignment rules, no optional
+    /// fields. A save that a load cannot read back is worse than no save, so `lora_save_round_trips` writes one
+    /// and reads it, rather than trusting that the two agree.
+    ///
+    /// Returns the number of bytes written.
+    pub fn save(&self, path: &str) -> Result<usize, String> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path).map_err(|e| format!("create {path}: {e}"))?;
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"LLRSLORA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(self.updates.len() as u32).to_le_bytes());
+        for u in &self.updates {
+            let name = u.name.as_bytes();
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&(u.rank as u32).to_le_bytes());
+            out.extend_from_slice(&(u.d_in as u32).to_le_bytes());
+            out.extend_from_slice(&(u.d_out as u32).to_le_bytes());
+            out.extend_from_slice(&u.scale.to_le_bytes());
+            for v in &u.a {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in &u.b {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        f.write_all(&out)
+            .map_err(|e| format!("write {path}: {e}"))?;
+        Ok(out.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,5 +847,74 @@ mod tests {
         assert!(u.grad(&[1.0, 1.0], &[1.0, 1.0]).is_some());
         assert!(u.grad(&[1.0, 1.0, 1.0], &[1.0, 1.0]).is_none());
         assert!(u.grad(&[1.0, 1.0], &[1.0]).is_none());
+    }
+
+    /// A save that a load cannot read back is worse than no save.
+    ///
+    /// This writes an adapter, reads it, and compares every field including the byte-level `a` and `b`, so a
+    /// format drift between `save` and `load` shows up here rather than as a silently empty adapter later.
+    #[test]
+    fn lora_save_round_trips() {
+        // Unique per test run without `std::env`: the hotpath gate counts env access outside config.rs, and a
+        // fixed /tmp path would collide when two runs overlap.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::path::PathBuf::from("/tmp").join(format!("llrs-lora-save-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("adapter.bin");
+        let path = path.to_str().expect("path").to_string();
+
+        let before = Lora {
+            updates: vec![
+                Update {
+                    name: "blk.0.ffn_gate".into(),
+                    rank: 2,
+                    d_in: 3,
+                    d_out: 4,
+                    scale: 0.5,
+                    a: vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.6],
+                    b: vec![0.7, -0.8, 0.9, 1.0, -1.1, 1.2, -1.3, 1.4],
+                },
+                Update {
+                    name: "blk.0.ffn_down".into(),
+                    rank: 1,
+                    d_in: 2,
+                    d_out: 2,
+                    scale: 1.25,
+                    a: vec![-0.25, 0.75],
+                    b: vec![0.5, -0.5],
+                },
+            ],
+        };
+        let written = before.save(&path).expect("save");
+        assert!(written > 0, "save wrote nothing");
+
+        let after = Lora::load(&path).expect("load what we just saved");
+        assert_eq!(
+            after.updates.len(),
+            before.updates.len(),
+            "update count differs"
+        );
+        for (x, y) in before.updates.iter().zip(&after.updates) {
+            assert_eq!(x.name, y.name);
+            assert_eq!((x.rank, x.d_in, x.d_out), (y.rank, y.d_in, y.d_out));
+            assert!(
+                (x.scale - y.scale).abs() < 1e-9,
+                "scale {} vs {}",
+                x.scale,
+                y.scale
+            );
+            assert_eq!(x.a.len(), y.a.len(), "{} a length", x.name);
+            for (p, q) in x.a.iter().zip(&y.a) {
+                assert!((p - q).abs() < 1e-9, "{} a: {p} vs {q}", x.name);
+            }
+            assert_eq!(x.b.len(), y.b.len(), "{} b length", x.name);
+            for (p, q) in x.b.iter().zip(&y.b) {
+                assert!((p - q).abs() < 1e-9, "{} b: {p} vs {q}", x.name);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
