@@ -571,8 +571,9 @@ pub use rope::{rotate, rotate_inv, RopeCfg};
 mod from_gguf;
 mod lora_freeze;
 pub use lora_freeze::{
-    attach, attach_mlp, optimiser, step as lora_step, step_from_block as lora_step_from_block,
-    step_from_layer as lora_step_from_layer, step_lora_grads, Adapter, LoraConfig, Target,
+    attach, attach_mlp, attach_mlp_from_lora, optimiser, step as lora_step,
+    step_from_block as lora_step_from_block, step_from_layer as lora_step_from_layer,
+    step_lora_grads, Adapter, LoraConfig, Target,
 };
 mod runner;
 pub use from_gguf::load as load_for_training;

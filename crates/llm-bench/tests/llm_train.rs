@@ -222,3 +222,166 @@ fn lora_without_a_rank_is_refused() {
         "the refusal did not name the problem:\n{both}"
     );
 }
+
+/// `--lora --save` writes a file that loads back with the same shapes.
+///
+/// A save nobody reads is a save nobody can trust. This runs the binary, then loads the file with the same
+/// `Lora::load` an inference path would use, and checks the rank and shape of every update.
+#[test]
+fn lora_save_writes_a_file_that_loads_back() {
+    let dir = scratch("lora-save");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 23, 1);
+    let out_path = dir.join("adapter.bin");
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "4",
+        "--lr",
+        "5e-2",
+        "--lora",
+        "4",
+        "--save",
+        out_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "the run failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("lora saved:"), "no save line:\n{out}");
+
+    assert!(
+        out_path.exists(),
+        "the binary said it saved, but the file is not there"
+    );
+    let meta = std::fs::metadata(&out_path).expect("stat adapter");
+    assert!(meta.len() > 0, "the adapter file is empty");
+
+    let lora = llm_core::lora::Lora::load(out_path.to_str().unwrap())
+        .unwrap_or_else(|e| panic!("the file we just wrote does not load: {e}"));
+    assert_eq!(
+        lora.updates.len(),
+        3,
+        "expected 3 updates (gate, up, down), got {}",
+        lora.updates.len()
+    );
+    for u in &lora.updates {
+        assert_eq!(u.rank, 4, "{}: rank {}", u.name, u.rank);
+        assert_eq!(u.a.len(), u.rank * u.d_in, "{}: a shape", u.name);
+        assert_eq!(u.b.len(), u.d_out * u.rank, "{}: b shape", u.name);
+        // the trained B has to be non-zero, or the file holds an untrained adapter
+        let moved: f32 = u.b.iter().map(|v| v.abs()).sum();
+        assert!(
+            moved > 0.0,
+            "{}: B is all zero, so nothing was trained",
+            u.name
+        );
+    }
+}
+
+/// `--save` with no path must be refused, not silently ignored.
+#[test]
+fn save_without_a_path_is_refused() {
+    let dir = scratch("save-noarg");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 24, 1);
+    let (out, err, ok) = run(&[gguf.to_str().unwrap(), "--save"]);
+    assert!(!ok, "a missing path was accepted\nstdout:\n{out}");
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("--save needs a path") || both.contains("unknown argument"),
+        "the refusal did not name the problem:\n{both}"
+    );
+}
+
+/// Save, load, and train again: the second run must start from the first run's adapter, not from scratch.
+///
+/// A `--load` that parses and attaches nothing is indistinguishable from one that works, if all you check is
+/// that the run succeeded. The tell is the starting loss: a freshly attached adapter has `B = 0` and reproduces
+/// the base loss exactly, while a loaded one starts lower. This compares the two directly.
+#[test]
+fn load_starts_from_the_saved_adapter_not_from_scratch() {
+    let dir = scratch("lora-load");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 27, 1);
+    let path = dir.join("adapter.bin");
+
+    // first run: train, save
+    let (out1, err1, ok1) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "6",
+        "--lr",
+        "5e-2",
+        "--lora",
+        "4",
+        "--save",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        ok1,
+        "the saving run failed\nstdout:\n{out1}\nstderr:\n{err1}"
+    );
+    let first_loss = |out: &str| -> Option<f32> {
+        out.lines()
+            .find_map(|l| l.strip_prefix("lora loss: "))
+            .and_then(|v| v.trim().parse().ok())
+    };
+    let fresh_start = first_loss(&out1).expect("no loss in the first run");
+
+    // second run: same checkpoint, but load the adapter. Its first loss must be lower than a fresh start.
+    let (out2, err2, ok2) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--lr",
+        "5e-2",
+        "--lora",
+        "4",
+        "--load",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        ok2,
+        "the loading run failed\nstdout:\n{out2}\nstderr:\n{err2}"
+    );
+    assert!(
+        out2.contains("lora loaded:"),
+        "the run did not report loading the adapter:\n{out2}"
+    );
+    assert!(
+        out2.contains("(3 updates)"),
+        "expected 3 updates loaded:\n{out2}"
+    );
+    let loaded_start = first_loss(&out2).expect("no loss in the second run");
+
+    assert!(
+        loaded_start < fresh_start,
+        "the loaded run started at {loaded_start}, the fresh run at {fresh_start}: \
+         loading changed nothing, so the adapter was attached but not applied"
+    );
+}
+
+/// `--load` with a missing file must fail loudly, not train a fresh adapter and report success.
+#[test]
+fn load_of_a_missing_file_fails() {
+    let dir = scratch("lora-load-missing");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 28, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--epochs",
+        "1",
+        "--lora",
+        "4",
+        "--load",
+        "/nonexistent/adapter.bin",
+    ]);
+    assert!(!ok, "a missing adapter file was accepted\nstdout:\n{out}");
+    let both = format!("{out}{err}");
+    assert!(
+        both.contains("load adapter"),
+        "the failure did not name the adapter load:\n{both}"
+    );
+}

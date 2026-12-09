@@ -370,6 +370,82 @@ pub fn step_lora_grads(
     Some(norm)
 }
 
+/// Attach adapters from a loaded [`crate::lora::Lora`] onto the experts, by name.
+///
+/// `attach_mlp` builds fresh adapters; this is its counterpart for a file. The names it looks for are the ones
+/// `llm-train --save` writes: `blk.{layer}.exp{expert}.{gate|up|down}`.
+///
+/// Returns `(attached, unmatched)`:
+///
+/// - `attached` counts adapters that found a slot.
+/// - `unmatched` lists the names that matched nothing, plus a note when a slot was left empty. Both matter: an
+///   adapter that loads and changes nothing is the silent no-op this module exists to prevent, so a caller must
+///   be able to tell "loaded 3 of 3" from "loaded 0 of 3 and exited 0".
+pub fn attach_mlp_from_lora(
+    layers: &mut [super::layer::Layer],
+    lora: &crate::lora::Lora,
+) -> (usize, Vec<String>) {
+    let mut attached = 0usize;
+    let mut unmatched: Vec<String> = Vec::new();
+    let mut used = vec![false; lora.updates.len()];
+
+    for (li, l) in layers.iter_mut().enumerate() {
+        let (d, d_hid) = (l.d, l.d_hid);
+        for (ei, ex) in l.experts.iter_mut().enumerate() {
+            let slots = ["gate", "up", "down"];
+            let mut picked: [Option<crate::lora::Update>; 3] = [None, None, None];
+            for (slot, tag) in slots.iter().enumerate() {
+                let want = format!("blk.{li}.exp{ei}.{tag}");
+                let hit = lora
+                    .updates
+                    .iter()
+                    .enumerate()
+                    .find(|(k, u)| !used[*k] && u.name == want);
+                match hit {
+                    Some((k, u)) => {
+                        // The expert projection shapes: gate and up take d and give d_hid, down the reverse.
+                        let (d_in, d_out) = if slot == 2 { (d_hid, d) } else { (d, d_hid) };
+                        if u.fits(d_in, d_out) {
+                            used[k] = true;
+                            picked[slot] = Some(u.clone());
+                            attached += 1;
+                        } else {
+                            unmatched.push(format!(
+                                "{want}: shape {}x{} does not fit {d_in}x{d_out}",
+                                u.d_out, u.d_in
+                            ));
+                        }
+                    }
+                    None => unmatched.push(format!("{want}: no update with this name")),
+                }
+            }
+            if picked.iter().any(|p| p.is_some()) {
+                // A partially loaded expert keeps the slots it found; the empty ones stay None and are reported
+                // above, so the caller sees a short attach rather than a silently complete-looking one.
+                ex.lora = Some(Box::new([
+                    picked[0].take().unwrap_or_else(zero_update),
+                    picked[1].take().unwrap_or_else(zero_update),
+                    picked[2].take().unwrap_or_else(zero_update),
+                ]));
+            }
+        }
+    }
+    (attached, unmatched)
+}
+
+/// An adapter that does nothing, used to fill a slot a file did not carry.
+fn zero_update() -> crate::lora::Update {
+    crate::lora::Update {
+        name: "unloaded".into(),
+        rank: 1,
+        d_in: 1,
+        d_out: 1,
+        scale: 0.0,
+        a: vec![0.0],
+        b: vec![0.0],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::attn::AttnBlock;
