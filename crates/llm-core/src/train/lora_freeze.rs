@@ -778,4 +778,25 @@ mod tests {
             "the adapter did not learn through the block: first five mean {first}, last five mean {last}"
         );
     }
+    /// The seed has to reach the weights: a repeat is only a repeat if the start is the same, and two
+    /// seeds that build the same adapter make every "ran it three times" claim false.
+    ///
+    /// Only `A` is compared, because `B` starts at zero by construction: the update begins at zero and the
+    /// first step decides its direction, so the seed shows up in `A` alone.
+    #[test]
+    fn the_seed_reaches_the_adapter_weights() {
+        let adapter_a = |seed: u64| {
+            let mut m = stack();
+            assert_eq!(
+                attach_mlp(&mut m.layers, 2, seed),
+                3,
+                "three slots per expert"
+            );
+            let slots = m.layers[0].experts[0].lora.as_ref().expect("attached");
+            slots[0].a.clone()
+        };
+        let a1 = adapter_a(1);
+        assert_eq!(a1, adapter_a(1), "the same seed is the same start");
+        assert!(a1 != adapter_a(2), "another seed is another start");
+    }
 }
