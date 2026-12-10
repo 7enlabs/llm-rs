@@ -161,6 +161,37 @@ in measured speed, not every commit.
 - Recording of measurements moved into `specs/`, one directory per question, each with the numbers
   that closed it.
 
+## 0.1.4 - 2026-12-04
+
+### Kernels
+- Q6_K gained a 512-bit four-activation row: median prefill 342.6 tok/s from 289.9, and an AVX2 body for
+  the same row at 303 tok/s against 290. A threaded batch job kind sits behind a flag, because a scalar
+  kernel loses to four AVX2 passes and the measurement is in the commit.
+
+### Pool
+- Kernel dispatch moved into its own module, which brought the scheduler back under the size limit. The
+  conservative worker policy stayed, with the two windows that forbade changing it recorded next to it.
+
+### Build
+- Clippy findings from the new kernel, plus two stale ones beside it, are gone.
+
+### Release
+- Both apple targets run on `macos-latest`, the only label that reaches a runner here, and a macOS test
+  job guards them. `v0.1.3` was tagged and two release runs were cancelled before this version, which is
+  why the number is missing.
+
+## 0.1.2 - 2026-12-03
+
+### Release
+- macOS runners were refused for a private free-plan repository, so the two jobs that could not run were
+  removed and the reason recorded rather than left to fail on every tag.
+
+## 0.1.1 - 2026-12-03
+
+### Portability
+- aarch64 went from 17 build errors to zero, and the CI gate that keeps it there landed with the fix. The
+  release builds both architectures on linux, and the AVX2 benches are x86_64 only.
+
 ## 0.1.0
 
 - First measured engine: Q4_K v2 and Q8_0 decode paths, the pool with row jobs, an OpenAI-compatible
