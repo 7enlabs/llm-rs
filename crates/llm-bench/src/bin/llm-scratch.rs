@@ -7,13 +7,13 @@ use llm_core::shard::Shard;
 use llm_core::train::scratch::{model, ScratchCfg};
 use llm_core::train::Layer;
 use llm_core::train::Model;
-use llm_core::train::{masked_loss, run, TrainConfig};
+use llm_core::train::{masked_loss, run_horizon, AdamW, TrainConfig};
 use std::path::Path;
 
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-scratch --shard FILE [--eval FILE]... --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3]";
+const USAGE: &str = "llm-scratch --shard FILE [--eval FILE]... [--save CKPT] [--resume CKPT] [--save-every N] --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-scratch: {msg}");
@@ -65,6 +65,65 @@ fn ppl(m: &Model<Layer>, batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)]) -> Opt
     }
 }
 
+/// Train in chunks so a run that dies does not start over.
+///
+/// A checkpoint holds the weights, the optimiser moments and the step count, so resuming continues the
+/// schedule instead of restarting it. The chunk boundary is also where progress gets printed: a job that
+/// runs for days with no output cannot be told apart from one that hangs.
+fn train_chunked(
+    m: &mut llm_core::train::Model<llm_core::train::Layer>,
+    batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)],
+    tc: &TrainConfig,
+    epochs: usize,
+    every: usize,
+    save: Option<&str>,
+    resume: Option<&str>,
+) {
+    let total = batches.len() * epochs;
+    let mut opt: Option<AdamW> = None;
+    let mut done = 0usize;
+    if let Some(path) = resume {
+        let o = llm_core::train::ckpt::load(Path::new(path), m)
+            .unwrap_or_else(|e| die(&format!("resume {path}: {e}")));
+        done = o.step_count as usize;
+        opt = Some(o);
+        println!("resumed at step {done} of {total}");
+    }
+    let cfg1 = TrainConfig { epochs: 1, ..*tc };
+    let mut step = 0usize;
+    for _epoch in 0..epochs {
+        let mut at = 0usize;
+        while at < batches.len() {
+            let end = (at + every).min(batches.len());
+            let chunk = &batches[at..end];
+            let len = end - at;
+            if step + len <= done {
+                step += len;
+                at = end;
+                continue;
+            }
+            let (r, o) = run_horizon(m, chunk, &cfg1, opt.take(), total);
+            opt = o;
+            step += len;
+            if let Some(path) = save {
+                let o = opt.as_ref().unwrap_or_else(|| die("no optimiser"));
+                if let Err(e) = llm_core::train::ckpt::save(Path::new(path), m, o) {
+                    die(&format!("save {path}: {e}"));
+                }
+            }
+            let pct = step as f64 * 100.0 / total as f64;
+            match (r.ends(3), r.loss.last()) {
+                (Some((first, last)), _) => {
+                    println!("step {step}/{total} loss {first:.4} -> {last:.4} ({pct:.1}%)")
+                }
+                (None, Some(last)) => println!("step {step}/{total} loss {last:.4} ({pct:.1}%)"),
+                (None, None) => println!("step {step}/{total}"),
+            }
+            at = end;
+        }
+    }
+}
+
 fn main() {
     if usage::asked() {
         usage::print(
@@ -76,6 +135,9 @@ fn main() {
     }
     let mut shard = None;
     let mut evals: Vec<String> = Vec::new();
+    let mut save: Option<String> = None;
+    let mut resume: Option<String> = None;
+    let mut save_every = 2000usize;
     let mut cfg = ScratchCfg {
         vocab: 0,
         d: 64,
@@ -98,6 +160,15 @@ fn main() {
         match a.as_str() {
             "--shard" => shard = args.next(),
             "--eval" => evals.extend(args.next()),
+            "--save" => save = args.next(),
+            "--resume" => resume = args.next(),
+            "--save-every" => {
+                save_every = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or_else(|| die("--save-every needs a positive number"))
+            }
             "--vocab" => cfg.vocab = num("--vocab") as usize,
             "--d" => cfg.d = num("--d") as usize,
             "--layers" => cfg.n_layers = num("--layers") as usize,
@@ -155,20 +226,14 @@ fn main() {
         warmup: 1,
         ..TrainConfig::default()
     };
-    let r = run(&mut m, &batches, &tc);
-    match r.ends(3) {
-        Some((first, last)) => println!(
-            "steps {} loss {:.4} -> {:.4} (first three mean, last three mean)",
-            r.steps, first, last
-        ),
-        None => println!("steps {}", r.steps),
-    }
-    println!(
-        "loss curve: {:?}",
-        r.loss
-            .iter()
-            .map(|v| (v * 1000.0).round() / 1000.0)
-            .collect::<Vec<_>>()
+    train_chunked(
+        &mut m,
+        &batches,
+        &tc,
+        epochs as usize,
+        save_every,
+        save.as_deref(),
+        resume.as_deref(),
     );
     for path in &evals {
         let mut e =
