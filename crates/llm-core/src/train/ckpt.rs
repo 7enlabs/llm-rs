@@ -156,4 +156,40 @@ mod tests {
         assert_eq!(back.step_count, opt.step_count);
         assert_eq!(back.state().0, opt.state().0);
     }
+
+    /// Two phases with a checkpoint must produce the losses one uninterrupted run produces.
+    #[test]
+    fn resuming_gives_the_same_loss_curve_as_not_stopping() {
+        use super::super::runner::run_horizon;
+        let path = tmp("resume2.ckpt");
+        let b = batches();
+        let tc = TrainConfig {
+            epochs: 2,
+            lr: 1e-2,
+            ..Default::default()
+        };
+        let mut straight = model(&cfg());
+        let one = super::super::runner::run(&mut straight, &b, &tc);
+
+        let mut phased = model(&cfg());
+        let (first, opt) = run_horizon(&mut phased, &b, &TrainConfig { epochs: 1, ..tc }, None, 8);
+        save(&path, &phased, opt.as_ref().unwrap()).unwrap();
+
+        let mut resumed = model(&cfg());
+        let opt = load(&path, &mut resumed).unwrap();
+        let (second, _) = run_horizon(
+            &mut resumed,
+            &b,
+            &TrainConfig { epochs: 1, ..tc },
+            Some(opt),
+            8,
+        );
+
+        let mut joined = first.loss.clone();
+        joined.extend_from_slice(&second.loss);
+        assert_eq!(joined.len(), one.loss.len());
+        for (i, (x, y)) in joined.iter().zip(one.loss.iter()).enumerate() {
+            assert!((x - y).abs() < 1e-6, "step {i}: {x} against {y}");
+        }
+    }
 }
