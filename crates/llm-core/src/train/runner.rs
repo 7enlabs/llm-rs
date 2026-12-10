@@ -84,8 +84,11 @@ pub fn run<L: LayerLike>(
 where
     L::Grads: GradsLike,
 {
-    let mut adam = AdamW::new(model.n_params(), cfg.lr);
-    adam.wd = cfg.weight_decay;
+    // Allocated on the first step, not here: AdamW keeps two f32 arrays of `n_params`, which is 6 GB for a
+    // 751 M parameter model. A run with no steps (--epochs 0, used to convert or inspect a model) must not pay
+    // that, and on an 8 GB box it cannot.
+    let n_params = model.n_params();
+    let mut adam: Option<AdamW> = None;
 
     let total_steps = (cfg.epochs as usize) * batches.len();
     let mut loss = Vec::with_capacity(total_steps);
@@ -117,9 +120,14 @@ where
             }
 
             let step = steps as u32;
-            adam.lr = lr_at(step, cfg.warmup, total_steps as u32, cfg.lr, cfg.lr_floor);
+            let opt = adam.get_or_insert_with(|| {
+                let mut a = AdamW::new(n_params, cfg.lr);
+                a.wd = cfg.weight_decay;
+                a
+            });
+            opt.lr = lr_at(step, cfg.warmup, total_steps as u32, cfg.lr, cfg.lr_floor);
             let mut params = model.flatten();
-            adam.step(&mut params, &flat);
+            opt.step(&mut params, &flat);
             model.unflatten(&params);
 
             loss.push(l);

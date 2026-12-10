@@ -122,7 +122,6 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
         Err(_) => embed.clone(),
     };
     let norm_f = dense(&g, path, "output_norm.weight", 1, d)?;
-
     let mut layers = Vec::with_capacity(n_layer);
     for il in 0..n_layer {
         let b = |s: &str| format!("blk.{il}.{s}");
