@@ -257,4 +257,6 @@ jobs:
           # releases say something.
           sort -k2 SHA256SUMS -o SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber
+          # This job only downloads artifacts, so there is no working tree for `gh` to infer the repository
+          # from: the first 0.1.5 run died here with `fatal: not a git repository`. Name it.
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
