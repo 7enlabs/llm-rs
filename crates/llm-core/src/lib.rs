@@ -46,6 +46,7 @@ pub mod stage;
 pub mod state;
 pub mod tensor_map;
 pub mod tokenizer;
+pub mod tokenizer_vn;
 pub mod train;
 
 pub use gguf::Gguf;
