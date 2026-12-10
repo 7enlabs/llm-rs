@@ -36,6 +36,11 @@ the work box, not on a shared runner; paste its output and say which machine.
 When a change is measured and does not pay, say so and remove it. A reverted experiment that was
 measured is worth more than a feature that was not.
 
+## Conduct
+
+Participation is covered by `CODE_OF_CONDUCT.md`. It also covers the measurement rule above: a number
+presented as measured when it was not is a conduct matter, not only a review comment.
+
 ## Merging
 
 Merge only when every check on the branch head is green. Squash merge, title in the imperative
