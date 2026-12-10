@@ -333,7 +333,7 @@ fn lora_trains_the_adapters_and_leaves_the_base_alone() {
     // a loss per epoch, all finite
     let losses: Vec<f32> = out
         .lines()
-        .filter_map(|l| l.strip_prefix("lora loss: "))
+        .filter_map(|l| l.strip_prefix("lora loss before the step: "))
         .filter_map(|v| v.trim().parse().ok())
         .collect();
     assert_eq!(
@@ -468,7 +468,7 @@ fn load_starts_from_the_saved_adapter_not_from_scratch() {
     );
     let first_loss = |out: &str| -> Option<f32> {
         out.lines()
-            .find_map(|l| l.strip_prefix("lora loss: "))
+            .find_map(|l| l.strip_prefix("lora loss before the step: "))
             .and_then(|v| v.trim().parse().ok())
     };
     let fresh_start = first_loss(&out1).expect("no loss in the first run");
@@ -556,7 +556,7 @@ fn eval_with_lora_is_refused_rather_than_skipped() {
     );
     // and it must refuse before training, not after burning the epochs
     assert!(
-        !out.contains("lora loss:"),
+        !out.contains("lora loss"),
         "it trained before refusing:\n{out}"
     );
 }
@@ -909,7 +909,7 @@ fn the_lora_run_is_reproducible_so_its_seed_is_observable() {
 
     let series = |out: &str| -> Vec<String> {
         out.lines()
-            .filter(|l| l.starts_with("lora loss:"))
+            .filter(|l| l.starts_with("lora loss"))
             .map(|l| l.to_string())
             .collect()
     };
@@ -928,9 +928,9 @@ fn the_lora_run_is_reproducible_so_its_seed_is_observable() {
     assert_eq!(
         sa,
         vec![
-            "lora loss: 5.5140",
-            "lora loss: 5.5138",
-            "lora loss: 5.5032"
+            "lora loss before the step: 5.5140",
+            "lora loss before the step: 5.5138",
+            "lora loss before the step: 5.5032"
         ],
         "the loss series moved, so the step order or the data window changed (a changed adapter seed does not show here):\n{a}"
     );
