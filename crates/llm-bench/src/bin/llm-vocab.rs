@@ -15,7 +15,7 @@ use std::io::Read;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-vocab --model FILE [--corpus FILE | --text STRING]";
+const USAGE: &str = "llm-vocab --model FILE [--corpus FILE]... [--text STRING]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-vocab: {msg}");
@@ -35,7 +35,7 @@ fn read_text(path: &str) -> String {
     s
 }
 
-fn coverage(t: &Tokenizer, text: &str) {
+fn coverage(t: &Tokenizer, text: &str) -> usize {
     let ids = t.encode(text);
     let mut seen = vec![false; t.vocab_size()];
     for id in &ids {
@@ -66,6 +66,7 @@ fn coverage(t: &Tokenizer, text: &str) {
         dead.len(),
         &dead[..dead.len().min(10)]
     );
+    ids.len()
 }
 
 fn text_cost(t: &Tokenizer, text: &str) {
@@ -86,30 +87,41 @@ fn text_cost(t: &Tokenizer, text: &str) {
 
 fn main() {
     if usage::asked() {
-        usage::print("llm-vocab", USAGE, "counts which vocabulary entries a corpus uses, and what Vietnamese costs before and after folding");
+        usage::print("llm-vocab", USAGE, "counts which vocabulary entries each corpus uses, the token share per corpus, and what Vietnamese costs before and after folding");
         return;
     }
     let mut model = None;
-    let mut corpus = None;
+    let mut corpora: Vec<String> = Vec::new();
     let mut text = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" | "-m" => model = args.next(),
-            "--corpus" | "-c" => corpus = args.next(),
+            "--corpus" | "-c" => corpora.extend(args.next()),
             "--text" => text = args.next(),
             other => die(&format!("unknown argument {other}\nusage: {USAGE}")),
         }
     }
     let model = model.unwrap_or_else(|| die(&format!("missing --model\nusage: {USAGE}")));
-    if corpus.is_none() && text.is_none() {
+    if corpora.is_empty() && text.is_none() {
         die(&format!("give --corpus or --text\nusage: {USAGE}"));
     }
     let g = Gguf::open(&model).unwrap_or_else(|e| die(&format!("open {model}: {e}")));
     let t =
         Tokenizer::from_gguf(&g).unwrap_or_else(|| die(&format!("{model} carries no vocabulary")));
-    if let Some(path) = corpus {
-        coverage(&t, &read_text(&path));
+    let mut total = 0usize;
+    let mut per: Vec<(String, usize)> = Vec::new();
+    for path in &corpora {
+        println!("--- {path}");
+        let n = coverage(&t, &read_text(path));
+        total += n;
+        per.push((path.clone(), n));
+    }
+    if per.len() > 1 {
+        println!("--- share of {} tokens", total);
+        for (path, n) in &per {
+            println!("{path}: {:.1}%", 100.0 * *n as f64 / total as f64);
+        }
     }
     if let Some(s) = text {
         text_cost(&t, &s);
