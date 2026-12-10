@@ -62,8 +62,35 @@ jobs:
           fi
           echo "tag $GITHUB_REF_NAME is on main and CI passed on $GITHUB_SHA"
 
-  build:
+  # One job creates the release, once. Five build jobs each running `gh release view || gh release create`
+  # raced: two of them both saw "does not exist", one created it, and the other died on
+  # `Release.tag_name already exists`. The notes belong to the release, not to a platform, so they are
+  # written here and the build jobs only upload.
+  prepare:
     needs: guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the release exists, with notes from the changelog
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.md"
+          python3 scripts/release_notes.py "$GITHUB_REF_NAME" > "$notes"
+          if [ ! -s "$notes" ]; then
+            echo "no changelog section for $GITHUB_REF_NAME; refusing to publish an empty description" >&2
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
+          fi
+
+  build:
+    needs: [guard, prepare]
     strategy:
       fail-fast: false
       matrix:
@@ -206,21 +233,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The notes come from CHANGELOG.md, never from a string in this file. The old version hard-coded one, and
-          # because `gh release create` only runs while the release does not exist, it froze on the first release
-          # and then described every later one wrongly: four releases all say "aarch64 is not built yet" while
-          # shipping two aarch64 archives. A notes string in a workflow cannot describe a release it has not seen.
-          notes="$RUNNER_TEMP/notes.md"
-          python3 scripts/release_notes.py "$GITHUB_REF_NAME" > "$notes"
-          if [ ! -s "$notes" ]; then
-            echo "no changelog section for $GITHUB_REF_NAME; refusing to publish an empty description" >&2
-            exit 1
-          fi
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
-          else
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
-          fi
+          # The release and its notes are created once by the prepare job; a platform only adds its own archive.
           gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
 
   checksums:
