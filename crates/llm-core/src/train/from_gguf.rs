@@ -79,6 +79,15 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
     let d = u(&g, &p("embedding_length"))?;
     let n_layer_file = u(&g, &p("block_count"))?;
     let n_layer = max_layers.map_or(n_layer_file, |m| m.min(n_layer_file));
+    // A truncated stack is not the model in the file: the last kept block feeds `lm_head` directly, while it
+    // was trained to feed the next block. Losses from it look like a broken model, which is exactly how a
+    // truncated run was mistaken for a defect. Say so on stderr rather than shipping a number nobody can use.
+    if n_layer < n_layer_file {
+        eprintln!(
+            "warning: training on {n_layer} of {n_layer_file} blocks. This is not the model in the file, \
+             and its loss is not comparable to the full model's."
+        );
+    }
     let n_head = u_or(&g, &p("attention.head_count"), 1);
     let n_head_kv = u_or(&g, &p("attention.head_count_kv"), n_head);
     // `AttnBlock` in the training stack is multi-head: one K and one V head per query head. A grouped-query file
