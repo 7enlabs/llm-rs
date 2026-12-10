@@ -278,11 +278,13 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
     // tensor list, in the order the engine reads them
     let d = m.d;
     let vocab = m.vocab;
-    let mut named: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    // Borrowed, not cloned: the model already holds these values, and a clone of `embed` and `head` alone is
+    // 1.2 GB. That copy is what made a 28-layer save die with SIGKILL on an 8 GB box.
+    let mut named: Vec<(String, Vec<u64>, &[f32])> = Vec::new();
     named.push((
         "token_embd.weight".into(),
         vec![d as u64, vocab as u64],
-        m.embed.clone(),
+        m.embed.as_slice(),
     ));
     // 1-D, not `(d, 1)`: the reader sends a rank-2 tensor to the matrix map and only a rank-1 tensor to the vector
     // map the norms are read from. Writing `(d, 1)` produced a file that opened and then failed with
@@ -290,17 +292,21 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
     named.push((
         "output_norm.weight".into(),
         vec![d as u64],
-        m.norm_f.clone(),
+        m.norm_f.as_slice(),
     ));
     named.push((
         "output.weight".into(),
         vec![d as u64, vocab as u64],
-        m.head.clone(),
+        m.head.as_slice(),
     ));
     for (il, layer) in m.layers.iter().enumerate() {
         let b = |s: &str| format!("blk.{il}.{s}");
-        named.push((b("attn_norm.weight"), vec![d as u64], layer.norm1.clone()));
-        named.push((b("ffn_norm.weight"), vec![d as u64], layer.norm2.clone()));
+        named.push((
+            b("attn_norm.weight"),
+            vec![d as u64],
+            layer.norm1.as_slice(),
+        ));
+        named.push((b("ffn_norm.weight"), vec![d as u64], layer.norm2.as_slice()));
         // The row counts come from the tensors, not from `d`: Qwen3-0.6B has 2048 q rows and 2048 output columns
         // where `d` is 1024. Writing `d x d` here produced a file whose own loader rejected it with
         // "need 1048576 values, the slice has 2097152".
@@ -309,28 +315,28 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
         named.push((
             b("attn_q.weight"),
             vec![d as u64, qw as u64],
-            layer.attn.wq.clone(),
+            layer.attn.wq.as_slice(),
         ));
         if let Some(n) = &layer.attn.q_norm {
-            named.push((b("attn_q_norm.weight"), vec![n.len() as u64], n.clone()));
+            named.push((b("attn_q_norm.weight"), vec![n.len() as u64], n.as_slice()));
         }
         named.push((
             b("attn_k.weight"),
             vec![d as u64, kvw as u64],
-            layer.attn.wk.clone(),
+            layer.attn.wk.as_slice(),
         ));
         if let Some(n) = &layer.attn.k_norm {
-            named.push((b("attn_k_norm.weight"), vec![n.len() as u64], n.clone()));
+            named.push((b("attn_k_norm.weight"), vec![n.len() as u64], n.as_slice()));
         }
         named.push((
             b("attn_v.weight"),
             vec![d as u64, kvw as u64],
-            layer.attn.wv.clone(),
+            layer.attn.wv.as_slice(),
         ));
         named.push((
             b("attn_output.weight"),
             vec![d as u64, qw as u64],
-            layer.attn.wo.clone(),
+            layer.attn.wo.as_slice(),
         ));
         // the training layer holds one expert, which is the dense FFN
         let e = &layer.experts[0];
@@ -338,13 +344,17 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
         named.push((
             b("ffn_gate.weight"),
             vec![d as u64, hid as u64],
-            e.gate.clone(),
+            e.gate.as_slice(),
         ));
-        named.push((b("ffn_up.weight"), vec![d as u64, hid as u64], e.up.clone()));
+        named.push((
+            b("ffn_up.weight"),
+            vec![d as u64, hid as u64],
+            e.up.as_slice(),
+        ));
         named.push((
             b("ffn_down.weight"),
             vec![hid as u64, d as u64],
-            e.down.clone(),
+            e.down.as_slice(),
         ));
     }
 
@@ -363,14 +373,7 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
     let written: Vec<Out> = named
         .iter()
         .enumerate()
-        .map(|(i, (name, dims, data))| {
-            (
-                name.clone(),
-                dims.clone(),
-                data.as_slice(),
-                quantised[i].as_deref(),
-            )
-        })
+        .map(|(i, (name, dims, data))| (name.clone(), dims.clone(), *data, quantised[i].as_deref()))
         .collect();
     let tensors: Vec<crate::gguf_write::Tensor> = written
         .iter()
