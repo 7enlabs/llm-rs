@@ -84,13 +84,43 @@ pub fn run<L: LayerLike>(
 where
     L::Grads: GradsLike,
 {
+    run_with(model, batches, cfg, None).0
+}
+
+/// The same loop, carrying the optimiser in and out so a checkpoint can resume a run.
+///
+/// AdamW's moments are part of the state: resuming without them restarts the bias correction and the
+/// second-moment estimate, which changes the next hundred steps rather than the next one.
+pub fn run_with<L: LayerLike>(
+    model: &mut Model<L>,
+    batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)],
+    cfg: &TrainConfig,
+    carried: Option<AdamW>,
+) -> (RunReport, Option<AdamW>)
+where
+    L::Grads: GradsLike,
+{
+    let total = (cfg.epochs as usize) * batches.len();
+    run_horizon(model, batches, cfg, carried, total)
+}
+
+/// The loop with an explicit schedule horizon, for a run that is a phase of a longer one.
+pub fn run_horizon<L: LayerLike>(
+    model: &mut Model<L>,
+    batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)],
+    cfg: &TrainConfig,
+    carried: Option<AdamW>,
+    total_steps: usize,
+) -> (RunReport, Option<AdamW>)
+where
+    L::Grads: GradsLike,
+{
     // Allocated on the first step, not here: AdamW keeps two f32 arrays of `n_params`, which is 6 GB for a
     // 751 M parameter model. A run with no steps (--epochs 0, used to convert or inspect a model) must not pay
     // that, and on an 8 GB box it cannot.
     let n_params = model.n_params();
-    let mut adam: Option<AdamW> = None;
+    let mut adam: Option<AdamW> = carried;
 
-    let total_steps = (cfg.epochs as usize) * batches.len();
     let mut loss = Vec::with_capacity(total_steps);
     let mut grad_norm = Vec::with_capacity(total_steps);
     let mut steps = 0usize;
@@ -119,13 +149,18 @@ where
                 }
             }
 
-            let step = steps as u32;
             let opt = adam.get_or_insert_with(|| {
                 let mut a = AdamW::new(n_params, cfg.lr);
                 a.wd = cfg.weight_decay;
                 a
             });
-            opt.lr = lr_at(step, cfg.warmup, total_steps as u32, cfg.lr, cfg.lr_floor);
+            opt.lr = lr_at(
+                opt.step_count,
+                cfg.warmup,
+                total_steps as u32,
+                cfg.lr,
+                cfg.lr_floor,
+            );
             let mut params = model.flatten();
             opt.step(&mut params, &flat);
             model.unflatten(&params);
@@ -136,11 +171,12 @@ where
         }
     }
 
-    RunReport {
+    let report = RunReport {
         loss,
         grad_norm,
         steps,
-    }
+    };
+    (report, adam)
 }
 
 #[cfg(test)]

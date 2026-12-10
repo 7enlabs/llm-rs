@@ -595,6 +595,7 @@ pub use lora_freeze::{
     step_from_block as lora_step_from_block, step_from_layer as lora_step_from_layer,
     step_lora_grads, Adapter, LoraConfig, Target,
 };
+pub mod ckpt;
 mod runner;
 pub mod scratch;
 pub use from_gguf::{
