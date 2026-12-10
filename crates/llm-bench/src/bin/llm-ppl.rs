@@ -20,6 +20,9 @@ fn die(msg: &str) -> ! {
 }
 
 fn main() {
+    if usage::version("llm-ppl") {
+        return;
+    }
     if usage::asked() {
         usage::print(
             "llm-ppl",
@@ -30,7 +33,7 @@ fn main() {
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-ppl <model.gguf> [--layers n] [--text file] [--tokens n]");
+        usage::missing("llm-ppl <model.gguf> [--layers n] [--text file] [--tokens n]");
     }
     let path = &argv[1];
 

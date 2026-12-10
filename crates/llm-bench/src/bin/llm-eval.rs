@@ -178,6 +178,9 @@ fn print_report(results: &[CaseResult]) -> bool {
 }
 
 fn main() {
+    if usage::version("llm-eval") {
+        return;
+    }
     if usage::asked() {
         usage::print(
             "llm-eval",
