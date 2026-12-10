@@ -596,6 +596,7 @@ pub use lora_freeze::{
     step_lora_grads, Adapter, LoraConfig, Target,
 };
 mod runner;
+pub mod scratch;
 pub use from_gguf::{
     load as load_for_training, save as save_for_training, save_with as save_for_training_with,
     Quant,
