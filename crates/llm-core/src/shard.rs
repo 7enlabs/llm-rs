@@ -152,8 +152,10 @@ impl Shard {
 mod tests {
     use super::*;
 
+    /// A scratch path under the build directory. Compile-time, so the environment is not read here:
+    /// `scripts/check-hotpath.sh` allows that only in `config.rs`.
     fn tmp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("llmrs-shard-{}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shard-tests");
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }
