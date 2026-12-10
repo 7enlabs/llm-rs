@@ -4,7 +4,17 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
-## Unreleased
+## 0.1.5 - 2026-12-10
+
+### Release pipeline
+- Releases carry `SHA256SUMS`, and each archive is attested, so a download can be checked against the
+  commit and workflow that produced it: `gh attestation verify <archive> -R 7enlabs/llm-rs`.
+- A tag is checked before anything is built: it has to point at a commit on `main` whose CI passed.
+- The notes on a release page are read from this file, so the page and the archives describe the same
+  thing; a version with no section fails the job instead of publishing an empty page.
+- The archives carry `llm-gen`, `llm-ppl`, `llm-eval`, `kinds`, `README.md`, `ENGINE-NOTES.md`,
+  `CHANGELOG.md` and `LICENSE`. Before this version they carried `llm-gen` and `kinds` only, and no
+  `LICENSE`, because the file was absent from the commits those tags point at.
 
 ### Gemma 1
 - `gemma` files run on the same path as `gemma2`: the second adds two normalisations per layer, two
