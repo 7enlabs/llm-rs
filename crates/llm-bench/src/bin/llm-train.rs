@@ -92,6 +92,42 @@ fn read_shard(path: &str, limit: usize) -> Vec<usize> {
     ids[..got].iter().map(|v| *v as usize).collect()
 }
 
+/// Perplexity of the model on a token sequence, cut into windows of `window` tokens.
+///
+/// Exp of the mean per-window loss, so it is comparable across runs that use the same window length and
+/// means nothing against a different one. `None` when the sequence is too short to hold a single window.
+fn eval_ppl(
+    model: &llm_core::train::Model<llm_core::train::Layer>,
+    ids: &[usize],
+    window: usize,
+) -> Option<f64> {
+    if ids.len() <= window {
+        return None;
+    }
+    let mut total = 0.0f64;
+    let mut n = 0usize;
+    let mut at = 0usize;
+    while at + window < ids.len() {
+        let input = &ids[at..at + window];
+        let target = &ids[at + 1..at + window + 1];
+        let mask = vec![true; window];
+        let cache = model.forward(input);
+        let (loss, _) = llm_core::train::masked_loss(&cache.logits, target, &mask);
+        total += loss as f64;
+        n += 1;
+        at += window;
+    }
+    (n > 0).then(|| (total / n as f64).exp())
+}
+
+/// The held-out ids, read once so `run_dense` stays short enough for the linter.
+fn read_eval(parsed: &Args) -> Option<Vec<usize>> {
+    parsed
+        .eval_shard
+        .as_deref()
+        .map(|path| read_shard(path, parsed.eval_limit))
+}
+
 /// The dense path: load, train, optionally LoRA, optionally save, optionally evaluate.
 ///
 /// Split out of `main` so the dispatcher stays readable: `main` chooses dense or latent attention and nothing more.
@@ -113,6 +149,7 @@ fn run_dense(parsed: &Args, path: &str) {
         Err(e) => die(&format!("load {path}: {e}")),
     };
 
+    let eval_ids = read_eval(parsed);
     let seq: Vec<usize> = match (shard, tokens) {
         (Some(path), _) => read_shard(path, limit),
         (None, Some(t)) if t.len() >= 2 => t.clone(),
@@ -157,6 +194,7 @@ fn run_dense(parsed: &Args, path: &str) {
                 save,
                 load,
                 seed,
+                eval: eval_ids.as_deref(),
             },
             (base_fingerprint, base_params),
         );
@@ -252,6 +290,8 @@ struct LoraRun<'a> {
     save: Option<&'a str>,
     load: Option<&'a str>,
     seed: u64,
+    /// ids the run never trains on, for the perplexity before and after.
+    eval: Option<&'a [usize]>,
 }
 
 /// The `--lora` path: attach MLP adapters, train only them, and refuse to report success if a base weight moved.
@@ -435,6 +475,7 @@ fn run_lora(
         save,
         load,
         seed,
+        eval,
     } = args;
     let lora = rank;
     let _ = lora;
@@ -493,6 +534,12 @@ fn run_lora(
         .collect();
     println!("lora: rank={rank} adapters={n} target=mlp");
 
+    if let Some(ids) = eval {
+        match eval_ppl(model, ids, 32) {
+            Some(p) => println!("eval before training: perplexity {p:.3}"),
+            None => println!("eval: too short for a window"),
+        }
+    }
     let mut norms = Vec::new();
     let mut steps = 0usize;
     for _ in 0..cfg.epochs {
@@ -569,6 +616,11 @@ fn run_lora(
                         u.name = format!("blk.{li}.exp{ei}.{tag}");
                         updates.push(u);
                     }
+                }
+            }
+            if let Some(ids) = eval {
+                if let Some(p) = eval_ppl(model, ids, 32) {
+                    println!("eval after training: perplexity {p:.3}");
                 }
             }
             let lora = llm_core::lora::Lora { updates };
@@ -654,9 +706,27 @@ struct Args {
     shard: Option<String>,
     /// How many ids of the shard to use, from the start.
     limit: usize,
+    /// A shard the run never trains on. Perplexity on it is the only number here that says whether the
+    /// adapter generalises instead of memorising the training text.
+    eval_shard: Option<String>,
+    /// How many ids of the eval shard to use.
+    eval_limit: usize,
     /// Seed for the adapter's initial weights. Two runs with the same seed get the same start, which is
     /// what makes a repeat a repeat instead of a second sample from the same start.
     seed: u64,
+}
+
+/// Refuse a `--save` name that does not match what the run writes.
+///
+/// The two are not interchangeable: one is an f32 gguf, the other an adapter blob. Checking at parse
+/// time catches the mistake before a run spends minutes training into a file nobody can load.
+fn check_save_name(save: &str, lora: bool) {
+    if save.ends_with(".gguf") && lora {
+        die("--lora writes an adapter, not a gguf; give --save a name without .gguf");
+    }
+    if !save.ends_with(".gguf") && !lora {
+        die("--save without --lora writes a gguf model; name it *.gguf");
+    }
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -678,6 +748,8 @@ fn parse_args(argv: &[String]) -> Args {
         merge: None,
         shard: None,
         limit: 400,
+        eval_shard: None,
+        eval_limit: 200,
         seed: 7,
     };
     let mut i = 2;
@@ -713,6 +785,20 @@ fn parse_args(argv: &[String]) -> Args {
                     die("--shard needs a path, e.g. --shard corpus.bin");
                 }
             }
+            "--eval-shard" => {
+                i += 1;
+                a.eval_shard = argv.get(i).cloned();
+                if a.eval_shard.is_none() {
+                    die("--eval-shard needs a path");
+                }
+            }
+            "--eval-limit" => {
+                i += 1;
+                a.eval_limit = argv
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| die("--eval-limit needs a number"));
+            }
             "--limit" => {
                 i += 1;
                 a.limit = argv
@@ -747,15 +833,7 @@ fn parse_args(argv: &[String]) -> Args {
                 let Some(save) = a.save.as_deref() else {
                     die("--save needs a path, e.g. --save adapter.bin or --save model.gguf");
                 };
-                // Which file lands here depends on whether --lora ran, and the two are not interchangeable: one is
-                // an f32 gguf, the other an LLARS/LoRA blob. Checking the extension at parse time catches the
-                // mistake before a run spends minutes training into a file nobody can load.
-                if save.ends_with(".gguf") && a.lora.is_some() {
-                    die("--lora writes an adapter, not a gguf; give --save a name without .gguf");
-                }
-                if !save.ends_with(".gguf") && a.lora.is_none() {
-                    die("--save without --lora writes a gguf model; name it *.gguf");
-                }
+                check_save_name(save, a.lora.is_some());
             }
             "--eval" => a.eval = true,
             "--mla" => a.mla = true,
