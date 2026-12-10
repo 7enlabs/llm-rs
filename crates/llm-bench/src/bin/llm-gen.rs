@@ -13,6 +13,9 @@ use llm_core::Gguf;
 mod usage;
 
 fn main() {
+    if usage::version("llm-gen") {
+        return;
+    }
     if usage::asked() {
         usage::print(
             "llm-gen",

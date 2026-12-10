@@ -23,3 +23,29 @@ pub fn print(name: &str, usage: &str, note: &str) {
     }
     let _ = writeln!(out, "  -h, --help  print this line and exit");
 }
+
+/// Whether the caller asked which version this is. `-V` and `--version` both count, anywhere in the
+/// arguments, and the answer is the version in the manifest the binary was built from. A release archive
+/// carries the version in its file name; before this existed there was no way to ask the binary inside it.
+#[allow(dead_code)] // this file is included per binary, and the probe binaries never ask for a version
+pub fn version(name: &str) -> bool {
+    if std::env::args()
+        .skip(1)
+        .any(|a| a == "-V" || a == "--version")
+    {
+        println!("{name} {}", env!("CARGO_PKG_VERSION"));
+        true
+    } else {
+        false
+    }
+}
+
+/// A missing argument is a usage error: print the line to stderr and exit 2.
+///
+/// `kinds` used to reach `expect` here and abort with rc=134, which is a crash, not an explanation;
+/// `llm-ppl` exited 1. One code for "you called it wrong" across the four shipped binaries.
+#[allow(dead_code)] // included per binary; a probe that takes no positional argument never needs it
+pub fn missing(usage: &str) -> ! {
+    eprintln!("usage: {usage}");
+    std::process::exit(2);
+}

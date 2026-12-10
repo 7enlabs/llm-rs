@@ -35,6 +35,9 @@ fn num(s: Option<String>, fallback: usize, what: &str) -> usize {
 }
 
 fn main() {
+    if usage::version("kinds") {
+        return;
+    }
     if usage::asked() {
         usage::print(
             "kinds",
@@ -44,7 +47,9 @@ fn main() {
         return;
     }
     let mut args = std::env::args().skip(1);
-    let path = args.next().expect("usage: kinds <model.gguf> [repeats]");
+    let path = args
+        .next()
+        .unwrap_or_else(|| usage::missing("kinds <model.gguf> [repeats]"));
     let repeats: usize = num(args.next(), 16, "repeats");
     let repack = llm_core::config::get().repack;
 

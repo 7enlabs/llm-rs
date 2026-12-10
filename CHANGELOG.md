@@ -4,6 +4,15 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
+## Unreleased
+
+### Command line
+- `llm-gen`, `llm-ppl`, `llm-eval` and `kinds` answer `--version` with the version in the manifest they
+  were built from. Until now the only place a version appeared was the archive's file name, so a binary
+  could not be asked which release it was.
+- A missing argument exits 2 with a usage line on stderr in all four. `kinds` used to abort (rc=134) and
+  `llm-ppl` exited 1.
+
 ## 0.1.5 - 2026-12-10
 
 ### Release pipeline
