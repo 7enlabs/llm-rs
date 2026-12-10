@@ -73,6 +73,25 @@ fn main() {
     run_dense(&parsed, path);
 }
 
+/// The first `limit` ids of a shard, as the training sequence.
+///
+/// Reading it here rather than inside `run_dense` keeps that function under the length the linter allows,
+/// and keeps the refusal messages about a shard in one place.
+fn read_shard(path: &str, limit: usize) -> Vec<usize> {
+    let mut sh = llm_core::shard::Shard::open(std::path::Path::new(path))
+        .unwrap_or_else(|e| die(&format!("open {path}: {e}")));
+    let n = sh.len().min(limit as u64) as usize;
+    if n < 2 {
+        die(&format!("{path}: {n} ids is too few to train on"));
+    }
+    let mut ids = vec![0u32; n];
+    let got = sh
+        .read(0, &mut ids)
+        .unwrap_or_else(|e| die(&format!("read {path}: {e}")));
+    println!("shard: {path}, {got} ids of {}", sh.len());
+    ids[..got].iter().map(|v| *v as usize).collect()
+}
+
 /// The dense path: load, train, optionally LoRA, optionally save, optionally evaluate.
 ///
 /// Split out of `main` so the dispatcher stays readable: `main` chooses dense or latent attention and nothing more.
@@ -87,13 +106,16 @@ fn run_dense(parsed: &Args, path: &str) {
     let quant_q4k = parsed.quant_q4k;
     let merge = parsed.merge.as_deref();
     let seed = parsed.seed;
+    let shard = parsed.shard.as_deref();
+    let limit = parsed.limit;
     let mut model = match load_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load {path}: {e}")),
     };
 
-    let seq: Vec<usize> = match tokens {
-        Some(t) if t.len() >= 2 => t.clone(),
+    let seq: Vec<usize> = match (shard, tokens) {
+        (Some(path), _) => read_shard(path, limit),
+        (None, Some(t)) if t.len() >= 2 => t.clone(),
         _ => (1..=8).collect(),
     };
     let input = seq[..seq.len() - 1].to_vec();
@@ -476,7 +498,7 @@ fn run_lora(
     for _ in 0..cfg.epochs {
         let cache = model.forward(input);
         let (loss, dlogits) = llm_core::train::masked_loss(&cache.logits, target, mask);
-        println!("lora loss: {loss:.4}");
+        println!("lora loss before the step: {loss:.4}");
         let grads = model.backward(&cache, &dlogits);
         for (li, g) in grads.d_layers.iter().enumerate() {
             let l = &mut model.layers[li];
@@ -627,6 +649,11 @@ struct Args {
     /// Write the saved tensors as Q4_K instead of f32, so the file is about a quarter the size.
     quant_q4k: bool,
     merge: Option<String>,
+    /// Train on the ids of this shard instead of the default sequence. The corpus decides what the adapter
+    /// learns; a fixed eight-token sequence decides almost nothing.
+    shard: Option<String>,
+    /// How many ids of the shard to use, from the start.
+    limit: usize,
     /// Seed for the adapter's initial weights. Two runs with the same seed get the same start, which is
     /// what makes a repeat a repeat instead of a second sample from the same start.
     seed: u64,
@@ -649,6 +676,8 @@ fn parse_args(argv: &[String]) -> Args {
         mla: false,
         quant_q4k: false,
         merge: None,
+        shard: None,
+        limit: 400,
         seed: 7,
     };
     let mut i = 2;
@@ -676,6 +705,20 @@ fn parse_args(argv: &[String]) -> Args {
                         .filter_map(|t| t.trim().parse::<usize>().ok())
                         .collect()
                 });
+            }
+            "--shard" => {
+                i += 1;
+                a.shard = argv.get(i).cloned();
+                if a.shard.is_none() {
+                    die("--shard needs a path, e.g. --shard corpus.bin");
+                }
+            }
+            "--limit" => {
+                i += 1;
+                a.limit = argv
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| die("--limit needs a number"));
             }
             "--seed" => {
                 i += 1;
