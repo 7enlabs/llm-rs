@@ -5,13 +5,15 @@
 
 use llm_core::shard::Shard;
 use llm_core::train::scratch::{model, ScratchCfg};
-use llm_core::train::{run, TrainConfig};
+use llm_core::train::Layer;
+use llm_core::train::Model;
+use llm_core::train::{masked_loss, run, TrainConfig};
 use std::path::Path;
 
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-scratch --shard FILE --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3]";
+const USAGE: &str = "llm-scratch --shard FILE [--eval FILE]... --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-scratch: {msg}");
@@ -42,6 +44,27 @@ fn windows(s: &mut Shard, window: usize) -> Vec<(Vec<usize>, Vec<usize>, Vec<boo
     out
 }
 
+/// Perplexity over windows: exp of the mean loss, so it is comparable across shards of equal window
+/// length and means nothing across different ones.
+fn ppl(m: &Model<Layer>, batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)]) -> Option<f64> {
+    let mut total = 0.0f64;
+    let mut n = 0usize;
+    for (tokens, targets, mask) in batches {
+        if tokens.is_empty() {
+            continue;
+        }
+        let cache = m.forward(tokens);
+        let (l, _) = masked_loss(&cache.logits, targets, mask);
+        total += l as f64;
+        n += 1;
+    }
+    if n == 0 {
+        None
+    } else {
+        Some((total / n as f64).exp())
+    }
+}
+
 fn main() {
     if usage::asked() {
         usage::print(
@@ -52,6 +75,7 @@ fn main() {
         return;
     }
     let mut shard = None;
+    let mut evals: Vec<String> = Vec::new();
     let mut cfg = ScratchCfg {
         vocab: 0,
         d: 64,
@@ -73,6 +97,7 @@ fn main() {
         };
         match a.as_str() {
             "--shard" => shard = args.next(),
+            "--eval" => evals.extend(args.next()),
             "--vocab" => cfg.vocab = num("--vocab") as usize,
             "--d" => cfg.d = num("--d") as usize,
             "--layers" => cfg.n_layers = num("--layers") as usize,
@@ -145,4 +170,20 @@ fn main() {
             .map(|v| (v * 1000.0).round() / 1000.0)
             .collect::<Vec<_>>()
     );
+    for path in &evals {
+        let mut e =
+            Shard::open(Path::new(path)).unwrap_or_else(|err| die(&format!("{path}: {err}")));
+        if e.vocab_size() as usize != cfg.vocab {
+            die(&format!(
+                "{path}: vocabulary {} does not match {}",
+                e.vocab_size(),
+                cfg.vocab
+            ));
+        }
+        let w = windows(&mut e, window);
+        match ppl(&m, &w) {
+            Some(v) => println!("eval {path}: perplexity {v:.3} over {} windows", w.len()),
+            None => println!("eval {path}: no complete window"),
+        }
+    }
 }
