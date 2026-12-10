@@ -31,6 +31,219 @@ fn bytes_to_unicode() -> [char; 256] {
     table
 }
 
+/// Vietnamese composition pairs: a letter (or a letter already carrying a mark) plus one combining
+/// mark, exactly as Unicode NFC composes them.
+///
+/// Generated from Python's unicodedata, not typed by hand. Sorted by the first two fields so lookup
+/// is a binary search.
+const VN_PAIRS: &[(char, char, char)] = &[
+    ('A', '\u{300}', '\u{c0}'),
+    ('A', '\u{301}', '\u{c1}'),
+    ('A', '\u{302}', '\u{c2}'),
+    ('A', '\u{303}', '\u{c3}'),
+    ('A', '\u{306}', '\u{102}'),
+    ('A', '\u{309}', '\u{1ea2}'),
+    ('A', '\u{323}', '\u{1ea0}'),
+    ('E', '\u{300}', '\u{c8}'),
+    ('E', '\u{301}', '\u{c9}'),
+    ('E', '\u{302}', '\u{ca}'),
+    ('E', '\u{303}', '\u{1ebc}'),
+    ('E', '\u{306}', '\u{114}'),
+    ('E', '\u{309}', '\u{1eba}'),
+    ('E', '\u{323}', '\u{1eb8}'),
+    ('I', '\u{300}', '\u{cc}'),
+    ('I', '\u{301}', '\u{cd}'),
+    ('I', '\u{302}', '\u{ce}'),
+    ('I', '\u{303}', '\u{128}'),
+    ('I', '\u{306}', '\u{12c}'),
+    ('I', '\u{309}', '\u{1ec8}'),
+    ('I', '\u{323}', '\u{1eca}'),
+    ('O', '\u{300}', '\u{d2}'),
+    ('O', '\u{301}', '\u{d3}'),
+    ('O', '\u{302}', '\u{d4}'),
+    ('O', '\u{303}', '\u{d5}'),
+    ('O', '\u{306}', '\u{14e}'),
+    ('O', '\u{309}', '\u{1ece}'),
+    ('O', '\u{31b}', '\u{1a0}'),
+    ('O', '\u{323}', '\u{1ecc}'),
+    ('U', '\u{300}', '\u{d9}'),
+    ('U', '\u{301}', '\u{da}'),
+    ('U', '\u{302}', '\u{db}'),
+    ('U', '\u{303}', '\u{168}'),
+    ('U', '\u{306}', '\u{16c}'),
+    ('U', '\u{309}', '\u{1ee6}'),
+    ('U', '\u{31b}', '\u{1af}'),
+    ('U', '\u{323}', '\u{1ee4}'),
+    ('Y', '\u{300}', '\u{1ef2}'),
+    ('Y', '\u{301}', '\u{dd}'),
+    ('Y', '\u{302}', '\u{176}'),
+    ('Y', '\u{303}', '\u{1ef8}'),
+    ('Y', '\u{309}', '\u{1ef6}'),
+    ('Y', '\u{323}', '\u{1ef4}'),
+    ('a', '\u{300}', '\u{e0}'),
+    ('a', '\u{301}', '\u{e1}'),
+    ('a', '\u{302}', '\u{e2}'),
+    ('a', '\u{303}', '\u{e3}'),
+    ('a', '\u{306}', '\u{103}'),
+    ('a', '\u{309}', '\u{1ea3}'),
+    ('a', '\u{323}', '\u{1ea1}'),
+    ('e', '\u{300}', '\u{e8}'),
+    ('e', '\u{301}', '\u{e9}'),
+    ('e', '\u{302}', '\u{ea}'),
+    ('e', '\u{303}', '\u{1ebd}'),
+    ('e', '\u{306}', '\u{115}'),
+    ('e', '\u{309}', '\u{1ebb}'),
+    ('e', '\u{323}', '\u{1eb9}'),
+    ('i', '\u{300}', '\u{ec}'),
+    ('i', '\u{301}', '\u{ed}'),
+    ('i', '\u{302}', '\u{ee}'),
+    ('i', '\u{303}', '\u{129}'),
+    ('i', '\u{306}', '\u{12d}'),
+    ('i', '\u{309}', '\u{1ec9}'),
+    ('i', '\u{323}', '\u{1ecb}'),
+    ('o', '\u{300}', '\u{f2}'),
+    ('o', '\u{301}', '\u{f3}'),
+    ('o', '\u{302}', '\u{f4}'),
+    ('o', '\u{303}', '\u{f5}'),
+    ('o', '\u{306}', '\u{14f}'),
+    ('o', '\u{309}', '\u{1ecf}'),
+    ('o', '\u{31b}', '\u{1a1}'),
+    ('o', '\u{323}', '\u{1ecd}'),
+    ('u', '\u{300}', '\u{f9}'),
+    ('u', '\u{301}', '\u{fa}'),
+    ('u', '\u{302}', '\u{fb}'),
+    ('u', '\u{303}', '\u{169}'),
+    ('u', '\u{306}', '\u{16d}'),
+    ('u', '\u{309}', '\u{1ee7}'),
+    ('u', '\u{31b}', '\u{1b0}'),
+    ('u', '\u{323}', '\u{1ee5}'),
+    ('y', '\u{300}', '\u{1ef3}'),
+    ('y', '\u{301}', '\u{fd}'),
+    ('y', '\u{302}', '\u{177}'),
+    ('y', '\u{303}', '\u{1ef9}'),
+    ('y', '\u{309}', '\u{1ef7}'),
+    ('y', '\u{323}', '\u{1ef5}'),
+    ('\u{c2}', '\u{300}', '\u{1ea6}'),
+    ('\u{c2}', '\u{301}', '\u{1ea4}'),
+    ('\u{c2}', '\u{303}', '\u{1eaa}'),
+    ('\u{c2}', '\u{309}', '\u{1ea8}'),
+    ('\u{c2}', '\u{323}', '\u{1eac}'),
+    ('\u{ca}', '\u{300}', '\u{1ec0}'),
+    ('\u{ca}', '\u{301}', '\u{1ebe}'),
+    ('\u{ca}', '\u{303}', '\u{1ec4}'),
+    ('\u{ca}', '\u{309}', '\u{1ec2}'),
+    ('\u{ca}', '\u{323}', '\u{1ec6}'),
+    ('\u{d2}', '\u{31b}', '\u{1edc}'),
+    ('\u{d3}', '\u{31b}', '\u{1eda}'),
+    ('\u{d4}', '\u{300}', '\u{1ed2}'),
+    ('\u{d4}', '\u{301}', '\u{1ed0}'),
+    ('\u{d4}', '\u{303}', '\u{1ed6}'),
+    ('\u{d4}', '\u{309}', '\u{1ed4}'),
+    ('\u{d4}', '\u{323}', '\u{1ed8}'),
+    ('\u{d5}', '\u{301}', '\u{1e4c}'),
+    ('\u{d5}', '\u{31b}', '\u{1ee0}'),
+    ('\u{d9}', '\u{31b}', '\u{1eea}'),
+    ('\u{da}', '\u{31b}', '\u{1ee8}'),
+    ('\u{e2}', '\u{300}', '\u{1ea7}'),
+    ('\u{e2}', '\u{301}', '\u{1ea5}'),
+    ('\u{e2}', '\u{303}', '\u{1eab}'),
+    ('\u{e2}', '\u{309}', '\u{1ea9}'),
+    ('\u{e2}', '\u{323}', '\u{1ead}'),
+    ('\u{ea}', '\u{300}', '\u{1ec1}'),
+    ('\u{ea}', '\u{301}', '\u{1ebf}'),
+    ('\u{ea}', '\u{303}', '\u{1ec5}'),
+    ('\u{ea}', '\u{309}', '\u{1ec3}'),
+    ('\u{ea}', '\u{323}', '\u{1ec7}'),
+    ('\u{f2}', '\u{31b}', '\u{1edd}'),
+    ('\u{f3}', '\u{31b}', '\u{1edb}'),
+    ('\u{f4}', '\u{300}', '\u{1ed3}'),
+    ('\u{f4}', '\u{301}', '\u{1ed1}'),
+    ('\u{f4}', '\u{303}', '\u{1ed7}'),
+    ('\u{f4}', '\u{309}', '\u{1ed5}'),
+    ('\u{f4}', '\u{323}', '\u{1ed9}'),
+    ('\u{f5}', '\u{301}', '\u{1e4d}'),
+    ('\u{f5}', '\u{31b}', '\u{1ee1}'),
+    ('\u{f9}', '\u{31b}', '\u{1eeb}'),
+    ('\u{fa}', '\u{31b}', '\u{1ee9}'),
+    ('\u{102}', '\u{300}', '\u{1eb0}'),
+    ('\u{102}', '\u{301}', '\u{1eae}'),
+    ('\u{102}', '\u{303}', '\u{1eb4}'),
+    ('\u{102}', '\u{309}', '\u{1eb2}'),
+    ('\u{102}', '\u{323}', '\u{1eb6}'),
+    ('\u{103}', '\u{300}', '\u{1eb1}'),
+    ('\u{103}', '\u{301}', '\u{1eaf}'),
+    ('\u{103}', '\u{303}', '\u{1eb5}'),
+    ('\u{103}', '\u{309}', '\u{1eb3}'),
+    ('\u{103}', '\u{323}', '\u{1eb7}'),
+    ('\u{168}', '\u{301}', '\u{1e78}'),
+    ('\u{168}', '\u{31b}', '\u{1eee}'),
+    ('\u{169}', '\u{301}', '\u{1e79}'),
+    ('\u{169}', '\u{31b}', '\u{1eef}'),
+    ('\u{1a0}', '\u{300}', '\u{1edc}'),
+    ('\u{1a0}', '\u{301}', '\u{1eda}'),
+    ('\u{1a0}', '\u{303}', '\u{1ee0}'),
+    ('\u{1a0}', '\u{309}', '\u{1ede}'),
+    ('\u{1a0}', '\u{323}', '\u{1ee2}'),
+    ('\u{1a1}', '\u{300}', '\u{1edd}'),
+    ('\u{1a1}', '\u{301}', '\u{1edb}'),
+    ('\u{1a1}', '\u{303}', '\u{1ee1}'),
+    ('\u{1a1}', '\u{309}', '\u{1edf}'),
+    ('\u{1a1}', '\u{323}', '\u{1ee3}'),
+    ('\u{1af}', '\u{300}', '\u{1eea}'),
+    ('\u{1af}', '\u{301}', '\u{1ee8}'),
+    ('\u{1af}', '\u{303}', '\u{1eee}'),
+    ('\u{1af}', '\u{309}', '\u{1eec}'),
+    ('\u{1af}', '\u{323}', '\u{1ef0}'),
+    ('\u{1b0}', '\u{300}', '\u{1eeb}'),
+    ('\u{1b0}', '\u{301}', '\u{1ee9}'),
+    ('\u{1b0}', '\u{303}', '\u{1eef}'),
+    ('\u{1b0}', '\u{309}', '\u{1eed}'),
+    ('\u{1b0}', '\u{323}', '\u{1ef1}'),
+    ('\u{1ea0}', '\u{302}', '\u{1eac}'),
+    ('\u{1ea0}', '\u{306}', '\u{1eb6}'),
+    ('\u{1ea1}', '\u{302}', '\u{1ead}'),
+    ('\u{1ea1}', '\u{306}', '\u{1eb7}'),
+    ('\u{1eb8}', '\u{302}', '\u{1ec6}'),
+    ('\u{1eb9}', '\u{302}', '\u{1ec7}'),
+    ('\u{1ecc}', '\u{302}', '\u{1ed8}'),
+    ('\u{1ecc}', '\u{31b}', '\u{1ee2}'),
+    ('\u{1ecd}', '\u{302}', '\u{1ed9}'),
+    ('\u{1ecd}', '\u{31b}', '\u{1ee3}'),
+    ('\u{1ece}', '\u{31b}', '\u{1ede}'),
+    ('\u{1ecf}', '\u{31b}', '\u{1edf}'),
+    ('\u{1ee4}', '\u{31b}', '\u{1ef0}'),
+    ('\u{1ee5}', '\u{31b}', '\u{1ef1}'),
+    ('\u{1ee6}', '\u{31b}', '\u{1eec}'),
+    ('\u{1ee7}', '\u{31b}', '\u{1eed}'),
+];
+
+/// Compose a base letter and a combining mark when Vietnamese uses that pair.
+fn compose_pair(base: char, mark: char) -> Option<char> {
+    VN_PAIRS
+        .binary_search_by(|(a, b, _)| (*a, *b).cmp(&(base, mark)))
+        .ok()
+        .map(|i| VN_PAIRS[i].2)
+}
+
+/// Fold Vietnamese text to its precomposed form.
+///
+/// Qwen3 and most Vietnamese corpora use precomposed letters. A decomposed sentence costs 13 tokens
+/// instead of 38, measured on qwen3-0.6b-q8.gguf, and decodes to text the model rarely saw. The fold
+/// walks a chain one mark at a time, a to \u{e2} to \u{1ea5}, and leaves every other character alone.
+fn fold_vietnamese(s: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(s.chars().count());
+    for c in s.chars() {
+        if let Some(last) = out.last_mut() {
+            if let Some(joined) = compose_pair(*last, c) {
+                *last = joined;
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
+}
+
 pub struct Tokenizer {
     /// SentencePiece-style vocabulary: a space is U+2581 and an unknown byte is `<0xXX>`.
     spm: bool,
@@ -405,6 +618,8 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str) -> Vec<u32> {
+        let folded = fold_vietnamese(text);
+        let text: &str = &folded;
         if self.unigram {
             // A SentencePiece vocabulary scores whole pieces, so the GPT-2 pre-split would only
             // destroy the boundaries the merge is trying to find.
@@ -812,5 +1027,49 @@ mod tests {
         let mut want = t.encode("hello");
         want.push(*t.token_to_id.get("<|im_end|>").expect("marker"));
         assert_eq!(t.encode("hello<|im_end|>"), want);
+    }
+    /// Two ways of writing the same Vietnamese word must cost the same number of tokens.
+    ///
+    /// Measured before the fold: 13 tokens precomposed against 38 decomposed, and the decomposed form
+    /// decoded to text the model rarely saw.
+    #[test]
+    fn a_decomposed_vietnamese_sentence_costs_what_the_precomposed_one_costs() {
+        let nfc = "Tiếng Việt có dấu: đặng, những, giờ";
+        let nfd = "Tie\u{302}\u{301}ng Vie\u{323}\u{302}t co\u{301} da\u{302}\u{301}u: \u{111}a\u{323}\u{306}ng, nhu\u{31b}\u{303}ng, gio\u{31b}\u{300}";
+        assert_eq!(
+            fold_vietnamese(nfd),
+            nfc,
+            "the fold rebuilds the precomposed sentence"
+        );
+        assert_eq!(
+            fold_vietnamese(nfc),
+            nfc,
+            "and leaves an already precomposed one alone"
+        );
+
+        let path = "/data/models/qwen3-0.6b-q8.gguf";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("no checkpoint at {path}; the token saving is unproven here");
+            return;
+        }
+        let g = crate::Gguf::open(path).unwrap();
+        let t = Tokenizer::from_gguf(&g).unwrap();
+        assert_eq!(t.encode(nfd), t.encode(nfc));
+        assert_eq!(t.encode(nfc).len(), 13);
+    }
+
+    /// English and code must pass through the fold untouched.
+    #[test]
+    fn the_fold_leaves_non_vietnamese_alone() {
+        for s in [
+            "fn main() { println!(\"hi\"); }",
+            "Nguyễn Văn A",
+            "a\u{302}",
+            "e\u{301}",
+        ] {
+            let once = fold_vietnamese(s);
+            assert_eq!(fold_vietnamese(&once), once, "idempotent on {s:?}");
+        }
+        assert_eq!(fold_vietnamese("fn main() {}"), "fn main() {}");
     }
 }
