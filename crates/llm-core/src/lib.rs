@@ -41,6 +41,7 @@ pub mod quant;
 mod quant_q4k;
 pub mod safetensors;
 pub mod safetensors_shards;
+pub mod shard;
 pub mod speculative;
 pub mod stage;
 pub mod state;
