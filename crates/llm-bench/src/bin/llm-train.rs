@@ -86,6 +86,7 @@ fn run_dense(parsed: &Args, path: &str) {
     let load = parsed.load.as_deref();
     let quant_q4k = parsed.quant_q4k;
     let merge = parsed.merge.as_deref();
+    let seed = parsed.seed;
     let mut model = match load_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load {path}: {e}")),
@@ -133,6 +134,7 @@ fn run_dense(parsed: &Args, path: &str) {
                 mask: &mask,
                 save,
                 load,
+                seed,
             },
             (base_fingerprint, base_params),
         );
@@ -227,6 +229,7 @@ struct LoraRun<'a> {
     mask: &'a [bool],
     save: Option<&'a str>,
     load: Option<&'a str>,
+    seed: u64,
 }
 
 /// The `--lora` path: attach MLP adapters, train only them, and refuse to report success if a base weight moved.
@@ -409,6 +412,7 @@ fn run_lora(
         mask,
         save,
         load,
+        seed,
     } = args;
     let lora = rank;
     let _ = lora;
@@ -417,7 +421,7 @@ fn run_lora(
         lr: cfg.lr,
         clip: 1.0,
         target: Target::Mlp,
-        seed: 7,
+        seed: seed as u32,
         ..LoraConfig::default()
     };
     let n = match load {
@@ -623,6 +627,9 @@ struct Args {
     /// Write the saved tensors as Q4_K instead of f32, so the file is about a quarter the size.
     quant_q4k: bool,
     merge: Option<String>,
+    /// Seed for the adapter's initial weights. Two runs with the same seed get the same start, which is
+    /// what makes a repeat a repeat instead of a second sample from the same start.
+    seed: u64,
 }
 
 /// Flag parsing, kept out of `main` so the run itself stays readable.
@@ -642,6 +649,7 @@ fn parse_args(argv: &[String]) -> Args {
         mla: false,
         quant_q4k: false,
         merge: None,
+        seed: 7,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -668,6 +676,13 @@ fn parse_args(argv: &[String]) -> Args {
                         .filter_map(|t| t.trim().parse::<usize>().ok())
                         .collect()
                 });
+            }
+            "--seed" => {
+                i += 1;
+                a.seed = argv
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| die("--seed needs a number"));
             }
             "--lora" => {
                 i += 1;
