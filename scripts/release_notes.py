@@ -70,4 +70,10 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Windows defaults stdout to cp1252, and the changelog carries a SentencePiece marker (U+2581) in one
+    # line. Printing it raised UnicodeEncodeError and killed the Windows build of the first 0.1.5 run,
+    # after three other platforms had already uploaded. The bytes go into a file, so UTF-8 is the only
+    # encoding that makes sense here.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv))
