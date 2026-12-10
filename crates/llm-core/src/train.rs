@@ -604,6 +604,6 @@ pub use from_gguf::{
 };
 pub use from_gguf_mla::load_mla as load_mla_for_training;
 pub use merge::{merge_lora, merge_lora_mla};
-pub use runner::{run, RunReport, TrainConfig};
+pub use runner::{run, run_horizon, RunReport, TrainConfig};
 pub use stack::{Model, ModelCache, ModelGrads};
 pub use to_gguf_mla::{save_mla_for_training, save_mla_with_tokens};
