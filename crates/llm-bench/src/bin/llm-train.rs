@@ -113,7 +113,8 @@ fn run_dense(parsed: &Args, path: &str) {
         input.len()
     );
 
-    let before_params = model.flatten();
+    let base_fingerprint = model.fingerprint();
+    let base_params = model.n_params();
 
     if let Some(rank) = lora {
         // `run_lora` returns before the eval block, so accepting `--eval` here would skip it in silence. A flag
@@ -133,29 +134,28 @@ fn run_dense(parsed: &Args, path: &str) {
                 save,
                 load,
             },
-            &before_params,
+            (base_fingerprint, base_params),
         );
         return;
     }
 
+    // Only when there are steps to take: the copy is one more full model (3 GB at 751 M parameters), and a run
+    // that trains nothing (--epochs 0, the path used to convert a file) has nothing to compare against.
+    let before_params = (cfg.epochs > 0).then(|| model.flatten());
     let report = run(&mut model, &[(input, target, mask)], cfg);
-    let after_params = model.flatten();
-    let moved = before_params
-        .iter()
-        .zip(&after_params)
-        .filter(|(a, b)| (*a - *b).abs() > 1e-9)
-        .count();
+    let moved = match &before_params {
+        Some(before) => {
+            let after = model.flatten();
+            before
+                .iter()
+                .zip(&after)
+                .filter(|(a, b)| (*a - *b).abs() > 1e-9)
+                .count()
+        }
+        None => 0,
+    };
 
-    println!("steps: {}", report.steps);
-    if let (Some(first), Some(last)) = (report.loss.first(), report.loss.last()) {
-        println!("loss: first {first:.4} last {last:.4}");
-    }
-    if let Some((head, tail)) = report.ends(2) {
-        println!("loss: first2 {head:.4} last2 {tail:.4}");
-    }
-    let max_norm = report.grad_norm.iter().cloned().fold(0f32, f32::max);
-    println!("grad norm: max {max_norm:.4} (before clipping)");
-    println!("params moved: {moved}/{}", before_params.len());
+    print_report(&report, moved, base_params);
 
     if let Some(adapter) = merge {
         let lora = match llm_core::lora::Lora::load(adapter) {
@@ -195,7 +195,25 @@ fn run_dense(parsed: &Args, path: &str) {
         run_eval(&m, &tk);
     }
 
-    println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
+    // Only when this run actually updated the whole model. A `--merge` run with no steps folded an adapter into a
+    // frozen base, and telling the reader every parameter was trained there is simply false.
+    if cfg.epochs > 0 {
+        println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
+    }
+}
+
+/// The run's numbers, printed together so `main` stays inside the scanner's function-length limit.
+fn print_report(report: &llm_core::train::RunReport, moved: usize, base_params: usize) {
+    println!("steps: {}", report.steps);
+    if let (Some(first), Some(last)) = (report.loss.first(), report.loss.last()) {
+        println!("loss: first {first:.4} last {last:.4}");
+    }
+    if let Some((head, tail)) = report.ends(2) {
+        println!("loss: first2 {head:.4} last2 {tail:.4}");
+    }
+    let max_norm = report.grad_norm.iter().cloned().fold(0f32, f32::max);
+    println!("grad norm: max {max_norm:.4} (before clipping)");
+    println!("params moved: {moved}/{base_params}");
 }
 
 /// Everything `run_lora` needs that came from the command line, grouped so the signature stays under the
@@ -381,7 +399,7 @@ fn eval_file(path: &str) {
 fn run_lora(
     model: &mut llm_core::train::Model<llm_core::train::Layer>,
     args: LoraRun<'_>,
-    before_params: &[f32],
+    (base_fingerprint, base_params): (u64, usize),
 ) {
     let LoraRun {
         rank,
@@ -494,17 +512,18 @@ fn run_lora(
             steps += 1;
         }
     }
-    let after = model.flatten();
-    let moved = before_params
-        .iter()
-        .zip(&after)
-        .filter(|(a, b)| (*a - *b).abs() > 1e-9)
-        .count();
+    // A fingerprint instead of a copy: `flatten` here would be another 3 GB on a 751 M parameter model, and
+    // this check runs on every --lora invocation.
+    let moved = if model.fingerprint() == base_fingerprint {
+        0
+    } else {
+        base_params
+    };
     println!("lora layer-steps: {steps}, epoch-losses: {}", cfg.epochs);
     if let (Some(a), Some(b)) = (norms.first(), norms.last()) {
         println!("lora grad norm: first {a:.4} last {b:.4} (before clipping)");
     }
-    println!("base params moved: {moved}/{}", before_params.len());
+    println!("base params moved: {moved}/{base_params}");
     if moved != 0 {
         die("the base moved during a --lora run, which is the one thing this path must not do");
     }

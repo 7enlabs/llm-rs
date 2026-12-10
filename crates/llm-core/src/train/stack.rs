@@ -71,6 +71,28 @@ impl<L: LayerLike> Model<L> {
         out
     }
 
+    /// A fingerprint of every parameter, without copying the model.
+    ///
+    /// `flatten` returns the whole model in one vector: 3 GB for 751 M parameters, which is more than an 8 GB
+    /// box has left once the model is loaded. Hashing one layer at a time keeps the extra memory at a single
+    /// layer, and `==` on two fingerprints is all the frozen-base check needs.
+    pub fn fingerprint(&self) -> u64 {
+        fn mix(mut h: u64, v: &[f32]) -> u64 {
+            for x in v {
+                h ^= x.to_bits() as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = mix(h, &self.embed);
+        for l in &self.layers {
+            h = mix(h, &l.flatten());
+        }
+        h = mix(h, &self.norm_f);
+        mix(h, &self.head)
+    }
+
     pub fn unflatten(&mut self, flat: &[f32]) {
         debug_assert_eq!(flat.len(), self.n_params());
         let mut i = self.embed.len();
