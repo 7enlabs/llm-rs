@@ -60,6 +60,25 @@ impl AdamW {
         }
     }
 
+    /// The two moment arrays and the step clock, for a checkpoint.
+    pub fn state(&self) -> (&[f32], &[f32]) {
+        (&self.m, &self.v)
+    }
+
+    /// Rebuild an optimiser from a checkpoint. `n` must match the moment lengths.
+    pub fn restore(n: usize, lr: f32, step_count: u32, m: Vec<f32>, v: Vec<f32>) -> Option<Self> {
+        if m.len() != n || v.len() != n {
+            return None;
+        }
+        Some(Self {
+            lr,
+            step_count,
+            m,
+            v,
+            ..Self::new(n, lr)
+        })
+    }
+
     pub fn step(&mut self, p: &mut [f32], g: &[f32]) {
         debug_assert_eq!(p.len(), self.m.len());
         debug_assert_eq!(p.len(), g.len());
