@@ -51,6 +51,11 @@ pub struct Tokenizer {
     ranks: HashMap<(String, String), u32>,
     /// merge pairs in rank order, used to rebuild sequences
     merges: Vec<(String, String)>,
+    /// Control and user-defined tokens from `tokenizer.ggml.token_type`, longest first.
+    ///
+    /// A chat marker such as `<|im_start|>` is one id in the vocabulary. Without this list the merge
+    /// pass eats it as ordinary text and returns a different sequence.
+    specials: Vec<(String, u32)>,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
     pub eos: u32,
@@ -106,6 +111,25 @@ impl Tokenizer {
             Some(Value::Bool(b)) => *b,
             _ => spm,
         };
+        let mut specials: Vec<(String, u32)> = Vec::new();
+        if let Some(Value::Arr(a)) = g.kv.get("tokenizer.ggml.token_type") {
+            for (i, v) in a.iter().enumerate() {
+                let ty = match v {
+                    Value::U(x) => *x as i64,
+                    Value::I(x) => *x,
+                    _ => continue,
+                };
+                // 3 = CONTROL, 4 = USER_DEFINED. 5 unused, 6 byte: neither may be matched as text.
+                if ty == 3 || ty == 4 {
+                    if let Some(t) = id_to_token.get(i) {
+                        if !t.is_empty() {
+                            specials.push((t.clone(), i as u32));
+                        }
+                    }
+                }
+            }
+            specials.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        }
         let byte_enc = bytes_to_unicode();
         let mut byte_dec = HashMap::with_capacity(256);
         for (b, c) in byte_enc.iter().enumerate() {
@@ -127,6 +151,7 @@ impl Tokenizer {
             token_to_id,
             ranks,
             merges,
+            specials,
             byte_enc,
             byte_dec,
             eos: get_id("tokenizer.ggml.eos_token_id", 151645),
@@ -343,7 +368,43 @@ impl Tokenizer {
         ids
     }
 
+    /// Encode text, keeping whole any token the file marks as control or user-defined.
+    ///
+    /// `<|im_start|>` is one id in the vocabulary, but the merge pass would take it apart and return a
+    /// run of ordinary pieces, which is a different sequence than the chat template means.
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        if self.specials.is_empty() {
+            return self.encode_plain(text);
+        }
+        let mut out = Vec::new();
+        let mut rest = text;
+        loop {
+            let next = self
+                .specials
+                .iter()
+                .filter_map(|(tok, id)| rest.find(tok.as_str()).map(|p| (p, tok.len(), *id)))
+                .min_by_key(|(p, _, _)| *p);
+            match next {
+                Some((at, len, id)) => {
+                    if at > 0 {
+                        out.extend(self.encode_plain(&rest[..at]));
+                    }
+                    out.push(id);
+                    rest = &rest[at + len..];
+                    if rest.is_empty() {
+                        break;
+                    }
+                }
+                None => {
+                    out.extend(self.encode_plain(rest));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_plain(&self, text: &str) -> Vec<u32> {
         if self.unigram {
             // A SentencePiece vocabulary scores whole pieces, so the GPT-2 pre-split would only
             // destroy the boundaries the merge is trying to find.
@@ -382,6 +443,18 @@ impl Tokenizer {
         bytes
     }
 
+    /// Decode one token at a time without cutting a character in half.
+    ///
+    /// `decode_token` runs each token through UTF-8 lossily, so a Vietnamese or emoji character that the
+    /// model split across two tokens comes out as two replacement characters. For live output the bytes
+    /// have to be held until the character is whole.
+    pub fn stream_decoder(&self) -> StreamDecoder<'_> {
+        StreamDecoder {
+            tok: self,
+            pending: Vec::new(),
+        }
+    }
+
     pub fn decode_token(&self, id: u32) -> String {
         String::from_utf8_lossy(&self.token_bytes(id)).into_owned()
     }
@@ -404,6 +477,45 @@ impl Tokenizer {
 
     pub fn n_merges(&self) -> usize {
         self.merges.len()
+    }
+}
+
+/// Incremental detokeniser: emits only bytes that form complete characters.
+pub struct StreamDecoder<'a> {
+    tok: &'a Tokenizer,
+    pending: Vec<u8>,
+}
+
+impl StreamDecoder<'_> {
+    /// Feed one token id, get back the text that is now complete. May be empty.
+    pub fn push(&mut self, id: u32) -> String {
+        let bytes = self.tok.token_bytes(id);
+        self.pending.extend_from_slice(&bytes);
+        match std::str::from_utf8(&self.pending) {
+            Ok(s) => {
+                let out = s.to_string();
+                self.pending.clear();
+                out
+            }
+            Err(e) if e.error_len().is_none() => {
+                let good = e.valid_up_to();
+                let out = String::from_utf8_lossy(&self.pending[..good]).into_owned();
+                self.pending.drain(..good);
+                out
+            }
+            Err(_) => {
+                let out = String::from_utf8_lossy(&self.pending).into_owned();
+                self.pending.clear();
+                out
+            }
+        }
+    }
+
+    /// Whatever is left, lossily. Call once at the end so a broken tail is visible, not silently dropped.
+    pub fn finish(&mut self) -> String {
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
     }
 }
 
@@ -449,6 +561,7 @@ mod tests {
             merges: Vec::new(),
             byte_enc,
             byte_dec,
+            specials: Vec::new(),
             eos: 0,
             bos: 0,
         }
@@ -506,6 +619,7 @@ mod tests {
             merges: Vec::new(),
             byte_enc,
             byte_dec,
+            specials: Vec::new(),
             eos: 0,
             bos: 0,
         }
@@ -570,6 +684,7 @@ mod tests {
             merges: Vec::new(),
             byte_enc,
             byte_dec,
+            specials: Vec::new(),
             eos: 0,
             bos: 0,
         };
@@ -605,5 +720,97 @@ mod tests {
     fn pre_split_keeps_punctuation_runs() {
         let chunks = Tokenizer::pre_split("a!!!");
         assert_eq!(chunks, vec!["a".to_string(), "!!!".to_string()]);
+    }
+    fn byte_level_vocab(pieces: &[&str], specials: Vec<(String, u32)>) -> Tokenizer {
+        let byte_enc = bytes_to_unicode();
+        let mut byte_dec = HashMap::new();
+        for (b, c) in byte_enc.iter().enumerate() {
+            byte_dec.insert(*c, b as u8);
+        }
+        let id_to_token: Vec<String> = pieces.iter().map(|t| t.to_string()).collect();
+        let mut token_to_id = HashMap::new();
+        for (i, t) in id_to_token.iter().enumerate() {
+            token_to_id.insert(t.clone(), i as u32);
+        }
+        Tokenizer {
+            spm: false,
+            unigram: false,
+            scores: HashMap::new(),
+            add_bos: false,
+            add_space_prefix: true,
+            id_to_token,
+            token_to_id,
+            ranks: HashMap::new(),
+            merges: Vec::new(),
+            specials,
+            byte_enc,
+            byte_dec,
+            eos: 0,
+            bos: 0,
+        }
+    }
+
+    /// A control token is one id in the vocabulary; the merge pass must not eat it as text.
+    #[test]
+    fn a_control_token_is_matched_before_the_merge_pass() {
+        let t = byte_level_vocab(
+            &["a", "b", "<|im_start|>"],
+            vec![("<|im_start|>".to_string(), 2)],
+        );
+        assert_eq!(t.encode("a<|im_start|>b"), vec![0, 2, 1]);
+        assert_eq!(
+            t.encode("ab"),
+            vec![0, 1],
+            "without the marker, plain merges"
+        );
+        assert_eq!(t.decode(&[0, 2, 1]), "a<|im_start|>b");
+    }
+
+    /// The first byte of a three-byte character is not text. Streaming decode must hold it.
+    #[test]
+    fn streaming_decode_holds_a_character_until_its_last_byte_arrives() {
+        let byte_enc = bytes_to_unicode();
+        let three = [0xE1u8, 0xBA, 0xBF]; // "ế" in UTF-8
+        let pieces: Vec<String> = three
+            .iter()
+            .map(|b| byte_enc[*b as usize].to_string())
+            .collect();
+        let refs: Vec<&str> = pieces.iter().map(|s| s.as_str()).collect();
+        let t = byte_level_vocab(&refs, Vec::new());
+
+        assert_eq!(
+            t.decode(&[0, 1, 2]),
+            "ế",
+            "whole run decodes as the character"
+        );
+        let mut d = t.stream_decoder();
+        assert_eq!(d.push(0), "", "a lone first byte is not text yet");
+        assert_eq!(d.push(1), "", "still incomplete");
+        assert_eq!(d.push(2), "ế", "the last byte completes it");
+        assert_eq!(d.finish(), "");
+    }
+    /// With a real checkpoint, a chat marker must come back as its own id.
+    ///
+    /// Qwen3-0.6B marks 26 tokens control or user-defined. Before the specials list, the merge pass
+    /// took `<|im_start|>` apart and returned a run of ordinary pieces.
+    #[test]
+    fn a_real_vocabulary_keeps_its_chat_marker_whole() {
+        let path = "/data/models/qwen3-0.6b-q8.gguf";
+        if !std::path::Path::new(path).exists() {
+            eprintln!(
+                "no checkpoint at {path}; the special-token path is unproven on a real vocabulary"
+            );
+            return;
+        }
+        let g = crate::Gguf::open(path).expect("open the checkpoint");
+        let t = Tokenizer::from_gguf(&g).expect("the file carries a vocabulary");
+        let start = *t
+            .token_to_id
+            .get("<|im_start|>")
+            .expect("marker is in the vocabulary");
+        assert_eq!(t.encode("<|im_start|>"), vec![start]);
+        let mut want = t.encode("hello");
+        want.push(*t.token_to_id.get("<|im_end|>").expect("marker"));
+        assert_eq!(t.encode("hello<|im_end|>"), want);
     }
 }
