@@ -1065,3 +1065,28 @@ fn numeric_ignores_a_run_that_is_too_short_or_not_digits() {
     assert!(d.propose(&[103], 2).is_empty());
     assert!(d.propose(&[500, 501], 2).is_empty());
 }
+
+#[test]
+fn copy_draft_reproduces_a_quoted_block() {
+    // A prompt that already contains the block twice (an edited file, a diff): asking for what
+    // follows the tail must return the same tokens again, not a guess.
+    let block = [7u32, 8, 9, 10, 11, 12];
+    let mut toks = Vec::new();
+    toks.extend_from_slice(&block);
+    toks.extend_from_slice(&[1, 2, 3]);
+    toks.extend_from_slice(&block);
+    toks.extend_from_slice(&[42, 43, 44]);
+    let d = CopyDraft::new(&toks, 4);
+    let prefix = [1u32, 2, 3, 7, 8, 9, 10];
+    // the tail 7,8,9,10 is a suffix of the first block, whose continuation ends at index 6
+    // The state that ends the second copy is the most recent one, so the proposal follows the block
+    // the text is currently quoting: 11, 12, and then whatever came after it there.
+    let out = d.propose(&prefix, 3);
+    assert_eq!(out, vec![11, 12, 42]);
+}
+
+#[test]
+fn copy_draft_is_silent_without_a_long_match() {
+    let d = CopyDraft::new(&[1, 2, 3, 4, 5, 6, 7, 8], 4);
+    assert!(d.propose(&[99, 98], 3).is_empty());
+}

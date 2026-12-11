@@ -24,7 +24,7 @@
 //! Step 5 is the one that bit: taking the argmax of the last draft row repeats the last draft token, and the
 //! result is a valid sequence of tokens that the model would never have produced.
 
-pub use crate::drafter::{ConsensusDraft, NumericDraft};
+pub use crate::drafter::{ConsensusDraft, CopyDraft, NumericDraft};
 
 use std::fmt;
 
