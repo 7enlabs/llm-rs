@@ -11,7 +11,6 @@ Reads the raw dumps produced on the work box; writes the projector as raw f32 (5
 so `llm-inject --proj` can consume it.
 """
 
-import glob
 import os
 import sys
 
@@ -26,7 +25,8 @@ D_IMG, D_TXT, PER_IMAGE = 576, 1024, 5
 
 
 def load_images():
-    ids = [l.strip() for l in open(IDS) if l.strip()]
+    with open(IDS) as fh:
+        ids = [line.strip() for line in fh if line.strip()]
     rows, used = [], []
     for i in ids:
         path = os.path.join(IMG_DIR, f"{int(i):012d}.f32")
@@ -46,7 +46,9 @@ def main():
     n = min(len(ids), t.shape[0] // PER_IMAGE)
     x, t = x[:n], t[: n * PER_IMAGE]
     caps = t.reshape(n, PER_IMAGE, D_TXT).mean(axis=1)
-    print(f"images {n}, captions {n * PER_IMAGE}, image dim {x.shape[1]}, text dim {caps.shape[1]}")
+    print(
+        f"images {n}, captions {n * PER_IMAGE}, image dim {x.shape[1]}, text dim {caps.shape[1]}"
+    )
 
     rng = np.random.default_rng(7)
     order = rng.permutation(n)
@@ -65,11 +67,13 @@ def main():
         w = xs.T @ np.linalg.solve(k + lam * np.eye(len(train)), ys)
         pred = (xb - xm) @ w
         pred /= np.linalg.norm(pred, axis=1, keepdims=True) + 1e-9
-        tgt = (yb - ym)
+        tgt = yb - ym
         tgt /= np.linalg.norm(tgt, axis=1, keepdims=True) + 1e-9
         sim = pred @ tgt.T
         r1 = (sim.argmax(1) == np.arange(len(xb))).mean()
-        top5 = np.mean([r in np.argsort(-sim[i])[:5] for i, r in enumerate(np.arange(len(xb)))])
+        top5 = np.mean(
+            [r in np.argsort(-sim[i])[:5] for i, r in enumerate(np.arange(len(xb)))]
+        )
         print(f"lam {lam:>6}: retrieval@1 {r1 * 100:.1f}%  @5 {top5 * 100:.1f}%")
         if best is None or r1 > best[0]:
             best = (r1, lam, w)
@@ -84,7 +88,9 @@ def main():
     r1_rand = (sim.argmax(1) == np.arange(len(xb))).mean()
 
     r1, lam, w = best
-    print(f"best lam {lam}: retrieval@1 {r1 * 100:.1f}%  | random control {r1_rand * 100:.1f}%")
+    print(
+        f"best lam {lam}: retrieval@1 {r1 * 100:.1f}%  | random control {r1_rand * 100:.1f}%"
+    )
     print(f"chance @1 {100.0 / len(xb):.1f}%")
 
     w32 = w.astype(np.float32)
