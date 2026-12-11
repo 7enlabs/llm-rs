@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-const USAGE: &str = "llm-vit --model FILE [--threads N] [--out FILE] [--dump-weights DIR]";
+const USAGE: &str = "llm-vit --model FILE [--image RGB.f32] [--width N] [--height N] [--threads N] [--out FILE] [--dump-weights DIR]";
 
 const IMG: usize = 512;
 const PATCH: usize = 16;
@@ -202,6 +202,26 @@ fn pixel_shuffle(h: &[f32]) -> Vec<f32> {
     out
 }
 
+/// A raw RGB image: `width * height * 3` bytes, 0-255, ready for the same normalisation the
+/// synthetic image gets. Decoding JPEG is the caller's job (ffmpeg writes this format directly), so the
+/// encoder needs no image library and the pixel values are exactly what was tested.
+fn load_image(path: &str, width: usize, height: usize) -> Vec<f32> {
+    let raw = std::fs::read(path).unwrap_or_else(|e| die(&format!("read {path}: {e}")));
+    let want = width * height * 3;
+    if raw.len() != want {
+        die(&format!(
+            "{path}: {} bytes, expected {want} for {width}x{height} RGB",
+            raw.len()
+        ));
+    }
+    let mut img = vec![0f32; want];
+    for i in 0..want {
+        let c = i % 3;
+        img[i] = ((raw[i] as f64 / 255.0 - MEAN[c]) / STD[c]) as f32;
+    }
+    img
+}
+
 fn synthetic_image() -> Vec<f32> {
     let mut img = vec![0f32; IMG * IMG * 3];
     for y in 0..IMG {
@@ -333,6 +353,9 @@ fn main() {
     let mut model: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut dump_dir: Option<String> = None;
+    let mut image_path: Option<String> = None;
+    let mut width = IMG;
+    let mut height = IMG;
     let mut threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -349,6 +372,11 @@ fn main() {
                         .unwrap_or_else(|| die("--dump-weights needs a dir")),
                 )
             }
+            "--image" => {
+                image_path = Some(args.next().unwrap_or_else(|| die("--image needs a path")))
+            }
+            "--width" => width = args.next().and_then(|v| v.parse().ok()).unwrap_or(width),
+            "--height" => height = args.next().and_then(|v| v.parse().ok()).unwrap_or(height),
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(threads),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -372,7 +400,10 @@ fn main() {
     let pos = load(&g, &path, "v.position_embd.weight");
 
     let t0 = Instant::now();
-    let img = synthetic_image();
+    let img = match image_path.as_deref() {
+        Some(p) => load_image(p, width, height),
+        None => synthetic_image(),
+    };
     let mut h = patch_embed(&img, &w_patch, &b_patch, threads);
 
     // position embedding is [d, n] with d fastest: index = d + 768 * token
