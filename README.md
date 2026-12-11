@@ -263,6 +263,21 @@ AVX-VNNI support, and on an EPYC where it does run it is 2.2x slower than the
 have shipped a crash to the user's own machine, which is why the default path only
 ever uses AVX2.
 
+## What a trained scratch model actually scores
+
+A 19.5M-parameter scratch model (d 64, 2 layers, 32-token window, vocabulary 151936) trained on 45k
+tokens of a real corpus for 49,004 steps, then scored teacher-forced on 8,163 held-out windows:
+
+| metric | value |
+|---|---|
+| perplexity | 434.17 |
+| top-1 | 19.26% |
+| top-5 | 34.84% |
+
+That is a real number and a modest one. The **first 100 windows of the same file** score perplexity
+10.47 and top-1 54.23%: a subset that easy is the evaluation mistake to avoid. Every number in this
+section comes from the full pass.
+
 ## End to end
 
 Qwen3-0.6B-Q8_0, single thread, greedy, this machine:
