@@ -4,6 +4,7 @@ Reads the raw f32 tensors llm-vit --dump-weights wrote (same numbers, no GGUF pa
 same arithmetic in float64, and compares against the Rust output. Two separate code paths over the
 same weights: a mismatch means one of them misread the architecture or has an indexing bug.
 """
+
 import json
 import sys
 
@@ -25,8 +26,15 @@ MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float64)
 STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float64)
 
 
+_DIMS = None
+
+
 def load(name):
-    dims = json.load(open(f"{W}/dims.json"))[name]
+    global _DIMS
+    if _DIMS is None:
+        with open(f"{W}/dims.json") as fh:
+            _DIMS = json.load(fh)
+    dims = _DIMS[name]
     a = np.fromfile(f"{W}/{name}.f32", dtype=np.float32).astype(np.float64)
     # ggml dims are [ne0, ne1, ...] with ne0 fastest; C-order reshape needs the reverse.
     return a.reshape(tuple(reversed(dims)))
@@ -39,7 +47,7 @@ def ln(x, w, b):
 
 
 def gelu(x):
-    return 0.5 * x * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * x ** 3)))
+    return 0.5 * x * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * x**3)))
 
 
 def main():
@@ -55,9 +63,15 @@ def main():
     # patches: (32, 32, 16, 16, 3)
     p = img.reshape(GRID, PATCH, GRID, PATCH, 3).transpose(0, 2, 1, 3, 4)
     flat = p.reshape(GRID * GRID, PATCH * PATCH * 3)
-    wmat = patch_w.reshape(D, 3, PATCH, PATCH).transpose(0, 2, 3, 1).reshape(D, -1)  # (768, k*c?)
+    wmat = (
+        patch_w.reshape(D, 3, PATCH, PATCH).transpose(0, 2, 3, 1).reshape(D, -1)
+    )  # (768, k*c?)
     # wmat columns must follow the same order as `flat` (ky, kx, c) — that is (3,16,16)->(16,16,3)
-    wmat = patch_w.reshape(D, 3, PATCH, PATCH).transpose(0, 2, 3, 1).reshape(D, PATCH * PATCH * 3)
+    wmat = (
+        patch_w.reshape(D, 3, PATCH, PATCH)
+        .transpose(0, 2, 3, 1)
+        .reshape(D, PATCH * PATCH * 3)
+    )
     h = flat @ wmat.T + patch_b  # (1024, 768)
     h = h + pos
 

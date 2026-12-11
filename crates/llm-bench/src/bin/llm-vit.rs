@@ -249,6 +249,86 @@ fn patch_embed(img: &[f32], w: &[f32], b: &[f32], threads: usize) -> Vec<f32> {
     out
 }
 
+fn transformer_layer(g: &Gguf, path: &str, layer: usize, threads: usize, h: &mut [f32]) {
+    let p = |s: &str| format!("v.blk.{layer}.{s}");
+    let ln1w = load(g, path, &p("ln1.weight"));
+    let ln1b = load(g, path, &p("ln1.bias"));
+    let ln2w = load(g, path, &p("ln2.weight"));
+    let ln2b = load(g, path, &p("ln2.bias"));
+
+    let normed = layer_norm(h, GRID * GRID, D_MODEL, &ln1w, &ln1b);
+    let wq = load(g, path, &p("attn_q.weight"));
+    let bq = load(g, path, &p("attn_q.bias"));
+    let wk = load(g, path, &p("attn_k.weight"));
+    let bk = load(g, path, &p("attn_k.bias"));
+    let wv = load(g, path, &p("attn_v.weight"));
+    let bv = load(g, path, &p("attn_v.bias"));
+    let q = linear(
+        &normed,
+        GRID * GRID,
+        D_MODEL,
+        &wq,
+        Some(&bq),
+        D_MODEL,
+        threads,
+    );
+    let k = linear(
+        &normed,
+        GRID * GRID,
+        D_MODEL,
+        &wk,
+        Some(&bk),
+        D_MODEL,
+        threads,
+    );
+    let v = linear(
+        &normed,
+        GRID * GRID,
+        D_MODEL,
+        &wv,
+        Some(&bv),
+        D_MODEL,
+        threads,
+    );
+    drop((wq, bq, wk, bk, wv, bv, normed));
+
+    let attn = attention(&q, &k, &v, GRID * GRID, threads);
+    drop((q, k, v));
+    let wo = load(g, path, &p("attn_out.weight"));
+    let bo = load(g, path, &p("attn_out.bias"));
+    let proj = linear(
+        &attn,
+        GRID * GRID,
+        D_MODEL,
+        &wo,
+        Some(&bo),
+        D_MODEL,
+        threads,
+    );
+    drop((wo, bo, attn));
+    for i in 0..h.len() {
+        h[i] += proj[i];
+    }
+
+    let normed = layer_norm(h, GRID * GRID, D_MODEL, &ln2w, &ln2b);
+    // The file names the MLP halves backwards: its `ffn_down.bias` has 3072 values (the widened
+    // half) and `ffn_up.bias` has 768, so the widening layer is the tensor called ffn_down.
+    let wu = load(g, path, &p("ffn_down.weight"));
+    let bu = load(g, path, &p("ffn_down.bias"));
+    let mut up = linear(&normed, GRID * GRID, D_MODEL, &wu, Some(&bu), FF, threads);
+    drop((wu, bu, normed));
+    for x in up.iter_mut() {
+        *x = gelu(*x);
+    }
+    let wd = load(g, path, &p("ffn_up.weight"));
+    let bd = load(g, path, &p("ffn_up.bias"));
+    let down = linear(&up, GRID * GRID, FF, &wd, Some(&bd), D_MODEL, threads);
+    drop((wd, bd, up));
+    for i in 0..h.len() {
+        h[i] += down[i];
+    }
+}
+
 fn main() {
     let mut model: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -303,83 +383,7 @@ fn main() {
     }
 
     for layer in 0..LAYERS {
-        let p = |s: &str| format!("v.blk.{layer}.{s}");
-        let ln1w = load(&g, &path, &p("ln1.weight"));
-        let ln1b = load(&g, &path, &p("ln1.bias"));
-        let ln2w = load(&g, &path, &p("ln2.weight"));
-        let ln2b = load(&g, &path, &p("ln2.bias"));
-
-        let normed = layer_norm(&h, GRID * GRID, D_MODEL, &ln1w, &ln1b);
-        let wq = load(&g, &path, &p("attn_q.weight"));
-        let bq = load(&g, &path, &p("attn_q.bias"));
-        let wk = load(&g, &path, &p("attn_k.weight"));
-        let bk = load(&g, &path, &p("attn_k.bias"));
-        let wv = load(&g, &path, &p("attn_v.weight"));
-        let bv = load(&g, &path, &p("attn_v.bias"));
-        let q = linear(
-            &normed,
-            GRID * GRID,
-            D_MODEL,
-            &wq,
-            Some(&bq),
-            D_MODEL,
-            threads,
-        );
-        let k = linear(
-            &normed,
-            GRID * GRID,
-            D_MODEL,
-            &wk,
-            Some(&bk),
-            D_MODEL,
-            threads,
-        );
-        let v = linear(
-            &normed,
-            GRID * GRID,
-            D_MODEL,
-            &wv,
-            Some(&bv),
-            D_MODEL,
-            threads,
-        );
-        drop((wq, bq, wk, bk, wv, bv, normed));
-
-        let attn = attention(&q, &k, &v, GRID * GRID, threads);
-        drop((q, k, v));
-        let wo = load(&g, &path, &p("attn_out.weight"));
-        let bo = load(&g, &path, &p("attn_out.bias"));
-        let proj = linear(
-            &attn,
-            GRID * GRID,
-            D_MODEL,
-            &wo,
-            Some(&bo),
-            D_MODEL,
-            threads,
-        );
-        drop((wo, bo, attn));
-        for i in 0..h.len() {
-            h[i] += proj[i];
-        }
-
-        let normed = layer_norm(&h, GRID * GRID, D_MODEL, &ln2w, &ln2b);
-        // The file names the MLP halves backwards: its `ffn_down.bias` has 3072 values (the widened
-        // half) and `ffn_up.bias` has 768, so the widening layer is the tensor called ffn_down.
-        let wu = load(&g, &path, &p("ffn_down.weight"));
-        let bu = load(&g, &path, &p("ffn_down.bias"));
-        let mut up = linear(&normed, GRID * GRID, D_MODEL, &wu, Some(&bu), FF, threads);
-        drop((wu, bu, normed));
-        for x in up.iter_mut() {
-            *x = gelu(*x);
-        }
-        let wd = load(&g, &path, &p("ffn_up.weight"));
-        let bd = load(&g, &path, &p("ffn_up.bias"));
-        let down = linear(&up, GRID * GRID, FF, &wd, Some(&bd), D_MODEL, threads);
-        drop((wd, bd, up));
-        for i in 0..h.len() {
-            h[i] += down[i];
-        }
+        transformer_layer(&g, &path, layer, threads, &mut h);
     }
 
     let post_w = load(&g, &path, "v.post_ln.weight");
@@ -456,9 +460,12 @@ fn dump(g: &Gguf, path: &str, dir: &str) {
         let mut f = std::fs::File::create(&file)
             .unwrap_or_else(|e| die(&format!("create {}: {e}", file.display())));
         for v in &vals {
-            f.write_all(&v.to_le_bytes()).unwrap();
+            f.write_all(&v.to_le_bytes())
+                .unwrap_or_else(|e| die(&format!("write {}: {e}", file.display())));
         }
-        let info = g.tensor(name).unwrap();
+        let info = g
+            .tensor(name)
+            .unwrap_or_else(|| die(&format!("tensor {name} vanished")));
         let dims_json: Vec<String> = info.dims.iter().map(|d| d.to_string()).collect();
         dims.push_str(&format!(
             "  \"{name}\": [{}]{}",
@@ -468,7 +475,8 @@ fn dump(g: &Gguf, path: &str, dir: &str) {
         println!("dumped {name} [{}]", dims_json.join(","));
     }
     dims.push_str("}\n");
-    std::fs::write(Path::new(dir).join("dims.json"), dims).unwrap();
+    std::fs::write(Path::new(dir).join("dims.json"), dims)
+        .unwrap_or_else(|e| die(&format!("write dims.json: {e}")));
 }
 
 #[cfg(test)]
