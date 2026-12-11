@@ -2774,9 +2774,43 @@ impl Model {
     ///
     /// `n_layer` is clamped to the model's depth. The head is the target's own `out_norm` and `lm_head`, because
     /// a truncated stack has no head and inventing one would change the distribution the draft is approximating.
+    /// The same early-stopped stack, starting from a caller-supplied embedding row instead of a
+    /// token id. This is the seam an image path needs: everything below the embedding table is
+    /// identical, so an injected vector travels exactly the path a real token would.
     pub fn forward_layers(
         &self,
         token: u32,
+        pos: usize,
+        n_layer: usize,
+        kv: &mut KvCache,
+    ) -> Vec<f32> {
+        self.forward_layers_embedding(self.tok_embd.row(token as usize), pos, n_layer, kv)
+    }
+
+    /// The embedding row for a token id, without running anything.
+    pub fn embed(&self, token: u32) -> Vec<f32> {
+        self.tok_embd.row(token as usize)
+    }
+
+    /// A full forward pass that starts from an embedding vector rather than a token id.
+    ///
+    /// Returns logits, like [`Model::forward`]. Feeding `embed(t)` here must reproduce
+    /// `forward(t, ..)` bit for bit; a test asserts exactly that. The width check is explicit
+    /// because a projector that does not match the text model must fail loudly, not truncate.
+    pub fn forward_embedding(&self, x: Vec<f32>, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+        assert_eq!(
+            x.len(),
+            self.cfg.n_embd,
+            "embedding width {} does not match the model's {}",
+            x.len(),
+            self.cfg.n_embd
+        );
+        self.forward_layers_embedding(x, pos, self.layers.len(), kv)
+    }
+
+    pub fn forward_layers_embedding(
+        &self,
+        mut x: Vec<f32>,
         pos: usize,
         n_layer: usize,
         kv: &mut KvCache,
@@ -2788,7 +2822,6 @@ impl Model {
         let inv = 1.0 / (c.head_dim as f32).sqrt();
         let group = c.n_head / c.n_head_kv;
 
-        let mut x = self.tok_embd.row(token as usize);
         let mut scores = Vec::new();
         let mut attn = vec![0f32; q_dim];
         // Sized like `forward` does: `rmsnorm_into` writes as many values as `out` holds, so an empty buffer
@@ -4311,6 +4344,56 @@ mod tests {
     /// The allocation check alone is not enough: a store or a read that still uses `kv_dim` leaves the wider half
     /// mostly zeros and produces a different output, so the check is that the model's own numbers change when the
     /// value width changes. A cache built with equal widths must be bit-identical to `KvCache::new`.
+    #[test]
+    fn embedding_seam_reproduces_the_token_path_bit_for_bit() {
+        let m = tiny_llama();
+        let c = &m.cfg;
+        let mut kv_token = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_embed = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let token = 3u32;
+        let by_token = m.forward(token, 0, &mut kv_token);
+        let by_embed = m.forward_embedding(m.embed(token), 0, &mut kv_embed);
+        assert_eq!(by_token.len(), by_embed.len());
+        assert_eq!(
+            by_token, by_embed,
+            "the seam must not change a single value"
+        );
+    }
+
+    #[test]
+    fn an_injected_vector_changes_the_logits_and_stays_finite() {
+        let m = tiny_llama();
+        let c = &m.cfg;
+        let mut kv_text = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_image = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let text_only = m.forward(3, 0, &mut kv_text);
+        let mut picture = m.embed(3);
+        for v in picture.iter_mut() {
+            *v += 0.5;
+        }
+        let injected = m.forward_embedding(picture, 0, &mut kv_image);
+        assert!(injected.iter().all(|v| v.is_finite()));
+        assert_ne!(
+            text_only, injected,
+            "an injected vector must move the logits"
+        );
+    }
+
+    #[test]
+    fn the_seam_rejects_a_wrong_width() {
+        let m = tiny_llama();
+        let c = &m.cfg;
+        let mut kv = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let wrong = vec![0.0f32; c.n_embd + 1];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m.forward_embedding(wrong, 0, &mut kv);
+        }));
+        assert!(
+            caught.is_err(),
+            "a mismatched width must be refused, not truncated"
+        );
+    }
+
     #[test]
     fn a_wider_value_half_changes_what_the_model_reads() {
         let m = tiny_llama();
