@@ -180,3 +180,100 @@ impl NumericDraft {
         out
     }
 }
+
+/// A drafter that proposes exact copies, using a suffix automaton over the prompt.
+///
+/// The n-gram tables answer "what followed these k tokens before". When the model is quoting its own
+/// input (a tool-call JSON blob, a unified diff, a refactor it was shown), the answer is not a guess
+/// and not a short n-gram either: the whole tail is a substring of the prompt and the continuation is
+/// the next tokens of that substring. A suffix automaton finds the longest such suffix in O(prefix)
+/// and stores where each state first ended, which is exactly the continuation to propose.
+///
+/// Costs nothing on prose: without a match of at least `min_len` tokens it proposes nothing.
+pub struct CopyDraft {
+    len: Vec<usize>,
+    link: Vec<usize>,
+    next: Vec<std::collections::HashMap<u32, usize>>,
+    /// First end position (exclusive index into `tokens`) of the substring a state represents.
+    end_at: Vec<usize>,
+    tokens: Vec<u32>,
+    min_len: usize,
+}
+
+impl CopyDraft {
+    pub fn new(tokens: &[u32], min_len: usize) -> Self {
+        let mut d = Self {
+            len: vec![0],
+            link: vec![usize::MAX],
+            next: vec![std::collections::HashMap::new()],
+            end_at: vec![0],
+            tokens: tokens.to_vec(),
+            min_len: min_len.max(1),
+        };
+        let mut last = 0usize;
+        for (i, &t) in tokens.iter().enumerate() {
+            let cur = d.len.len();
+            d.len.push(d.len[last] + 1);
+            d.link.push(usize::MAX);
+            d.next.push(std::collections::HashMap::new());
+            d.end_at.push(i + 1);
+            let mut p = last;
+            while p != usize::MAX && !d.next[p].contains_key(&t) {
+                d.next[p].insert(t, cur);
+                p = d.link[p];
+            }
+            if p == usize::MAX {
+                d.link[cur] = 0;
+            } else {
+                let q = d.next[p][&t];
+                if d.len[p] + 1 == d.len[q] {
+                    d.link[cur] = q;
+                } else {
+                    let clone = d.len.len();
+                    d.len.push(d.len[p] + 1);
+                    d.link.push(d.link[q]);
+                    d.next.push(d.next[q].clone());
+                    d.end_at.push(d.end_at[q]);
+                    while p != usize::MAX && d.next[p].get(&t) == Some(&q) {
+                        d.next[p].insert(t, clone);
+                        p = d.link[p];
+                    }
+                    d.link[q] = clone;
+                    d.link[cur] = clone;
+                }
+            }
+            last = cur;
+        }
+        d
+    }
+
+    /// Propose up to `k` tokens that follow the longest suffix of `prefix` found in the prompt.
+    pub fn propose(&self, prefix: &[u32], k: usize) -> Vec<u32> {
+        if k == 0 || self.tokens.is_empty() {
+            return Vec::new();
+        }
+        let mut state = 0usize;
+        let mut matched = 0usize;
+        for &t in prefix {
+            loop {
+                if let Some(&nxt) = self.next[state].get(&t) {
+                    state = nxt;
+                    matched += 1;
+                    break;
+                }
+                if state == 0 {
+                    matched = 0;
+                    break;
+                }
+                state = self.link[state];
+                matched = self.len[state];
+            }
+        }
+        if matched < self.min_len {
+            return Vec::new();
+        }
+        let end = self.end_at[state];
+        let take = k.min(self.tokens.len().saturating_sub(end));
+        self.tokens[end..end + take].to_vec()
+    }
+}

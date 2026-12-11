@@ -10,7 +10,7 @@
 //! usage: llm-draft --shard FILE [--short 3] [--long 6] [--k 4] [--numeric BASE]
 
 use llm_core::shard::Shard;
-use llm_core::speculative::{ConsensusDraft, NgramDraft, NumericDraft};
+use llm_core::speculative::{ConsensusDraft, CopyDraft, NgramDraft, NumericDraft};
 
 const USAGE: &str = "llm-draft --shard FILE [--short 3] [--long 6] [--k 4] [--numeric BASE]";
 
@@ -123,16 +123,19 @@ fn main() {
     let plain = NgramDraft::with_orders(train, short, long);
     let consensus = ConsensusDraft::new(train, short, long);
     let numeric = numeric_base.map(NumericDraft::new);
+    let copy = CopyDraft::new(train, 8);
 
     let mut a = Score::new();
     let mut b = Score::new();
     let mut c = Score::new();
+    let mut d = Score::new();
     for i in short..test.len().saturating_sub(k) {
         let prefix = &test[..i];
         let truth = &test[i..];
         a.record(&plain.propose(prefix, k), truth);
         let cd = consensus.propose(prefix, k);
         b.record(&cd, truth);
+        d.record(&copy.propose(prefix, k), truth);
         if let Some(nd) = &numeric {
             // numeric proposals extend whatever the n-gram drafter found, when they agree with it
             let mut merged = cd.clone();
@@ -151,6 +154,7 @@ fn main() {
     println!("orders short {short} long {long}, k {k}");
     a.report("ngram");
     b.report("consensus");
+    d.report("copy");
     if numeric.is_some() {
         c.report("cons+numeric");
     }
