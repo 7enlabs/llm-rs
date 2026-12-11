@@ -567,6 +567,7 @@ mod step_tests {
 mod attn;
 mod expert;
 mod gguf_layer;
+mod head;
 mod layer;
 mod mla;
 mod mla_layer;
@@ -579,6 +580,7 @@ mod stack;
 pub use attn::{attention_backward, rope_backward, AttnBlock, AttnCache};
 pub use expert::{expert_backward, silu_grad};
 pub use gguf_layer::{mat_dot, mat_dot_rows, GgufLayer};
+pub use head::threads_for as head_threads;
 pub use layer::{Expert, Layer, LayerCache, LayerGrads};
 pub use mla::{dequant_rows, Mla, MlaCache, MlaDims, MlaGrads, MlaOut};
 pub use mla_layer::{MlaLayer, MlaLayerCache, MlaLayerGrads};

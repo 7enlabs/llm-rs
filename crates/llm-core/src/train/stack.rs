@@ -128,17 +128,13 @@ impl<L: LayerLike> Model<L> {
             .iter()
             .map(|x| rmsnorm(x, &self.norm_f, self.eps))
             .collect();
-        let logits: Vec<Vec<f32>> = hf
-            .iter()
-            .map(|x| {
-                (0..self.vocab)
-                    .map(|v| {
-                        let row = &self.head[v * self.d..(v + 1) * self.d];
-                        row.iter().zip(x).map(|(w, a)| w * a).sum()
-                    })
-                    .collect()
-            })
-            .collect();
+        let logits = super::head::logits(
+            &self.head,
+            &hf,
+            self.vocab,
+            self.d,
+            super::head::threads_for(self.vocab, self.d, hf.len()),
+        );
         ModelCache {
             tokens: tokens.to_vec(),
             h,
@@ -154,21 +150,14 @@ impl<L: LayerLike> Model<L> {
         dlogits: &[Vec<f32>],
     ) -> ModelGrads<L::Grads> {
         let t = dlogits.len();
-        let mut d_hf = vec![vec![0f32; self.d]; t];
-        let mut d_head = vec![0f32; self.head.len()];
-        for i in 0..t {
-            for v in 0..self.vocab {
-                let g = dlogits[i][v];
-                if g == 0.0 {
-                    continue;
-                }
-                let row = &self.head[v * self.d..(v + 1) * self.d];
-                for (c, w) in row.iter().enumerate() {
-                    d_head[v * self.d + c] += g * cache.hf[i][c];
-                    d_hf[i][c] += w * g;
-                }
-            }
-        }
+        let (d_head, d_hf) = super::head::backward(
+            &self.head,
+            &cache.hf,
+            dlogits,
+            self.vocab,
+            self.d,
+            super::head::threads_for(self.vocab, self.d, t),
+        );
 
         let mut d_norm_f = vec![0f32; self.d];
         let mut d_cur = vec![vec![0f32; self.d]; t];
