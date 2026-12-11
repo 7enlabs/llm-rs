@@ -24,6 +24,8 @@
 //! Step 5 is the one that bit: taking the argmax of the last draft row repeats the last draft token, and the
 //! result is a valid sequence of tokens that the model would never have produced.
 
+pub use crate::drafter::{ConsensusDraft, NumericDraft};
+
 use std::fmt;
 
 /// What a verification pass produced.
@@ -878,7 +880,7 @@ impl NgramDraft {
 
 /// A rolling hash over a token window: 64 bits, cheap, and collisions are handled by the caller's `verify`
 /// rejecting a wrong token, which costs one target pass that speculative decoding was going to spend anyway.
-fn hash_key(tokens: &[u32]) -> u64 {
+pub(crate) fn hash_key(tokens: &[u32]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for t in tokens {
         for b in t.to_le_bytes() {

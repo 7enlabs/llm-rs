@@ -1034,3 +1034,34 @@ fn the_default_gate_stays_off() {
     }
     assert_eq!(g.rounds(), 1);
 }
+
+#[test]
+fn consensus_refuses_a_key_whose_occurrences_disagree() {
+    // "a b" is followed by 1 in one place and by 2 in another: that is a value, not a shape.
+    let toks = [10, 20, 1, 10, 20, 2, 99];
+    let d = ConsensusDraft::new(&toks, 2, 2);
+    assert!(d.propose(&[10, 20], 3).is_empty());
+}
+
+#[test]
+fn consensus_proposes_when_the_occurrences_agree() {
+    let toks = [10, 20, 7, 30, 10, 20, 7, 30];
+    let d = ConsensusDraft::new(&toks, 2, 3);
+    assert_eq!(d.propose(&[10, 20], 2), vec![7, 30]);
+}
+
+#[test]
+fn numeric_extrapolates_a_counter() {
+    let d = NumericDraft::new(100); // digit 0 is token 100
+    let prefix = [100, 101, 102]; // 0 1 2
+    assert_eq!(d.propose(&prefix, 3), vec![103, 104, 105]);
+    let repeated = [105, 105, 105];
+    assert_eq!(d.propose(&repeated, 2), vec![105, 105]);
+}
+
+#[test]
+fn numeric_ignores_a_run_that_is_too_short_or_not_digits() {
+    let d = NumericDraft::new(100);
+    assert!(d.propose(&[103], 2).is_empty());
+    assert!(d.propose(&[500, 501], 2).is_empty());
+}
