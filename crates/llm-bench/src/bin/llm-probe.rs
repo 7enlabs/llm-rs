@@ -13,7 +13,8 @@ use llm_core::train::scratch::{model, ScratchCfg};
 use llm_core::train::Model;
 use llm_core::Gguf;
 
-const USAGE: &str = "llm-probe --ckpt FILE --eval FILE [--limit N] [--gguf T.gguf] [--gen \"text\"] [--n 16]";
+const USAGE: &str =
+    "llm-probe --ckpt FILE --eval FILE [--limit N] [--gguf T.gguf] [--gen \"text\"] [--n 16]";
 
 fn die(m: &str) -> ! {
     eprintln!("llm-probe: {m}");
@@ -27,11 +28,15 @@ fn main() {
     let mut prompt: Option<String> = None;
     let mut limit = 2000usize;
     let mut n_gen = 16usize;
-    let (mut vocab, mut d, mut layers, mut hid, mut heads, mut kv) = (151936usize, 64usize, 2usize, 128usize, 4usize, 4usize);
+    let (mut vocab, mut d, mut layers, mut hid, mut heads, mut kv) =
+        (151936usize, 64usize, 2usize, 128usize, 4usize, 4usize);
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
+        let mut val = || {
+            args.next()
+                .unwrap_or_else(|| die(&format!("{a} needs a value")))
+        };
         match a.as_str() {
             "--ckpt" => ckpt_path = Some(val()),
             "--eval" => eval_path = Some(val()),
@@ -54,7 +59,15 @@ fn main() {
     }
 
     let ckpt_path = ckpt_path.unwrap_or_else(|| die(USAGE));
-    let cfg = ScratchCfg { vocab, d, n_layers: layers, d_hid: hid, n_head: heads, n_head_kv: kv, seed: 7 };
+    let cfg = ScratchCfg {
+        vocab,
+        d,
+        n_layers: layers,
+        d_hid: hid,
+        n_head: heads,
+        n_head_kv: kv,
+        seed: 7,
+    };
     let mut m: Model<llm_core::train::Layer> = model(&cfg);
     ckpt::load(std::path::Path::new(&ckpt_path), &mut m)
         .unwrap_or_else(|e| die(&format!("load checkpoint: {e}")));
@@ -71,7 +84,9 @@ fn main() {
         let w = 32usize;
         let n_win = ((total as usize).saturating_sub(1) / w).min(limit);
         let mut buf = vec![0u32; n_win * w + 1];
-        let read = shard.read(0, &mut buf).unwrap_or_else(|e| die(&format!("read eval shard: {e}")));
+        let read = shard
+            .read(0, &mut buf)
+            .unwrap_or_else(|e| die(&format!("read eval shard: {e}")));
         if read < n_win * w + 1 {
             die("eval shard shorter than requested");
         }
@@ -85,7 +100,10 @@ fn main() {
 
         for wi in 0..n_win {
             let start = wi * w;
-            let win: Vec<usize> = buf[start..start + w - 1].iter().map(|&t| t as usize).collect();
+            let win: Vec<usize> = buf[start..start + w - 1]
+                .iter()
+                .map(|&t| t as usize)
+                .collect();
             let cache = m.forward(&win);
             for (i, logits) in cache.logits.iter().enumerate() {
                 let target = buf[start + i + 1] as usize;
@@ -128,9 +146,16 @@ fn main() {
         }
 
         let ppl = (loss_sum / n_pred as f64).exp();
-        println!("== teacher-forced on held-out, {n_win} windows x {w} tokens, {n_pred} predictions");
+        println!(
+            "== teacher-forced on held-out, {n_win} windows x {w} tokens, {n_pred} predictions"
+        );
         println!("perplexity {ppl:.3}");
-        println!("top1 {:.2}%  top5 {:.2}%  mean rank {:.1}", 100.0 * top1 as f64 / n_pred as f64, 100.0 * top5 as f64 / n_pred as f64, rank_sum / n_pred as f64);
+        println!(
+            "top1 {:.2}%  top5 {:.2}%  mean rank {:.1}",
+            100.0 * top1 as f64 / n_pred as f64,
+            100.0 * top5 as f64 / n_pred as f64,
+            rank_sum / n_pred as f64
+        );
         print!("top1 by position:");
         for (i, (hit, cnt)) in by_pos.iter().enumerate() {
             if *cnt > 0 && (i + 1) % 5 == 0 {
