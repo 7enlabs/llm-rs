@@ -116,6 +116,9 @@ pub struct FileMat {
     /// One handle per tensor, not per expert: a 64 expert layer would otherwise hold 64 handles and
     /// the 16B file needs 4992 of them, past the default limit of 1024.
     pub file: std::sync::Arc<std::fs::File>,
+    /// The whole file mapped read-only, shared by every `FileMat` cut from it. `None` on targets
+    /// without `mmap` or when the map failed, and `read_at` then reads the bytes instead.
+    pub map: Option<std::sync::Arc<crate::mmap::Mapping>>,
     pub offset: u64,
     pub row_bytes: usize,
     pub rows: usize,
@@ -130,6 +133,20 @@ impl FileMat {
 
     /// Read `buf.len()` bytes at `at` without moving the file cursor.
     fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<()> {
+        // Mapped: the bytes are already in the address space, so this is a copy with no syscall
+        // and no page fault per read once the page is hot.
+        if let Some(m) = &self.map {
+            return match m.get(at, buf.len() as u64) {
+                Some(s) => {
+                    buf.copy_from_slice(s);
+                    Ok(())
+                }
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "tensor reads past the end of the mapped file",
+                )),
+            };
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -5333,6 +5350,7 @@ mod slab_read_tests {
 
         let f = FileMat {
             file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+            map: None,
             offset: 10,
             row_bytes,
             rows,
@@ -5359,6 +5377,7 @@ mod slab_read_tests {
         std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
         let f = FileMat {
             file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+            map: None,
             offset: 0,
             row_bytes: 1,
             rows: (FileMat::SLAB_MAX_BYTES as usize) + 1,

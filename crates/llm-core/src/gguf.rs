@@ -250,7 +250,10 @@ impl Gguf {
         Ok(io::BufReader::with_capacity(1 << 20, f))
     }
 
-    pub fn read_tensor(&self, path: &str, name: &str) -> io::Result<Vec<u8>> {
+    /// Where one tensor starts and how many bytes it occupies, checked against the tensor table
+    /// but not against the file. `read_tensor` compares this with the file length before it
+    /// allocates, and `tensor_bytes` bounds it against the map instead.
+    pub fn tensor_span(&self, name: &str) -> io::Result<(u64, u64)> {
         let t = self
             .tensor(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}")))?;
@@ -269,8 +272,31 @@ impl Gguf {
                 ),
             )
         })?;
+        Ok((self.data_start + t.offset, n))
+    }
+
+    /// The tensor as a slice into a map of the same file: no copy, no allocation. The span is
+    /// bounds checked against the map, so a truncated file is an error here too.
+    pub fn tensor_bytes<'a>(
+        &self,
+        map: &'a crate::mmap::Mapping,
+        name: &str,
+    ) -> io::Result<&'a [u8]> {
+        let (start, n) = self.tensor_span(name)?;
+        map.get(start, n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tensor {name} needs {n} bytes at offset {start}, map is {} bytes",
+                    map.len()
+                ),
+            )
+        })
+    }
+
+    pub fn read_tensor(&self, path: &str, name: &str) -> io::Result<Vec<u8>> {
+        let (start, n) = self.tensor_span(name)?;
         let mut f = File::open(path)?;
-        let start = self.data_start + t.offset;
         // Refuse before allocating, not after: `n` comes from the file, and a 37 byte one claiming
         // a 2^40 element tensor used to allocate a terabyte and abort (SIGABRT).
         let file_len = f.metadata()?.len();
