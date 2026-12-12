@@ -67,8 +67,8 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/qemu-a64 \
           cargo test --release --lib --target aarch64-unknown-linux-gnu
 
-      - name: every requirement has a task
-        run: bash scripts/check-spec.sh
+      - name: docs are enforced, not prose
+        run: bash scripts/check-docs.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -94,7 +94,7 @@ jobs:
 
   # The production gate is not here on purpose: it reads a 418 MB model and measures bandwidth
   # against the machine it runs on, so a shared runner would report the runner's neighbours, not
-  # the engine. It runs on the work box, and its output is recorded in specs/004.
+  # the engine. It runs on the work box, and its output is recorded in issue #262.
 
   # macOS was added back on 2026-12-03 after the account was given runner access. The job is here,
   # not only in the release matrix, because a release job that dies on a missing runner wastes a
