@@ -9,7 +9,7 @@
 ```
 cargo fmt --all -- --check
 bash scripts/check-hotpath.sh
-bash scripts/check-spec.sh
+bash scripts/check-docs.sh
 cargo test --release --lib
 aislop ci
 ```
