@@ -4,6 +4,15 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
+## 0.2.1 - 2026-12-12
+
+### Release
+- The release tag is signed by the team key on `7en-server`, which the account has registered, so GitHub
+  shows this release as Verified. `v0.2.0` carries a signature from a key the account does not have
+  registered, and its badge reads "unknown key"; the signature still verifies against
+  `.github/allowed_signers`, which now lists both keys.
+- No behaviour change: the only difference in the binaries is the version string they report.
+
 ## 0.2.0 - 2026-12-12
 
 ### Command line
