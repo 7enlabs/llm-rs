@@ -53,6 +53,11 @@ jobs:
       # a target that compiles but never executes is half a port.
       - name: it builds and runs for aarch64
         run: |
+          # The runner image can ship third-party apt sources that answer 403 for this release
+          # (packages.microsoft.com/ubuntu/26.04 stopped serving InRelease), and a single failing
+          # source aborts the whole update. None of them are needed to install cross tools, so they
+          # are dropped before the update instead of being retried.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 \( -name '*microsoft*' -o -name '*azure*' \) -delete 2>/dev/null || true
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           rustup target add aarch64-unknown-linux-gnu
