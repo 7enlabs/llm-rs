@@ -2,13 +2,6 @@
   "version": 1,
   "entries": [
     {
-      "rule": "clippy/clippy::type_complexity",
-      "engine": "lint",
-      "file": "crates/llm-bench/src/bin/kernel_probe.rs",
-      "fingerprint": "715f212189e6230c",
-      "count": 1
-    },
-    {
       "rule": "complexity/function-too-long",
       "engine": "code-quality",
       "file": "crates/llm-bench/src/bin/llm-gen.rs",
@@ -65,13 +58,6 @@
       "count": 1
     },
     {
-      "rule": "clippy/clippy::empty_line_after_outer_attr",
-      "engine": "lint",
-      "file": "crates/llm-core/src/model.rs",
-      "fingerprint": "df66de340e242f39",
-      "count": 1
-    },
-    {
       "rule": "clippy/clippy::needless_range_loop",
       "engine": "lint",
       "file": "crates/llm-core/src/model.rs",
@@ -97,20 +83,6 @@
       "engine": "ai-slop",
       "file": "crates/llm-core/src/pool.rs",
       "fingerprint": "97bf8163c0dade69",
-      "count": 1
-    },
-    {
-      "rule": "clippy/clippy::needless_range_loop",
-      "engine": "lint",
-      "file": "crates/llm-core/src/pool.rs",
-      "fingerprint": "6a6b9e716221a806",
-      "count": 1
-    },
-    {
-      "rule": "clippy/clippy::needless_range_loop",
-      "engine": "lint",
-      "file": "crates/llm-core/src/pool.rs",
-      "fingerprint": "d3827206dc217ed9",
       "count": 1
     },
     {

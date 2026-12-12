@@ -191,6 +191,29 @@ pub fn state_path() -> Option<std::path::PathBuf> {
     std::env::var_os("LLM_RS_STATE").map(std::path::PathBuf::from)
 }
 
+/// `LLM_RS_CACHE_DIR`: directory of saved sessions the server reuses between requests.
+///
+/// Unset means no cache: a server that writes files by default would surprise anyone who
+/// starts it to try one prompt. A path, like `state_path`, cannot live in `Config`.
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LLM_RS_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// `LLM_RS_CACHE_MB`: how many MiB of sessions that directory may hold. Default 512.
+///
+/// One saved position measured about 115 KB on the 0.4 GB model, so the default keeps roughly
+/// 4.500 positions: a few long conversations, not a growing pile. Zero or junk falls back to
+/// the default rather than turning the cache into a no-op with no message.
+pub fn cache_mb() -> u64 {
+    std::env::var("LLM_RS_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u64| *v > 0)
+        .unwrap_or(512)
+}
+
 pub fn get() -> Config {
     static CFG: OnceLock<Config> = OnceLock::new();
     *CFG.get_or_init(read)

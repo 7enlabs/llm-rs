@@ -34,6 +34,7 @@ pub mod nvfp4;
 pub mod packed;
 pub mod packed4;
 pub mod pool;
+pub mod prompt_cache;
 pub mod q4k;
 pub mod q4k_v2;
 pub mod q5k;
