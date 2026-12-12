@@ -53,7 +53,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git fetch -q --depth=0 origin main || git fetch -q origin main
+          # The ancestry question is asked of origin/main, not of FETCH_HEAD: name the destination ref so the
+          # check reads the branch it claims to read, whether or not the checkout already created it.
+          git fetch -q --force origin "+refs/heads/main:refs/remotes/origin/main"
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main" >&2
             git log --oneline -1 "$GITHUB_SHA" >&2
