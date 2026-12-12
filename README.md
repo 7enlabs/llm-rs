@@ -18,7 +18,8 @@ cargo run --release -p llm-bench -- /path/to/model.gguf token_embd.weight 20 4
 cargo run --release --bin llm-gen -- /path/to/model.gguf "The capital of France is" 24 0
 ```
 
-Every binary answers `-h`. `llm-gen` takes model, prompt, tokens, temperature
+`scripts/check-all.sh` runs every gate in order and stops at the first failure; pass a model path to
+include the production gate. Every binary answers `-h`. `llm-gen` takes model, prompt, tokens, temperature
 (0 = greedy); `llm-eval` scores the answer cases; `llm-bench` times one real
 tensor.
 
