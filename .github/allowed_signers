@@ -3,4 +3,8 @@
 # `git verify-tag vX.Y.Z` checks the signature against this file, so a fresh clone can answer
 # "who signed this tag" without trusting a key server. The same key is in .github/workflows/release.yml's
 # guard job: a tag that does not verify against this list never reaches a build.
+#
+# Two keys on purpose: the one that signed v0.2.0 stopped being registered with GitHub, so
+# v0.2.1 moved to the team key on 7en-server. Both stay listed so an older tag still verifies.
 atnnez@gmail.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMAKc3edjf8pImB8yi+o1tfVLpk54hNFxTpZAxDV+g7/
+7enlab@gmail.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL/EjN2dLF4BzDToCAJQmhnTHnthDOjt0su/EmvgWrlX 7enlabs release signing
