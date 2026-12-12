@@ -127,17 +127,29 @@ fn resuming_after_a_kill_matches_an_uninterrupted_run() {
     );
     assert!(ck.exists(), "checkpoint khong duoc ghi truoc khi in step");
 
-    // Resume: phai bat dau o buoc 4, khong phai 0.
+    // Resume: phai tiep tu dung buoc ma checkpoint dang giu, khong phai tu 0.
+    //
+    // The child does not stop the instant it prints "step 4/8": it can write steps 5..8 before the
+    // kill lands, and `--save-every 1` means the file on disk is whatever it last wrote. Asserting
+    // "resumed at step 4" therefore asserted a race. The invariant that matters is that the resume
+    // point is the checkpoint's own step, at least 4 and at most 8, and that the run continues from
+    // there rather than repeating it.
     a.push("--resume".into());
     a.push(ck.display().to_string());
     let resumed = run(&a);
+    let at = resumed
+        .split("resumed at step ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("khong doc duoc buoc resume: {resumed}"));
     assert!(
-        resumed.contains("resumed at step 4 of 8"),
-        "resume khong tiep tu checkpoint: {resumed}"
+        (4..=8).contains(&at),
+        "resume bat dau o buoc {at}, ngoai khoang checkpoint co the ghi [4, 8]: {resumed}"
     );
     assert!(
-        !resumed.contains("step 4/8 loss"),
-        "resume chay lai buoc cu: {resumed}"
+        !resumed.contains(&format!("step {at}/8 loss")),
+        "resume chay lai buoc {at}: {resumed}"
     );
 
     let (x, y) = (last_loss(&straight), last_loss(&resumed));

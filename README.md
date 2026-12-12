@@ -76,8 +76,8 @@ curl -s -X POST http://127.0.0.1:18088/v1/completions \
   -d '{"prompt":"The capital of France is","max_tokens":16,"temperature":0}'
 ```
 
-`/health` answers with the model shape, the simd level this build reports, the worker count and the
-context. `/v1/completions` answers with the text, the token counts, the seconds and tok/s, so a
+`/health` answers with the embedding width (`n_embd`, not the model name), the simd level this build
+reports, the worker count and the context. `/v1/completions` answers with the text, the token counts, the seconds and tok/s, so a
 caller sees what a request cost. It is loopback only and requests are served one at a time: the
 engine owns one KV cache and one thread pool, and putting either behind a lock would slow the hot
 loop for a concurrency nobody has asked for yet. Put a proxy in front when that changes.

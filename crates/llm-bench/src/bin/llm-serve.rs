@@ -6,7 +6,7 @@
 //!
 //! Two routes, both answered from one process that holds the weights:
 //!
-//!   GET  /health          -> {"status":"ok","model":..,"simd":..,"workers":..,"ctx":..}
+//!   GET  /health          -> {"status":"ok","n_embd":..,"simd":..,"workers":..,"ctx":..}
 //!   POST /v1/completions  -> {"prompt":"..","max_tokens":64,"temperature":0.0}
 //!                            <- {"text":"..","prompt_tokens":N,"completion_tokens":N,
 //!                                "seconds":s,"tok_per_s":x}
@@ -243,7 +243,7 @@ fn route(e: &Engine, method: &str, route_path: &str, body: &str) -> (u16, String
         ("GET", "/health") | ("GET", "") => (
             200,
             format!(
-                "{{\"status\":\"ok\",\"model\":{},\"simd\":\"{}\",\"workers\":{},\"ctx\":{}}}",
+                "{{\"status\":\"ok\",\"n_embd\":{},\"simd\":\"{}\",\"workers\":{},\"ctx\":{}}}",
                 quote(&e.model.cfg.n_embd.to_string()),
                 llm_core::pool::simd_level(),
                 e.pool.as_ref().map(|p| p.size()).unwrap_or(0) + 1,
@@ -352,6 +352,14 @@ fn completions(
 }
 
 /// The one JSON string field this endpoint needs. Not a parser; it refuses instead of guessing.
+fn read_hex4(chars: &mut std::str::Chars) -> Option<u32> {
+    let hex: String = chars.by_ref().take(4).collect();
+    if hex.len() != 4 {
+        return None;
+    }
+    u32::from_str_radix(&hex, 16).ok()
+}
+
 fn field_str(body: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     let at = body.find(&pat)?;
@@ -368,9 +376,23 @@ fn field_str(body: &str, key: &str) -> Option<String> {
                 't' => out.push('\t'),
                 'r' => out.push('\r'),
                 'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let v = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(v)?);
+                    let v = read_hex4(&mut chars)?;
+                    // A non-BMP character arrives as a surrogate pair, the form every strict JSON
+                    // encoder writes: `\ud83d\ude00` is the same emoji as the raw bytes. Accepting
+                    // only the raw form refuses prompts a correct client can also send escaped.
+                    if (0xD800..0xDC00).contains(&v) {
+                        if chars.next() != Some('\\') || chars.next() != Some('u') {
+                            return None;
+                        }
+                        let lo = read_hex4(&mut chars)?;
+                        if !(0xDC00..0xE000).contains(&lo) {
+                            return None;
+                        }
+                        let cp = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                        out.push(char::from_u32(cp)?);
+                    } else {
+                        out.push(char::from_u32(v)?);
+                    }
                 }
                 other => out.push(other),
             },
@@ -470,5 +492,37 @@ mod tests {
     #[test]
     fn escapes_what_it_writes() {
         assert_eq!(quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::field_str;
+
+    /// A non-BMP character arrives escaped as a surrogate pair from every strict encoder
+    /// (`json.dumps(..., ensure_ascii=True)`, some `JSON.stringify` paths).
+    #[test]
+    fn surrogate_pair_decodes_to_one_char() {
+        let body = "{\"prompt\":\"hi \\ud83d\\ude00\"}";
+        assert_eq!(field_str(body, "prompt").as_deref(), Some("hi \u{1F600}"));
+    }
+
+    #[test]
+    fn raw_utf8_passes_through() {
+        let body = "{\"prompt\":\"hi \u{1F600}\"}";
+        assert_eq!(field_str(body, "prompt").as_deref(), Some("hi \u{1F600}"));
+    }
+
+    #[test]
+    fn plain_escapes_still_work() {
+        let body = "{\"prompt\":\"a\\nb\\tc\\\"d\"}";
+        assert_eq!(field_str(body, "prompt").as_deref(), Some("a\nb\tc\"d"));
+    }
+
+    /// Half a pair is not a character; refusing beats inventing a replacement char.
+    #[test]
+    fn lone_high_surrogate_is_refused() {
+        let body = "{\"prompt\":\"hi \\ud83d\"}";
+        assert_eq!(field_str(body, "prompt"), None);
     }
 }
