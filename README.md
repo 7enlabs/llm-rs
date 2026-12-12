@@ -49,6 +49,19 @@ generated into [FACTS.md](FACTS.md), and the meaning is the doc comment on each
 
 A number is quoted only with the machine and the spread that produced it.
 
+Machine for the three rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
+
+- `llm-bench --synthetic <rows> <cols> <repeats> [threads]` streams a Q4_K matrix
+  bigger than L3, so DRAM bandwidth is what it reports: **19.9 GB/s** on one
+  thread and **65.5 GB/s** on four (three runs, spread 6.1%), which puts the
+  23 GB/s target at two threads. A row that fits in L3 cannot answer this.
+- Qwen3-0.6B Q4_K_M, greedy, 64 tokens: **64.2** tok/s on one thread, 152.0 on
+  two, 176.6 on three, 170.0 on four (three runs, widest spread 15%). Scaling
+  stops at three because four cores together already sit at the DRAM rate.
+- `int8_ceiling` with column blocking (`variant 1`) against the row-major walk:
+  792 GFLOP/s and 784 GFLOP/s at 192x25600x2560, no gain. The kernel is ALU
+  bound at 818 GFLOP/s one core, so a blocked GEMM buys nothing here.
+
 - `scripts/dram_bytes.sh` reads the CPU's own counter, not a kernel's belief
   about its traffic. A machine that cannot count prints `DRAM_COUNTER=none` and
   exits 1, so an unmeasureable run cannot be quoted as if it had measured.
