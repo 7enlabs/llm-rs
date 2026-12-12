@@ -40,6 +40,9 @@ jobs:
           # .github/allowed_signers, so the claim names a key rather than whoever pushed.
           git config --global gpg.format ssh
           git config --global gpg.ssh.allowedSignersFile "$GITHUB_WORKSPACE/.github/allowed_signers"
+          # A checkout names the tag's commit, not the tag object, so the signed object is fetched here.
+          # Without it verify-tag answers "cannot verify a non-tag object of type commit".
+          git fetch -q --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           if ! git verify-tag "$GITHUB_REF_NAME"; then
             echo "tag $GITHUB_REF_NAME is not signed by a key in .github/allowed_signers" >&2
             exit 1
