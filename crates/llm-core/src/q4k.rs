@@ -222,6 +222,51 @@ pub fn gemv_q4k(p: &PackedQ4K, act: &ActQ8) -> Vec<f32> {
     out
 }
 
+/// The same product over `r0..r1` only, written into `out[0..r1-r0]`.
+///
+/// Rows are independent, so a caller that has no thread pool of its own can split a
+/// matrix into bands and run them at once. The model's decode path does have a pool
+/// and must keep calling [`gemv_q4k`]; splitting here as well would oversubscribe.
+pub fn gemv_q4k_band(p: &PackedQ4K, act: &ActQ8, r0: usize, r1: usize, out: &mut [f32]) {
+    assert!(r1 <= p.rows, "band ends past the last row");
+    assert_eq!(out.len(), r1 - r0, "output slice must match the band");
+    let bpr = p.cols / QK_K;
+    for (k, r) in (r0..r1).enumerate() {
+        // SAFETY: row r lies inside the packed buffers; the activation buffers
+        // cover cols values and cols/32 sums.
+        out[k] = unsafe {
+            row(
+                p.qs.as_ptr().add(r * bpr * 128),
+                p.sc.as_ptr().add(r * bpr * 8),
+                p.mn.as_ptr().add(r * bpr * 8),
+                act.q.as_ptr(),
+                act.d.as_ptr(),
+                act.sum.as_ptr(),
+                bpr,
+            )
+        };
+    }
+}
+
+/// [`gemv_q4k`] spread over `threads` bands. For standalone callers only, see
+/// [`gemv_q4k_band`].
+pub fn gemv_q4k_threads(p: &PackedQ4K, act: &ActQ8, threads: usize) -> Vec<f32> {
+    assert!(act.q.len() >= p.cols, "activation buffer too small");
+    if threads <= 1 || p.rows < 2 {
+        return gemv_q4k(p, act);
+    }
+    let threads = threads.min(p.rows);
+    let band = p.rows.div_ceil(threads);
+    let mut out = vec![0f32; p.rows];
+    std::thread::scope(|s| {
+        for (i, chunk) in out.chunks_mut(band).enumerate() {
+            let r0 = i * band;
+            s.spawn(move || gemv_q4k_band(p, act, r0, r0 + chunk.len(), chunk));
+        }
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +292,25 @@ mod tests {
             b[i] = (rnd() % 256) as u8;
         }
         b
+    }
+
+    #[test]
+    fn threads_match_the_single_threaded_product() {
+        let mut rnd = lcg(7);
+        let rows = 11;
+        let cols = 512;
+        let mut w = Vec::new();
+        for _ in 0..(rows * cols / QK_K) {
+            w.extend_from_slice(&random_block(&mut rnd));
+        }
+        let p = pack_q4_k(&w, rows, cols);
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.011).sin()).collect();
+        let act = quantize(&x);
+        let one = gemv_q4k(&p, &act);
+        for threads in [2, 3, 4, 64] {
+            let many = gemv_q4k_threads(&p, &act, threads);
+            assert_eq!(one, many, "threads={threads} changed the result");
+        }
     }
 
     #[test]

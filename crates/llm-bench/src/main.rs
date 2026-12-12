@@ -11,7 +11,7 @@ use llm_core::gemv::{gemv_q8_0, gemv_q8_0_parallel};
 use llm_core::packed::{gemv, gemv_fast, gemv_parallel, pack_q8_0};
 use llm_core::packed4::{gemv_x4, pack_q8_0_x4};
 use llm_core::pool::Pool;
-use llm_core::q4k::{gemv_q4k, pack_q4_k};
+use llm_core::q4k::{gemv_q4k, gemv_q4k_threads, pack_q4_k};
 use llm_core::quant::quantize;
 use llm_core::Gguf;
 
@@ -21,6 +21,24 @@ fn main() {
         eprintln!("usage: llm-bench <model.gguf> [tensor] [repeats] [threads]");
         std::process::exit(2);
     }
+    // Synthetic weights, so a matrix bigger than L3 can be streamed on a box that has no
+    // model large enough: bytes read per pass is exact and the answer is DRAM bandwidth.
+    if args.get(1).map(String::as_str) == Some("--synthetic") {
+        if args.len() < 5 {
+            eprintln!("usage: llm-bench --synthetic <rows> <cols> <repeats> [threads]");
+            std::process::exit(2);
+        }
+        let rows: usize = args[2].parse().expect("rows");
+        let cols: usize = args[3].parse().expect("cols");
+        let repeats: usize = args[4].parse().expect("repeats");
+        let threads: usize = args
+            .get(5)
+            .map(|s| s.parse().expect("threads"))
+            .unwrap_or(1);
+        bench_synthetic(rows, cols, repeats, threads);
+        return;
+    }
+
     let path = &args[1];
     let g = match Gguf::open(path) {
         Ok(g) => g,
@@ -240,6 +258,39 @@ fn bench_q4k(path: &str, g: &Gguf, t: &llm_core::gguf::TensorInfo, repeats: usiz
     println!("repeats {repeats}");
     println!(
         "q4k, 1 thread   {:>8.3} ms   {:>6.1} GB/s",
+        secs * 1e3,
+        w.len() as f64 / secs / 1e9
+    );
+    println!("(checksum {sink:.3}, ignore)");
+}
+
+/// Streams a Q4_K matrix of the requested size and reports the bytes read per second.
+///
+/// The weights are zero, which is fine: the kernel reads every byte of every row and
+/// the min term is zero too, so time per pass is set by the read, not the arithmetic
+/// on the values.
+fn bench_synthetic(rows: usize, cols: usize, repeats: usize, threads: usize) {
+    const Q4_K_SIZE: usize = 144;
+    let blocks = rows * cols / 256;
+    let w = vec![0u8; blocks * Q4_K_SIZE];
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.017).sin()).collect();
+    let act = quantize(&x);
+    let p = pack_q4_k(&w, rows, cols);
+    let _ = gemv_q4k_threads(&p, &act, threads);
+    let mut sink = 0f32;
+    let t0 = Instant::now();
+    for _ in 0..repeats {
+        sink += gemv_q4k_threads(&p, &act, threads)[0];
+    }
+    let secs = t0.elapsed().as_secs_f64() / repeats as f64;
+    println!("synthetic rows={rows} cols={cols} threads={threads}");
+    println!(
+        "bytes   {} ({:.1} MiB)",
+        w.len(),
+        w.len() as f64 / 1048576.0
+    );
+    println!(
+        "q4k streams {:>8.3} ms   {:>6.1} GB/s",
         secs * 1e3,
         w.len() as f64 / secs / 1e9
     );
