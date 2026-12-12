@@ -18,6 +18,7 @@ These are the gates, in the order they fail. A PR that is red on any of them is 
 | formatting | CI, pre-push | `cargo fmt --all -- --check` |
 | the environment is read only in `config.rs` | CI, pre-push | `bash scripts/check-hotpath.sh` |
 | no plan file, links resolve, `FACTS.md` current | CI, pre-push | `bash scripts/check-docs.sh` |
+| workflows and scripts take arguments git accepts | CI, pre-push | `bash scripts/check-workflows.sh` |
 | library tests | CI, pre-push | `cargo test --release --lib` |
 | slop, new findings only | CI | `aislop ci` |
 | builds and runs on aarch64 under qemu | CI | the `check` job |

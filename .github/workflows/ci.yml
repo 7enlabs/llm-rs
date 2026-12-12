@@ -41,6 +41,12 @@ jobs:
       - name: environment is read once, in config.rs
         run: bash scripts/check-hotpath.sh
 
+      # Workflows and scripts carry arguments nobody exercises until a release is already public.
+      # A failing fetch hidden behind `||` kept the release log green while the command the author
+      # meant to run never ran; this reads the tree for the arguments git rejects outright.
+      - name: workflows take arguments git accepts
+        run: bash scripts/check-workflows.sh
+
       # The release job reads its description out of CHANGELOG.md with this script. A regex that crosses a
       # newline silently dropped the first bullet of a section, which is the kind of quiet wrong answer a
       # release page then publishes, so the parser is tested on every push rather than on the tag.
