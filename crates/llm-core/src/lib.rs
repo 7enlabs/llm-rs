@@ -27,6 +27,7 @@ pub mod hf_load;
 pub mod hf_model;
 pub mod json;
 pub mod lora;
+pub mod mmap;
 pub mod model;
 pub mod mxfp4;
 pub mod nvfp4;

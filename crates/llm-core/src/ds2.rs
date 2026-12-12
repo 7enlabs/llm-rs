@@ -856,10 +856,16 @@ fn experts(
             ));
         }
         let file = std::sync::Arc::new(std::fs::File::open(path)?);
+        // Map once for the whole file and share it with every expert cut from this tensor. Each
+        // expert then costs an offset, not another mapping.
+        let map = crate::mmap::Mapping::open(std::path::Path::new(path))
+            .ok()
+            .map(std::sync::Arc::new);
         let mut out = Vec::with_capacity(n_expert);
         for e in 0..n_expert {
             out.push(Mat::File(std::sync::Arc::new(crate::model::FileMat {
                 file: std::sync::Arc::clone(&file),
+                map: map.clone(),
                 offset: base + (e * per_bytes) as u64,
                 row_bytes,
                 rows,
