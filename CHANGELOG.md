@@ -4,7 +4,7 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
-## Unreleased
+## 0.2.0 - 2026-12-12
 
 ### Command line
 - `llm-gen`, `llm-ppl`, `llm-eval` and `kinds` answer `--version` with the version in the manifest they
@@ -12,6 +12,65 @@ in measured speed, not every commit.
   could not be asked which release it was.
 - A missing argument exits 2 with a usage line on stderr in all four. `kinds` used to abort (rc=134) and
   `llm-ppl` exited 1.
+
+### Serve
+- `Content-Length` is capped at 8 MiB and refused with 413. One header line claiming a terabyte used to
+  be allocated before a byte was read, and the process died.
+- Each connection is read on its own thread with a 15 s timeout, so headers-then-silence no longer holds
+  the endpoint: `/health` answered in 0,01 s where the client had given up at 5,01 s. Throughput is
+  unchanged at 105 tok/s, because the engine still serves one request at a time.
+- `/health` names the embedding width `n_embd`, and `model` is absent. A client routing on `model` was
+  reading 1024.
+- A non-BMP character written as two escapes (`\ud83d\ude00`) is decoded into one character instead of
+  refusing the prompt; a lone high surrogate is still refused rather than replaced.
+
+### Vision
+- `llm-vit` runs one image through the SigLIP tower and times it, and `kinds --tensors` prints a GGUF
+  tensor inventory without loading the weights. The tower was found to ignore its own input because
+  the 64 COCO embeddings measured were byte-identical.
+- The text path can start a forward pass from an embedding rather than a token id, and `llm-inject`
+  splices raw image embeddings into a live stream, refusing a width mismatch.
+
+### Training
+- A corpus lives on disk as u32 token shards, and a model can be built from a seed, so a run starts at
+  step zero instead of from a GGUF.
+- A checkpoint carries the optimiser moments as well as the weights, and a resumed run reproduces the
+  uninterrupted one; runs report perplexity per shard.
+- `llm-train` takes a seed, reads a shard, scores a held-out shard, and measures how much of an adapter's
+  rank the update actually uses.
+- A BPE vocabulary can be trained from a corpus, and `llm-vocab` reports each file's share of the tokens.
+- The projector is trained through the language model's loss: held-out CE 9,0714 with no image rows,
+  9,0242 with an untrained projection, 8,7424 trained.
+
+### Speculative decoding
+- A copy drafter on a suffix automaton accepts 90,12% of its tokens with a 3,60 mean accepted prefix,
+  against 40,67% and 1,60 for an ngram 5/5 drafter on the same prompt.
+
+### Speed and measurement
+- `llm-bench` reads Q4_K tensors as well as Q8_0: 26,4 GB/s on `blk.0.attn_q.weight` [1024x2048], which
+  is the cache-resident rate the tensors of a 0.6B model can show.
+- `llm-bench --synthetic` builds a Q4_K matrix at any size, so the DRAM rate can be measured on a box
+  whose model never leaves L3: 19,9 GB/s on one thread, 34,1 on two, 65,5 on four.
+- Qwen3-0.6B Q4_K_M decode: 64,2 / 152,0 / 176,6 / 170,0 tok/s at 1 / 2 / 3 / 4 threads. Scaling stops at
+  three because four cores together already sit at the DRAM rate.
+- `int8_ceiling` walks tiles in column blocks: 792 GFLOP/s row-major against 784 blocked at
+  192x25600x2560, so the kernel is ALU bound at 818 GFLOP/s per core and a blocked GEMM has no headroom
+  to find.
+- The vocabulary head is split across threads, and the repack's peak RSS is 738,9 MiB, the same with
+  `LLM_RS_FORCE_RAW=1`.
+
+### Docs and CI
+- `FACTS.md` is generated from the code and the docs check fails when the committed copy is stale.
+  README went from 431 lines to 88, and every link has to resolve.
+- `scripts/check-all.sh` runs fmt, build, tests, the hotpath check and the docs check in order: 5,3 s on
+  a clean tree, and it stops at the first failure.
+- `specs/` is gone; its open work is issue #262.
+
+### Release pipeline
+- A release tag is signed with SSH and the guard job verifies it against `.github/allowed_signers`
+  before anything is built, so a tag names a key rather than whoever pushed it.
+  `scripts/bump-version.sh` signs the tag, verifies the signature, and refuses to start on a machine
+  with no signing key.
 
 ## 0.1.5 - 2026-12-10
 
