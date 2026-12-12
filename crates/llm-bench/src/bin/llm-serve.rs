@@ -238,16 +238,27 @@ fn read_request(s: &mut TcpStream) -> Result<Option<Request>, Refusal> {
     )))
 }
 
+/// The `/health` body. The width is named `n_embd`, not `model`: a client that routes on `model`
+/// expects a name, and this endpoint has no name to give (issue #258).
+fn health_json(n_embd: usize, simd: &str, workers: usize, ctx: usize) -> String {
+    format!(
+        "{{\"status\":\"ok\",\"n_embd\":{},\"simd\":\"{}\",\"workers\":{},\"ctx\":{}}}",
+        quote(&n_embd.to_string()),
+        simd,
+        workers,
+        ctx
+    )
+}
+
 fn route(e: &Engine, method: &str, route_path: &str, body: &str) -> (u16, String) {
     match (method, route_path) {
         ("GET", "/health") | ("GET", "") => (
             200,
-            format!(
-                "{{\"status\":\"ok\",\"n_embd\":{},\"simd\":\"{}\",\"workers\":{},\"ctx\":{}}}",
-                quote(&e.model.cfg.n_embd.to_string()),
+            health_json(
+                e.model.cfg.n_embd,
                 llm_core::pool::simd_level(),
                 e.pool.as_ref().map(|p| p.size()).unwrap_or(0) + 1,
-                e.ctx
+                e.ctx,
             ),
         ),
         ("POST", "/v1/completions") => match completions(&e.model, &e.tok, &e.pool, e.ctx, body) {
@@ -474,6 +485,14 @@ fn sample(v: &[f32], temp: f32, rnd: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key is the contract a client routes on. #258 shipped `model` here holding 1024.
+    #[test]
+    fn health_names_the_width_not_the_model() {
+        let body = health_json(1024, "avx2", 4, 4096);
+        assert!(body.contains("\"n_embd\":\"1024\""), "{body}");
+        assert!(!body.contains("\"model\""), "{body}");
+    }
 
     #[test]
     fn reads_the_three_fields_it_serves() {
