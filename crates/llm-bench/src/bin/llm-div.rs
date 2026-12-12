@@ -19,6 +19,13 @@ use llm_core::model::{KvCache, Model};
 use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 
+const USAGE: &str = "usage: llm-div <a.gguf> <b.gguf> <prompts.txt> [n_predict] [jsonl_out]";
+
+fn die(code: i32, msg: String) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(code)
+}
+
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
     for (i, &x) in v.iter().enumerate() {
@@ -63,60 +70,71 @@ fn kl_divergence(a: &[f32], b: &[f32], pa: &mut [f64], pb: &mut [f64]) -> f64 {
     kl.max(0.0)
 }
 
-fn main() {
+struct Args {
+    a: String,
+    b: String,
+    prompts: String,
+    n_predict: usize,
+    out: Option<String>,
+}
+
+fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        eprintln!("usage: llm-div <a.gguf> <b.gguf> <prompts.txt> [n_predict] [jsonl_out]");
+        eprintln!("{USAGE}");
         eprintln!("  one prompt per line; compares the softmax distributions of both builds");
         std::process::exit(2);
     }
-    let (pa, pb, prompts_path) = (&args[1], &args[2], &args[3]);
-    let n_predict: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(32);
-
-    let t_load = Instant::now();
-    let ga = match Gguf::open(pa) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("open {pa}: {e}");
-            std::process::exit(1);
-        }
-    };
-    let tok = match Tokenizer::from_gguf(&ga) {
-        Some(t) => t,
-        None => {
-            eprintln!("no tokenizer in {pa}");
-            std::process::exit(1);
-        }
-    };
-    drop(ga);
-    let a = match Model::load(pa, false) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("load {pa}: {e}");
-            std::process::exit(1);
-        }
-    };
-    let b = match Model::load(pb, false) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("load {pb}: {e}");
-            std::process::exit(1);
-        }
-    };
-    if a.cfg.vocab != b.cfg.vocab {
-        eprintln!(
-            "vocab differs: {pa} {} against {pb} {}, the distributions are not comparable",
-            a.cfg.vocab, b.cfg.vocab
-        );
-        std::process::exit(2);
+    Args {
+        a: args[1].clone(),
+        b: args[2].clone(),
+        prompts: args[3].clone(),
+        n_predict: args.get(4).and_then(|v| v.parse().ok()).unwrap_or(32),
+        out: args.get(5).cloned(),
     }
-    let vocab = a.cfg.vocab;
-    let ctx = a.cfg.ctx.min(b.cfg.ctx).min(4096).max(n_predict + 8);
-    eprintln!(
-        "loaded both in {:.1} s: vocab {vocab}, ctx {ctx}, n_predict {n_predict}",
-        t_load.elapsed().as_secs_f64()
-    );
+}
 
+fn load_tokenizer(path: &str) -> Tokenizer {
+    match Gguf::open(path) {
+        Ok(g) => match Tokenizer::from_gguf(&g) {
+            Some(t) => t,
+            None => die(1, format!("no tokenizer in {path}")),
+        },
+        Err(e) => die(1, format!("open {path}: {e}")),
+    }
+}
+
+/// Two builds plus the settings both sides share, so one prompt can be scored on its own.
+struct Pair {
+    a: Model,
+    b: Model,
+    tok: Tokenizer,
+    vocab: usize,
+    ctx: usize,
+    n_predict: usize,
+    batch: usize,
+    pool: Option<Pool>,
+}
+
+fn load_pair(args: &Args) -> Pair {
+    let (pa, pb) = (args.a.as_str(), args.b.as_str());
+    let tok = load_tokenizer(pa);
+    let load = |path: &str| match Model::load(path, false) {
+        Ok(m) => m,
+        Err(e) => die(1, format!("load {path}: {e}")),
+    };
+    let a = load(pa);
+    let b = load(pb);
+    if a.cfg.vocab != b.cfg.vocab {
+        die(
+            2,
+            format!(
+                "vocab differs: {pa} {} against {pb} {}, the distributions are not comparable",
+                a.cfg.vocab, b.cfg.vocab
+            ),
+        );
+    }
+    let ctx = a.cfg.ctx.min(b.cfg.ctx).min(4096).max(args.n_predict + 8);
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -128,13 +146,108 @@ fn main() {
         None
     };
     let batch = llm_core::config::get().prefill_batch.max(1);
+    Pair {
+        vocab: a.cfg.vocab,
+        a,
+        b,
+        tok,
+        ctx,
+        n_predict: args.n_predict,
+        batch,
+        pool,
+    }
+}
 
-    let f = match File::open(prompts_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("read {prompts_path}: {e}");
-            std::process::exit(1);
+struct Stat {
+    prompt_tokens: usize,
+    steps: usize,
+    agree: usize,
+    mean_kl: f64,
+    max_kl: f64,
+    first_div: Option<usize>,
+}
+
+/// Score one prompt: the same tokens into both caches, greedy on A's pick, KL at every step.
+fn score_prompt(p: &Pair, prompt: &str, bufs: &mut (Vec<f64>, Vec<f64>)) -> Result<Stat, String> {
+    let ids = p.tok.encode_prompt(prompt);
+    if ids.is_empty() || ids.len() + p.n_predict > p.ctx {
+        return Err(format!(
+            "skipped: {} tokens against ctx {}",
+            ids.len(),
+            p.ctx
+        ));
+    }
+    let kv_dim = |m: &Model| m.cfg.n_head_kv * m.cfg.head_dim;
+    let mut kva = KvCache::new(p.a.cfg.n_layer, p.ctx, kv_dim(&p.a));
+    let mut kvb = KvCache::new(p.b.cfg.n_layer, p.ctx, kv_dim(&p.b));
+    let mut la =
+        p.a.prefill(&ids, &mut kva, p.pool.as_ref(), p.batch)
+            .map_err(|e| format!("prefill a: {e}"))?;
+    let mut lb =
+        p.b.prefill(&ids, &mut kvb, p.pool.as_ref(), p.batch)
+            .map_err(|e| format!("prefill b: {e}"))?;
+    if la.len() != p.vocab || lb.len() != p.vocab {
+        return Err(format!(
+            "logits {} / {} against vocab {}",
+            la.len(),
+            lb.len(),
+            p.vocab
+        ));
+    }
+
+    let mut kls: Vec<f64> = Vec::with_capacity(p.n_predict);
+    let mut agree = 0usize;
+    let mut first_div: Option<usize> = None;
+    for step in 0..p.n_predict {
+        let ta = argmax(&la);
+        let tb = argmax(&lb);
+        if ta == tb {
+            agree += 1;
+        } else if first_div.is_none() {
+            first_div = Some(step);
         }
+        kls.push(kl_divergence(&la, &lb, &mut bufs.0, &mut bufs.1));
+
+        if ta == p.tok.eos {
+            break;
+        }
+        let pos = ids.len() + step;
+        if pos >= p.ctx {
+            break;
+        }
+        // Greedy on A for both: the comparison is conditional on the same prefix, not on two
+        // runs that drift. Both caches see the same token, so no logits are reused across steps.
+        la = p.a.forward_pooled(ta, pos, &mut kva, p.pool.as_ref());
+        lb = p.b.forward_pooled(ta, pos, &mut kvb, p.pool.as_ref());
+    }
+    if kls.is_empty() {
+        return Err("no step produced a comparison".to_string());
+    }
+    Ok(Stat {
+        prompt_tokens: ids.len(),
+        steps: kls.len(),
+        agree,
+        mean_kl: kls.iter().sum::<f64>() / kls.len() as f64,
+        max_kl: kls.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        first_div,
+    })
+}
+
+fn main() {
+    let args = parse_args();
+    let t_load = Instant::now();
+    let p = load_pair(&args);
+    eprintln!(
+        "loaded both in {:.1} s: vocab {}, ctx {}, n_predict {}",
+        t_load.elapsed().as_secs_f64(),
+        p.vocab,
+        p.ctx,
+        p.n_predict
+    );
+
+    let f = match File::open(&args.prompts) {
+        Ok(f) => f,
+        Err(e) => die(1, format!("read {}: {e}", args.prompts)),
     };
     let prompts: Vec<String> = BufReader::new(f)
         .lines()
@@ -143,20 +256,15 @@ fn main() {
         .collect();
     eprintln!("prompts: {}", prompts.len());
 
-    let mut out: Box<dyn Write> = match args.get(5) {
-        Some(p) => match File::create(p) {
+    let mut out: Box<dyn Write> = match &args.out {
+        Some(path) => match File::create(path) {
             Ok(f) => Box::new(std::io::BufWriter::new(f)),
-            Err(e) => {
-                eprintln!("write {p}: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => die(1, format!("write {path}: {e}")),
         },
         None => Box::new(std::io::sink()),
     };
 
-    let kv_dim = |m: &Model| m.cfg.n_head_kv * m.cfg.head_dim;
-    let mut pa_buf = vec![0.0f64; vocab];
-    let mut pb_buf = vec![0.0f64; vocab];
+    let mut bufs = (vec![0.0f64; p.vocab], vec![0.0f64; p.vocab]);
     // Per-prompt means, so one long prompt cannot outweigh thirty short ones.
     let mut per_prompt_kl: Vec<f64> = Vec::with_capacity(prompts.len());
     let mut agree_total = 0usize;
@@ -165,84 +273,29 @@ fn main() {
     let mut failed = 0usize;
 
     for (idx, prompt) in prompts.iter().enumerate() {
-        let ids = tok.encode_prompt(prompt);
-        if ids.is_empty() || ids.len() + n_predict > ctx {
-            eprintln!("[{idx}] skipped: {} tokens against ctx {ctx}", ids.len());
-            failed += 1;
-            continue;
-        }
-        let mut kva = KvCache::new(a.cfg.n_layer, ctx, kv_dim(&a));
-        let mut kvb = KvCache::new(b.cfg.n_layer, ctx, kv_dim(&b));
-        let mut la = match a.prefill(&ids, &mut kva, pool.as_ref(), batch) {
-            Ok(v) => v,
+        let s = match score_prompt(&p, prompt, &mut bufs) {
+            Ok(s) => s,
             Err(e) => {
-                eprintln!("[{idx}] prefill a: {e}");
+                eprintln!("[{idx}] {e}");
                 failed += 1;
                 continue;
             }
         };
-        let mut lb = match b.prefill(&ids, &mut kvb, pool.as_ref(), batch) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[{idx}] prefill b: {e}");
-                failed += 1;
-                continue;
-            }
-        };
-        if la.len() != vocab || lb.len() != vocab {
-            eprintln!(
-                "[{idx}] logits {} / {} against vocab {vocab}",
-                la.len(),
-                lb.len()
-            );
-            failed += 1;
-            continue;
-        }
-
-        let mut kls: Vec<f64> = Vec::with_capacity(n_predict);
-        let mut agree = 0usize;
-        let mut first_div: Option<usize> = None;
-        for step in 0..n_predict {
-            let ta = argmax(&la);
-            let tb = argmax(&lb);
-            if ta == tb {
-                agree += 1;
-            } else if first_div.is_none() {
-                first_div = Some(step);
-            }
-            kls.push(kl_divergence(&la, &lb, &mut pa_buf, &mut pb_buf));
-
-            if ta == tok.eos {
-                break;
-            }
-            let pos = ids.len() + step;
-            if pos >= ctx {
-                break;
-            }
-            // Greedy on A for both: the comparison is conditional on the same prefix, not on two
-            // runs that drift. Both caches see the same token, so no logits are reused across steps.
-            la = a.forward_pooled(ta, pos, &mut kva, pool.as_ref());
-            lb = b.forward_pooled(ta, pos, &mut kvb, pool.as_ref());
-        }
-        if kls.is_empty() {
-            failed += 1;
-            continue;
-        }
-        let mean = kls.iter().sum::<f64>() / kls.len() as f64;
-        let max = kls.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        agree_total += agree;
-        steps_total += kls.len();
-        if first_div == Some(0) {
+        agree_total += s.agree;
+        steps_total += s.steps;
+        if s.first_div == Some(0) {
             diverge_at_zero += 1;
         }
-        per_prompt_kl.push(mean);
+        per_prompt_kl.push(s.mean_kl);
         let _ = writeln!(
             out,
-            "{{\"i\":{idx},\"prompt_tokens\":{},\"steps\":{},\"agree\":{},\"mean_kl\":{mean:.6},\"max_kl\":{max:.6},\"first_div\":{}}}",
-            ids.len(),
-            kls.len(),
-            agree,
-            first_div.map(|s| s as i64).unwrap_or(-1)
+            "{{\"i\":{idx},\"prompt_tokens\":{},\"steps\":{},\"agree\":{},\"mean_kl\":{:.6},\"max_kl\":{:.6},\"first_div\":{}}}",
+            s.prompt_tokens,
+            s.steps,
+            s.agree,
+            s.mean_kl,
+            s.max_kl,
+            s.first_div.map(|d| d as i64).unwrap_or(-1)
         );
         let _ = out.flush();
         if (idx + 1) % 25 == 0 {
@@ -257,8 +310,7 @@ fn main() {
     }
 
     if per_prompt_kl.is_empty() {
-        eprintln!("no prompt produced a comparable step");
-        std::process::exit(1);
+        die(1, "no prompt produced a comparable step".to_string());
     }
     let mut sorted = per_prompt_kl.clone();
     sorted.sort_by(f64::total_cmp);
