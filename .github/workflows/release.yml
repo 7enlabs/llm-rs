@@ -171,7 +171,6 @@ jobs:
           # text is a defect in the artefact, not a documentation nicety.
           cp LICENSE "$stage/"
           cp CHANGELOG.md "$stage/" 2>/dev/null || true
-          cp specs/004-production-engine/review-2026-12-03.md "$stage/ENGINE-NOTES.md" 2>/dev/null || true
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a "$stage.zip" "$stage" >/dev/null
             asset="$stage.zip"
