@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Git only looks in .git/hooks unless core.hooksPath says otherwise, and .git/hooks is not in the
+# repository, so the gate lived in scripts/ and never ran on a fresh clone. One command per clone
+# points git here: `git config core.hooksPath .githooks`.
+#
+# The work stays in scripts/pre-push.sh: a hook file with the checks in it would be a second copy
+# that drifts from the one CI runs.
+set -uo pipefail
+exec bash "$(git rev-parse --show-toplevel)/scripts/pre-push.sh" "$@"
