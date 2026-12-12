@@ -1,0 +1,6 @@
+# Keys whose signature a release tag is allowed to carry.
+#
+# `git verify-tag vX.Y.Z` checks the signature against this file, so a fresh clone can answer
+# "who signed this tag" without trusting a key server. The same key is in .github/workflows/release.yml's
+# guard job: a tag that does not verify against this list never reaches a build.
+atnnez@gmail.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMAKc3edjf8pImB8yi+o1tfVLpk54hNFxTpZAxDV+g7/

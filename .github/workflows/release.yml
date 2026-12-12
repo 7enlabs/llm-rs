@@ -32,6 +32,18 @@ jobs:
         with:
           # Full history: ancestry is the question, and a shallow clone cannot answer it.
           fetch-depth: 0
+      - name: the tag is signed by a key this repository carries
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A tag is a claim about who published this commit. The signature is checked against
+          # .github/allowed_signers, so the claim names a key rather than whoever pushed.
+          git config --global gpg.format ssh
+          git config --global gpg.ssh.allowedSignersFile "$GITHUB_WORKSPACE/.github/allowed_signers"
+          if ! git verify-tag "$GITHUB_REF_NAME"; then
+            echo "tag $GITHUB_REF_NAME is not signed by a key in .github/allowed_signers" >&2
+            exit 1
+          fi
       - name: the tag is on main and CI passed there
         shell: bash
         env:

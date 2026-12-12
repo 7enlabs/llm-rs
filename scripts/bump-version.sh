@@ -59,6 +59,11 @@ git fetch -q origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "main is not level with origin/main"
 git rev-parse -q --verify "refs/tags/v$version" >/dev/null && die "tag v$version already exists"
 
+# A release tag has to carry a signature, so check the machine can make one before the version
+# moves. Without this the failure lands after Cargo.toml is edited and the build has run.
+[ -n "$(git config --get user.signingkey)" ] \
+  || die "no signing key configured (git config user.signingkey <key.pub>, gpg.format=ssh); a release tag must be signed"
+
 echo "version $current -> $version"
 if [ "$dry" = 1 ]; then
   echo "dry run: would edit Cargo.toml, commit, and tag v$version"
@@ -91,6 +96,8 @@ cargo test --release --quiet >/dev/null || die "the tests fail at $version"
 
 git add Cargo.toml Cargo.lock
 git commit -q -m "chore: version $version"
-git tag -a "v$version" -m "v$version"
-echo "committed and tagged v$version"
+git tag -s "v$version" -m "v$version" || die "the tag could not be signed; nothing is pushed, delete any half-made tag"
+git tag -v "v$version" >/dev/null 2>&1 \
+  || die "the tag exists but its signature does not verify against gpg.ssh.allowedSignersFile"
+echo "committed and tagged v$version (signed)"
 echo "next: git push origin main && git push origin v$version"
