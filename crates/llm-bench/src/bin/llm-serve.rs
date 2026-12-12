@@ -107,29 +107,96 @@ fn main() {
         threads
     );
 
-    for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
-                if let Err(e) = handle(stream, &model, &tok, &pool, ctx) {
-                    eprintln!("request failed: {e}");
-                }
+    let engine = Engine {
+        model,
+        tok,
+        pool,
+        ctx,
+    };
+    // The engine owns a `RefCell` KV cache, so it cannot move off this thread. Connections are read
+    // on their own threads and handed here as jobs: a client that sends headers and then stops
+    // blocks only its own reader, never the queue.
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => spawn_reader(stream, tx.clone()),
+                Err(e) => eprintln!("accept failed: {e}"),
             }
-            Err(e) => eprintln!("accept failed: {e}"),
         }
+    });
+    for job in rx {
+        let (code, payload) = route(&engine, &job.method, &job.route, &job.body);
+        let _ = job.out.send((code, payload));
     }
 }
 
-fn handle(
-    mut s: TcpStream,
-    model: &Model,
-    tok: &Tokenizer,
-    pool: &Option<Pool>,
+struct Engine {
+    model: Model,
+    tok: Tokenizer,
+    pool: Option<Pool>,
     ctx: usize,
-) -> std::io::Result<()> {
-    let mut r = BufReader::new(s.try_clone()?);
+}
+
+/// One parsed request, handed to the engine thread with the channel its answer goes back on.
+struct Job {
+    method: String,
+    route: String,
+    body: String,
+    out: std::sync::mpsc::Sender<(u16, String)>,
+}
+
+/// A parsed request: method, target, body.
+type Request = (String, String, String);
+/// Refusal carried back to the connection: status and JSON body.
+type Refusal = (u16, String);
+
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+fn spawn_reader(mut s: TcpStream, tx: std::sync::mpsc::Sender<Job>) {
+    std::thread::spawn(move || {
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+        let parsed = read_request(&mut s);
+        match parsed {
+            Ok(Some((method, target, body))) => {
+                let route_path = target
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .trim_end_matches('/');
+                let (out_tx, out_rx) = std::sync::mpsc::channel();
+                let job = Job {
+                    method,
+                    route: route_path.to_string(),
+                    body,
+                    out: out_tx,
+                };
+                if tx.send(job).is_err() {
+                    return;
+                }
+                if let Ok((code, payload)) = out_rx.recv() {
+                    let _ = reply(&mut s, code, &payload);
+                }
+            }
+            Ok(None) => {}
+            Err((code, payload)) => {
+                let _ = reply(&mut s, code, &payload);
+            }
+        }
+    });
+}
+
+fn read_request(s: &mut TcpStream) -> Result<Option<Request>, Refusal> {
+    let mut r = match s.try_clone() {
+        Ok(c) => BufReader::new(c),
+        Err(e) => return Err((500, format!("{{\"error\":{}}}", quote(&e.to_string())))),
+    };
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
-        return Ok(());
+    match r.read_line(&mut line) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => return Err((400, format!("{{\"error\":{}}}", quote(&e.to_string())))),
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -138,46 +205,67 @@ fn handle(
     let mut len = 0usize;
     loop {
         let mut h = String::new();
-        if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
+        match r.read_line(&mut h) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err((408, format!("{{\"error\":{}}}", quote(&e.to_string())))),
+        }
+        if h == "\r\n" || h == "\n" {
             break;
         }
         if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
             len = v.trim().parse().unwrap_or(0);
         }
     }
+    // `Content-Length` is a number a stranger writes. Allocating it before reading anything turns
+    // one header into an allocation of that size, so it is capped and refused above the cap.
+    if len > MAX_BODY {
+        return Err((413, "{\"error\":\"request body too large\"}".to_string()));
+    }
     let mut body = vec![0u8; len];
     if len > 0 {
-        r.read_exact(&mut body)?;
+        match r.read_exact(&mut body) {
+            Ok(()) => {}
+            Err(e) => {
+                return Err((408, format!("{{\"error\":{}}}", quote(&e.to_string()))));
+            }
+        }
     }
-    let body = String::from_utf8_lossy(&body).to_string();
+    Ok(Some((
+        method,
+        target,
+        String::from_utf8_lossy(&body).to_string(),
+    )))
+}
 
-    let route = target
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .trim_end_matches('/');
-    let (code, payload) = match (method.as_str(), route) {
+fn route(e: &Engine, method: &str, route_path: &str, body: &str) -> (u16, String) {
+    match (method, route_path) {
         ("GET", "/health") | ("GET", "") => (
             200,
             format!(
                 "{{\"status\":\"ok\",\"model\":{},\"simd\":\"{}\",\"workers\":{},\"ctx\":{}}}",
-                quote(&model.cfg.n_embd.to_string()),
+                quote(&e.model.cfg.n_embd.to_string()),
                 llm_core::pool::simd_level(),
-                pool.as_ref().map(|p| p.size()).unwrap_or(0) + 1,
-                ctx
+                e.pool.as_ref().map(|p| p.size()).unwrap_or(0) + 1,
+                e.ctx
             ),
         ),
-        ("POST", "/v1/completions") => match completions(model, tok, pool, ctx, &body) {
+        ("POST", "/v1/completions") => match completions(&e.model, &e.tok, &e.pool, e.ctx, body) {
             Ok(v) => (200, v),
-            Err(e) => (400, format!("{{\"error\":{}}}", quote(&e))),
+            Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
         },
         _ => (404, "{\"error\":\"no such route\"}".to_string()),
-    };
+    }
+}
+
+fn reply(s: &mut TcpStream, code: u16, payload: &str) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         match code {
             200 => "OK",
             404 => "Not Found",
+            408 => "Request Timeout",
+            413 => "Payload Too Large",
             _ => "Bad Request",
         },
         payload.len()
