@@ -110,11 +110,26 @@ impl<L: LayerLike> Model<L> {
     }
 
     pub fn forward(&self, tokens: &[usize]) -> ModelCache<L::Cache> {
-        let mut h: Vec<Vec<Vec<f32>>> = Vec::with_capacity(self.layers.len() + 1);
-        let mut cur: Vec<Vec<f32>> = tokens
+        let xs: Vec<Vec<f32>> = tokens
             .iter()
             .map(|&t| self.embed[t * self.d..(t + 1) * self.d].to_vec())
             .collect();
+        self.forward_vectors(tokens, xs)
+    }
+
+    /// The same forward pass, with the first stage supplied instead of looked up.
+    ///
+    /// This is the seam a projector needs: rows can be `embed[id]` for text and arbitrary vectors for
+    /// injected image tokens. `tokens` is still required because the backward pass scatters into
+    /// `embed` by id, and the caller is responsible for not passing ids it does not want updated.
+    pub fn forward_vectors(&self, tokens: &[usize], xs: Vec<Vec<f32>>) -> ModelCache<L::Cache> {
+        assert_eq!(
+            tokens.len(),
+            xs.len(),
+            "one embedding row per token position"
+        );
+        let mut h: Vec<Vec<Vec<f32>>> = Vec::with_capacity(self.layers.len() + 1);
+        let mut cur: Vec<Vec<f32>> = xs;
         let mut caches = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             h.push(cur.clone());
@@ -149,6 +164,26 @@ impl<L: LayerLike> Model<L> {
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
     ) -> ModelGrads<L::Grads> {
+        self.backward_parts(cache, dlogits).0
+    }
+
+    /// Gradient with respect to the first-stage rows, before they are scattered into `embed`.
+    ///
+    /// For a projector this is the whole point: `dL/dx0` at the injected positions is what multiplies
+    /// the image features to give `dL/dW`. Rows are in token order.
+    pub fn backward_input(
+        &self,
+        cache: &ModelCache<L::Cache>,
+        dlogits: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        self.backward_parts(cache, dlogits).1
+    }
+
+    fn backward_parts(
+        &self,
+        cache: &ModelCache<L::Cache>,
+        dlogits: &[Vec<f32>],
+    ) -> (ModelGrads<L::Grads>, Vec<Vec<f32>>) {
         let t = dlogits.len();
         let (d_head, d_hf) = super::head::backward(
             &self.head,
@@ -185,12 +220,15 @@ impl<L: LayerLike> Model<L> {
                 d_embed[tok * self.d + c] += d_cur[i][c];
             }
         }
-        ModelGrads {
-            d_embed,
-            d_layers,
-            d_norm_f,
-            d_head,
-        }
+        (
+            ModelGrads {
+                d_embed,
+                d_layers,
+                d_norm_f,
+                d_head,
+            },
+            d_cur,
+        )
     }
 }
 
@@ -251,6 +289,43 @@ mod stack_tests {
             norm_f: vals(d, 600, 1.0, 1.5),
             head: vals(vocab * d, 610, -0.5, 0.5),
         }
+    }
+
+    /// The gate #252 asks for: the vector-fed path must reproduce the id-fed path exactly.
+    #[test]
+    fn forward_vectors_matches_forward() {
+        let m = build(17, 6, 2);
+        let tokens = [3usize, 5, 5, 9, 1];
+        let by_id = m.forward(&tokens);
+        let rows: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| m.embed[t * m.d..(t + 1) * m.d].to_vec())
+            .collect();
+        let by_vec = m.forward_vectors(&tokens, rows);
+        assert_eq!(by_id.logits, by_vec.logits, "logits must be bit-identical");
+        assert_eq!(by_id.h.len(), by_vec.h.len());
+    }
+
+    /// And the gradient at the seam must be the rows the backward pass scatters into `embed`.
+    #[test]
+    fn backward_input_matches_embed_rows() {
+        let m = build(17, 6, 2);
+        let tokens = [3usize, 5, 5, 9, 1];
+        let targets = [5usize, 5, 9, 1, 3];
+        let mask = [true, true, true, true, true];
+        let c = m.forward(&tokens);
+        let (_, dlogits) = masked_loss(&c.logits, &targets, &mask);
+        let g = m.backward(&c, &dlogits);
+        let dx = m.backward_input(&c, &dlogits);
+        // A token can appear twice in the window, and `d_embed` is the sum over those rows, so the
+        // comparison has to accumulate the same way instead of matching one row to one token.
+        let mut acc = vec![0f32; m.embed.len()];
+        for (i, &tok) in tokens.iter().enumerate() {
+            for c in 0..m.d {
+                acc[tok * m.d + c] += dx[i][c];
+            }
+        }
+        assert_eq!(acc, g.d_embed, "accumulated input gradient must be d_embed");
     }
 
     /// Perturb one parameter, addressed the way the gradient struct addresses it.
