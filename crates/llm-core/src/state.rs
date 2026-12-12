@@ -71,6 +71,51 @@ pub fn save(path: &Path, tokens: &[u32], kv: &KvCache) -> io::Result<u64> {
     Ok(n)
 }
 
+/// Read only the token list of a state file.
+///
+/// A prompt cache has to know what a session holds before paying to load its KV: the token list is
+/// 4 bytes per position against 4 bytes per element for every layer of the cache, so scanning a
+/// directory of them costs a file open each and nothing else.
+pub fn peek_tokens(path: &Path) -> io::Result<Vec<u32>> {
+    let mut r = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a session file",
+        ));
+    }
+    let mut u = [0u8; 4];
+    let mut field = |r: &mut BufReader<File>| -> io::Result<u32> {
+        r.read_exact(&mut u)?;
+        Ok(u32::from_le_bytes(u))
+    };
+    let version = field(&mut r)?;
+    if version != VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("session version {version}, this build writes {VERSION}"),
+        ));
+    }
+    let _layers = field(&mut r)?;
+    let _ctx = field(&mut r)?;
+    let _kv = field(&mut r)?;
+    let len = field(&mut r)? as usize;
+    let ntok = field(&mut r)? as usize;
+    if len > 1 << 24 || ntok != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("session claims {len} positions and {ntok} tokens"),
+        ));
+    }
+    let mut tokens = Vec::with_capacity(ntok);
+    for _ in 0..ntok {
+        tokens.push(field(&mut r)?);
+    }
+    Ok(tokens)
+}
+
 /// Read a state file back, refusing anything that does not describe this model shape.
 pub fn load(path: &Path, ctx: usize, kv_dim: usize) -> io::Result<Saved> {
     let mut r = BufReader::new(File::open(path)?);

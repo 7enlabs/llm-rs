@@ -25,6 +25,8 @@ use std::time::Instant;
 
 use llm_core::model::{KvCache, Model};
 use llm_core::pool::Pool;
+use llm_core::prompt_cache::PromptCache;
+use llm_core::state;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
@@ -107,11 +109,38 @@ fn main() {
         threads
     );
 
-    let engine = Engine {
+    // The prompt cache is off unless a directory is named: see `config::cache_dir`. Opening it
+    // here, once, keeps the per request path free of directory scans and file handles.
+    let cache = match llm_core::config::cache_dir() {
+        Some(dir) => match std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                PromptCache::open(&dir, llm_core::config::cache_mb() << 20)
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(c) => {
+                println!(
+                    "prompt cache: {} sessions, {} bytes in {}",
+                    c.entries().len(),
+                    c.bytes(),
+                    dir.display()
+                );
+                Some(c)
+            }
+            Err(e) => {
+                eprintln!("prompt cache disabled: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mut engine = Engine {
         model,
         tok,
         pool,
         ctx,
+        cache,
     };
     // The engine owns a `RefCell` KV cache, so it cannot move off this thread. Connections are read
     // on their own threads and handed here as jobs: a client that sends headers and then stops
@@ -126,7 +155,7 @@ fn main() {
         }
     });
     for job in rx {
-        let (code, payload) = route(&engine, &job.method, &job.route, &job.body);
+        let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
         let _ = job.out.send((code, payload));
     }
 }
@@ -136,6 +165,7 @@ struct Engine {
     tok: Tokenizer,
     pool: Option<Pool>,
     ctx: usize,
+    cache: Option<PromptCache>,
 }
 
 /// One parsed request, handed to the engine thread with the channel its answer goes back on.
@@ -250,7 +280,7 @@ fn health_json(n_embd: usize, simd: &str, workers: usize, ctx: usize) -> String 
     )
 }
 
-fn route(e: &Engine, method: &str, route_path: &str, body: &str) -> (u16, String) {
+fn route(e: &mut Engine, method: &str, route_path: &str, body: &str) -> (u16, String) {
     match (method, route_path) {
         ("GET", "/health") | ("GET", "") => (
             200,
@@ -261,10 +291,12 @@ fn route(e: &Engine, method: &str, route_path: &str, body: &str) -> (u16, String
                 e.ctx,
             ),
         ),
-        ("POST", "/v1/completions") => match completions(&e.model, &e.tok, &e.pool, e.ctx, body) {
-            Ok(v) => (200, v),
-            Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
-        },
+        ("POST", "/v1/completions") => {
+            match completions(&e.model, &e.tok, &e.pool, e.ctx, &mut e.cache, body) {
+                Ok(v) => (200, v),
+                Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
+            }
+        }
         _ => (404, "{\"error\":\"no such route\"}".to_string()),
     }
 }
@@ -291,6 +323,7 @@ fn completions(
     tok: &Tokenizer,
     pool: &Option<Pool>,
     ctx: usize,
+    cache: &mut Option<PromptCache>,
     body: &str,
 ) -> Result<String, String> {
     let prompt = field_str(body, "prompt").ok_or("missing \"prompt\" string")?;
@@ -310,21 +343,55 @@ fn completions(
         return Err(format!("prompt is {} tokens, context is {ctx}", ids.len()));
     }
 
-    let mut kv = KvCache::new(
-        model.cfg.n_layer,
-        ctx,
-        model.cfg.n_head_kv * model.cfg.head_dim,
-    );
+    let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
+    // A client that resends the whole conversation every turn is the normal case, and the
+    // expensive part of it is the prefix that did not change. Restore the longest saved prefix
+    // and prefill only what follows. One token is always left to prefill: the KV file holds
+    // positions, not the logits of the last one, and the sampler needs those logits.
+    let hit = cache
+        .as_ref()
+        .and_then(|c| c.lookup(&ids))
+        .map(|(entry, shared)| (entry.path.clone(), shared.min(ids.len() - 1)));
+    let mut cached_tokens = 0usize;
+    let mut kv = match hit {
+        Some((path, shared)) => match state::load(&path, ctx, kv_dim) {
+            // The file holds one conversation; the prompt may share only part of it. Cut the
+            // cache back to the shared prefix, and never trust it past a token that differs.
+            Ok(saved)
+                if saved.tokens.len() >= shared && saved.tokens[..shared] == ids[..shared] =>
+            {
+                let mut kv = saved.kv;
+                kv.truncate(shared);
+                cached_tokens = shared;
+                kv
+            }
+            _ => KvCache::new(model.cfg.n_layer, ctx, kv_dim),
+        },
+        None => KvCache::new(model.cfg.n_layer, ctx, kv_dim),
+    };
     let t1 = Instant::now();
     let mut logits = model
         .prefill(
-            &ids,
+            &ids[cached_tokens..],
             &mut kv,
             pool.as_ref(),
             llm_core::config::get().prefill_batch,
         )
         .map_err(|e| e.to_string())?;
     let prefill_s = t1.elapsed().as_secs_f64();
+    // Store the prompt side only, before the first generated token extends it: the next turn
+    // sends this same prompt again with more text after it, and that is the prefix worth keeping.
+    if let Some(c) = cache.as_mut() {
+        match c.store(&ids, &kv) {
+            Ok(0) => eprintln!(
+                "prompt cache: {} positions need more than the {} MB budget, not kept",
+                ids.len(),
+                llm_core::config::cache_mb()
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("prompt cache store failed: {e}"),
+        }
+    }
 
     let mut out_ids = Vec::new();
     let mut rng = 0x9e3779b97f4a7c15u64;
@@ -352,9 +419,10 @@ fn completions(
     let text = tok.decode(&out_ids);
     let tps = out_ids.len() as f64 / gen_s.max(1e-9);
     Ok(format!(
-        "{{\"text\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
+        "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
         quote(&text),
         ids.len(),
+        cached_tokens,
         out_ids.len(),
         prefill_s,
         gen_s,
