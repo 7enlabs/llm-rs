@@ -104,26 +104,53 @@ fn run() {
         (k4 * cols) as f64 / 1e6
     );
 
+    // variant 1 walks the same tiles in column blocks: every block of the weight
+    // matrix is loaded once and reused by all row groups, instead of being streamed
+    // again for every group of eight rows. Block width is chosen to keep the block
+    // under one core's 1 MiB L2 at the shapes measured here.
+    let variant: usize = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let block: usize = args.get(6).and_then(|v| v.parse().ok()).unwrap_or(512);
     let mut best = f64::MAX;
     let mut sink = 0i64;
     for _ in 0..repeats {
         let t0 = Instant::now();
-        let mut i0 = 0;
-        while i0 < rows {
-            let mut j0 = 0;
-            while j0 + 16 <= cols {
-                let out = unsafe { tile_8x16(&a4, k4, &wt, cols, i0, j0) };
-                sink += out[0] as i64;
-                j0 += 16;
+        if variant == 1 {
+            let mut jb = 0;
+            while jb + 16 <= cols {
+                let j_end = (jb + block).min(cols);
+                let mut i0 = 0;
+                while i0 < rows {
+                    let mut j0 = jb;
+                    while j0 + 16 <= j_end {
+                        let out = unsafe { tile_8x16(&a4, k4, &wt, cols, i0, j0) };
+                        sink += out[0] as i64;
+                        j0 += 16;
+                    }
+                    i0 += 8;
+                }
+                jb = j_end;
             }
-            i0 += 8;
+        } else {
+            let mut i0 = 0;
+            while i0 < rows {
+                let mut j0 = 0;
+                while j0 + 16 <= cols {
+                    let out = unsafe { tile_8x16(&a4, k4, &wt, cols, i0, j0) };
+                    sink += out[0] as i64;
+                    j0 += 16;
+                }
+                i0 += 8;
+            }
         }
         let dt = t0.elapsed().as_secs_f64();
         best = best.min(dt);
     }
     let mac = (rows * cols * k) as f64;
     let gflops = 2.0 * mac / best / 1e9;
-    println!("{:.1} ms, {gflops:.1} GFLOP/s single thread", best * 1000.0);
+    println!(
+        "{:.1} ms, {gflops:.1} GFLOP/s single thread (variant {variant}, block {block} cols)",
+        best * 1000.0
+    );
     let params = 596.05e6f64;
     println!(
         "one core at this rate: {:.0} tok/s, four cores: {:.0}",
