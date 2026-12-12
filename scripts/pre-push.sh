@@ -29,6 +29,7 @@ echo "pre-push:"
 step "cargo fmt --check" cargo fmt --all -- --check
 step "environment read only in config.rs" bash scripts/check-hotpath.sh
 step "no plan file, links resolve, facts current" bash scripts/check-docs.sh
+step "workflows take arguments git accepts" bash scripts/check-workflows.sh
 step "library tests" cargo test --release --lib
 
 if [ "$fail" -ne 0 ]; then
