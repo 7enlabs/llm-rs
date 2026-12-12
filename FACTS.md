@@ -2,16 +2,20 @@
 
 | Fact | Value |
 |---|---|
-| Library tests | 408 |
+| Library tests | 417 |
 | Binary tests | 16 |
 | Packages in Cargo.lock | 2 |
-| Binaries | blockcost dispatch frag gemm4 gemm_ceiling gemm_real int8_ceiling kernel_probe kinds llm-bpe llm-draft llm-eval llm-gen llm-inject llm-logits-diff llm-mmap llm-pool-cost llm-ppl llm-prefill llm-probe llm-proj-train llm-rank llm-scan llm-scratch llm-serve llm-shard llm-tensors llm-text-emb llm-train llm-vit llm-vocab logits_probe q4kstream stream_probe train_probe vnni512 wprobe |
+| Binaries | blockcost dispatch frag gemm4 gemm_ceiling gemm_real int8_ceiling kernel_probe kinds llm-bpe llm-cache llm-draft llm-eval llm-gen llm-inject llm-logits-diff llm-mmap llm-pool-cost llm-ppl llm-prefill llm-probe llm-proj-train llm-rank llm-scan llm-scratch llm-serve llm-shard llm-tensors llm-text-emb llm-train llm-vit llm-vocab logits_probe q4kstream stream_probe train_probe vnni512 wprobe |
 
 ## Environment variables, as config.rs reads them
 
 `LLM_RS_ATTN_POOL`
 
 `LLM_RS_ATTN_STATS`
+
+`LLM_RS_CACHE_DIR`
+
+`LLM_RS_CACHE_MB`
 
 `LLM_RS_DOWN_Q5`
 
