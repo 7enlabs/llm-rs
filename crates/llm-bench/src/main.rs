@@ -11,6 +11,7 @@ use llm_core::gemv::{gemv_q8_0, gemv_q8_0_parallel};
 use llm_core::packed::{gemv, gemv_fast, gemv_parallel, pack_q8_0};
 use llm_core::packed4::{gemv_x4, pack_q8_0_x4};
 use llm_core::pool::Pool;
+use llm_core::q4k::{gemv_q4k, pack_q4_k};
 use llm_core::quant::quantize;
 use llm_core::Gguf;
 
@@ -47,13 +48,23 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if t.type_id != 8 {
-        eprintln!("tensor {} is {}, this bench only does Q8_0", t.name, t.kind);
-        std::process::exit(1);
-    }
-
     let repeats: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(20);
     let threads: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(4);
+
+    // Q4_K reads 4.5 bits per weight, so its ceiling is a different number from Q8_0's and the
+    // engine's decode path uses a different kernel. Bench it here rather than inferring it from
+    // whole-model tok/s, which mixes it with attention and the head.
+    if t.type_id == 12 {
+        bench_q4k(path, &g, &t, repeats);
+        return;
+    }
+    if t.type_id != 8 {
+        eprintln!(
+            "tensor {} is {}, this bench does Q8_0 and Q4_K",
+            t.name, t.kind
+        );
+        std::process::exit(1);
+    }
 
     let rows = t.rows() as usize;
     let cols = t.cols() as usize;
@@ -191,5 +202,46 @@ fn main() {
         );
     }
 
+    println!("(checksum {sink:.3}, ignore)");
+}
+
+/// Q4_K reads 4.5 bits per weight and runs a different kernel from Q8_0, so it gets its own
+/// measurement rather than being inferred from whole-model tok/s, which mixes it with attention
+/// and the head. Single-threaded on purpose: the row path the engine uses for Q4_K has no
+/// parallel variant yet, and quoting a threaded number here would describe code that does not exist.
+fn bench_q4k(path: &str, g: &Gguf, t: &llm_core::gguf::TensorInfo, repeats: usize) {
+    let rows = t.rows() as usize;
+    let cols = t.cols() as usize;
+    let w = match g.read_tensor(path, &t.name) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("read failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.017).sin()).collect();
+    let act = quantize(&x);
+    let p = pack_q4_k(&w, rows, cols);
+    let _ = gemv_q4k(&p, &act);
+    let mut sink = 0f32;
+    let t0 = Instant::now();
+    for _ in 0..repeats {
+        sink += gemv_q4k(&p, &act)[0];
+    }
+    let secs = t0.elapsed().as_secs_f64() / repeats as f64;
+    println!("model   {path}");
+    println!("tensor  {} [{}]", t.name, t.kind);
+    println!("shape   rows={rows} cols={cols}");
+    println!(
+        "bytes   {} ({:.1} MiB)",
+        w.len(),
+        w.len() as f64 / 1048576.0
+    );
+    println!("repeats {repeats}");
+    println!(
+        "q4k, 1 thread   {:>8.3} ms   {:>6.1} GB/s",
+        secs * 1e3,
+        w.len() as f64 / secs / 1e9
+    );
     println!("(checksum {sink:.3}, ignore)");
 }
