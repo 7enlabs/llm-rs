@@ -27,6 +27,16 @@ These are the gates, in the order they fail. A PR that is red on any of them is 
 `scripts/pre-push.sh` runs the fast half of this before the push leaves the machine. It is not a
 substitute for the CI job: it does not run aislop and cannot run qemu.
 
+Git reads hooks from `.git/hooks`, which is not in the repository, so the script alone never ran.
+A clone opts in once:
+
+```
+git config core.hooksPath .githooks
+```
+
+That is the whole installation; `.githooks/pre-push` only calls `scripts/pre-push.sh`. Without it
+the `pre-push` column above describes nothing, and the push goes out unchecked until CI answers.
+
 ## What a claim in the PR body has to carry
 
 Every number in a PR body comes from a command that was actually run, and the body names the

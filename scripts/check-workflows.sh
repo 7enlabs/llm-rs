@@ -30,6 +30,21 @@ for file in .github/workflows/*.yml scripts/*.sh; do
     [ -f "$file" ] && scan "$file"
 done
 
+# The pre-push gate is .githooks/pre-push, because git reads hooks from .git/hooks, which no clone
+# has. That only works while the file keeps its exec bit and keeps calling the shared script; either
+# loss removes the gate silently, which is the same failure this whole check exists for.
+hook=.githooks/pre-push
+if [ ! -f "$hook" ]; then
+    echo "check-workflows: $hook is missing; nothing runs scripts/pre-push.sh before a push" >&2
+    fail=1
+elif [ ! -x "$hook" ]; then
+    echo "check-workflows: $hook is not executable, so git skips it" >&2
+    fail=1
+elif ! grep -q 'scripts/pre-push.sh' "$hook"; then
+    echo "check-workflows: $hook does not call scripts/pre-push.sh; the checks would live in two places" >&2
+    fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "check-workflows: fix the lines above; a failing command hidden behind '||' is not a fallback" >&2
     exit 1
