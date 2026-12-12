@@ -19,6 +19,21 @@ if [ -n "$plans" ]; then
   fail=1
 fi
 
+# 4. a size cap, so guidance cannot grow back into a manual. The router is the entry point;
+#    if a rule needs more than this, it belongs in a test or a script that fails.
+while read -r file limit; do
+  [ -f "$file" ] || continue
+  lines=$(grep -c '' "$file")
+  if [ "$lines" -gt "$limit" ]; then
+    echo "error: $file has $lines lines, cap is $limit; encode the rule instead of writing more prose"
+    fail=1
+  fi
+done <<'CAPS'
+AGENTS.md 100
+README.md 120
+CONTRIBUTING.md 80
+CAPS
+
 if ! python3 - <<'PY'
 import os, re, subprocess, sys
 files = [f for f in subprocess.run(["git", "ls-files"], capture_output=True, text=True).stdout.split()

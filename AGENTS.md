@@ -5,16 +5,8 @@ does not repeat what the code already says.
 
 ## Before you push
 
-```bash
-cargo fmt --all -- --check
-bash scripts/check-hotpath.sh     # env:: only in config.rs
-bash scripts/check-docs.sh        # no plan files, links resolve, FACTS.md current
-cargo clippy --all-targets
-cargo test
-```
-
-`scripts/pre-push.sh` runs the same list. A patch that skips one of these is not
-read.
+`scripts/check-all.sh` runs every gate in order and stops at the first failure;
+`scripts/pre-push.sh` runs the fast subset. A patch that skips these is not read.
 
 ## Where behavior is defined
 
@@ -42,10 +34,7 @@ covers it, not a paragraph.
 - Wall time cannot prove DRAM bytes. Use `scripts/dram_bytes.sh`; if it prints
   `DRAM_COUNTER=none` the run is invalid, not zero.
 - `SIGKILL` on stdout is a race: the child keeps writing checkpoints after the
-  line you matched. Kill on the file, or assert the step you can prove (issue
-  #259 is this exact fault in a test).
-- `/health` reports `n_embd` under the key `model` (issue #258); do not build a
-  client on that key until it is fixed.
+  line you matched. Kill on the file, or assert the step you can prove.
 - Large pushes to `gesta serve` fail above 1 MB with `HTTP 400`, a different
   repo's fault; `git config http.postBuffer 67108864` is the workaround there.
 
@@ -54,7 +43,7 @@ covers it, not a paragraph.
 Plans live in issues. `scripts/check-docs.sh` refuses a tracked file under
 `specs/`, and any `tasks.md`, `plan.md`, `*-plan.md` or `*-spec.md`. The specs
 this repository used to carry are in git history and their open work is in
-issue #262. Do not add a feature summary to a document per pull request; the
+issues #265 and #266. Do not add a feature summary to a document per pull request; the
 commit message and the test say what changed.
 
 ## Numbers
