@@ -388,7 +388,30 @@ fn print_report(report: &llm_core::train::RunReport, moved: usize, base_params: 
     }
     let max_norm = report.grad_norm.iter().cloned().fold(0f32, f32::max);
     println!("grad norm: max {max_norm:.4} (before clipping)");
+    println!("lr: {}", lr_trace(&report.lr));
     println!("params moved: {moved}/{base_params}");
+}
+
+/// The rate behind every step, as a first/last/peak summary plus a sample of the schedule.
+///
+/// A run of 9072 steps cannot print 9072 numbers and stay readable, so a long trace is sampled at nine points and a
+/// short one is printed whole. What the reader needs from it is the shape: does the rate ramp, hold, or collapse.
+fn lr_trace(lr: &[f32]) -> String {
+    let (Some(first), Some(last)) = (lr.first(), lr.last()) else {
+        return "no steps".to_string();
+    };
+    let peak = lr.iter().cloned().fold(f32::MIN, f32::max);
+    let mut out = format!("first {first:.3e} last {last:.3e} peak {peak:.3e}");
+    let picks: Vec<usize> = if lr.len() <= 32 {
+        (0..lr.len()).collect()
+    } else {
+        (0..9).map(|k| k * (lr.len() - 1) / 8).collect()
+    };
+    out.push_str(" |");
+    for i in picks {
+        out.push_str(&format!(" {i}:{:.3e}", lr[i]));
+    }
+    out
 }
 
 /// Everything `run_lora` needs that came from the command line, grouped so the signature stays under the
