@@ -3016,8 +3016,23 @@ impl Model {
                 }
             }
             if !done {
-                for a in &acts[i..end] {
-                    out.push(self.mm1(m, a, pool));
+                // A tail of one row cannot use the four-wide kernel, and one serial matvec over the whole
+                // matrix costs more than the three padded rows that replace it: a batch of five ran 68 tok/s
+                // against 88 for a batch of three, and the only difference between them is that lone row.
+                let mut filled = false;
+                if end - i == 1 {
+                    if let Some(p) = pool {
+                        let two = [wide[i].clone(), wide[i].clone()];
+                        if let Some(v) = p.gemm_batch(m, &two) {
+                            out.push(v.into_iter().next().expect("one row"));
+                            filled = true;
+                        }
+                    }
+                }
+                if !filled {
+                    for a in &acts[i..end] {
+                        out.push(self.mm1(m, a, pool));
+                    }
                 }
             }
             i = end;
@@ -3399,7 +3414,56 @@ impl Model {
             }
             return Ok(logits);
         }
-        let done = self.prefill_inner(tokens, kv, pool, batch);
+        let done = self.prefill_inner(tokens, kv, pool, batch, false);
+        if phase::enabled() {
+            phase::add(&phase::PREFILL, t_all.elapsed().as_nanos());
+            phase::add(&phase::WAIT, crate::pool::take_wait_nanos() as u128);
+        }
+        done.map(|mut rows| rows.pop().unwrap_or_default())
+    }
+
+    /// The logits row for one hidden state.
+    ///
+    /// The head goes through the pooled gemv, the same dispatch `forward_pooled` uses, and not through `mm1`:
+    /// measured on q4k, 130 head matvecs through `mm1` cost 1275 ms against 705 ms through this path, and the
+    /// prefill tail is the only place that ever ran the head the slow way.
+    fn head_row(&self, x: &[f32], pool: Option<&Pool>) -> Vec<f32> {
+        let act = quantize(&rmsnorm(x, &self.out_norm, self.cfg.eps));
+        let t0 = std::time::Instant::now();
+        let out = match pool {
+            Some(p) => p.gemv_mat(self.lm(), &act),
+            None => self.lm().gemv(&act),
+        };
+        if phase::enabled() {
+            phase::add(&phase::MATMUL, t0.elapsed().as_nanos());
+            phase::BYTES.fetch_add(
+                self.lm().read_bytes() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            phase::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Prefill that keeps a row of logits for **every** position, not only the last.
+    ///
+    /// Verifying a draft needs the target's opinion at each drafted position, and [`Model::prefill`] keeps only
+    /// the final row, so a speculative round had to call [`Model::forward`] once per position: the layer stack
+    /// ran k+1 times for k+1 tokens, which is why speculation could not be faster than plain decoding. One pass
+    /// over the batch runs the stack once. The head still runs once per position, because every position needs
+    /// its own argmax and the head is one matvec per row.
+    ///
+    /// Rows come back for the final chunk only, so `batch` should be the number of tokens whose rows matter.
+    /// That is the shape a caller verifying a draft wants.
+    pub fn prefill_rows(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        pool: Option<&Pool>,
+        batch: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let t_all = std::time::Instant::now();
+        let done = self.prefill_inner(tokens, kv, pool, batch.max(tokens.len()).max(1), true);
         if phase::enabled() {
             phase::add(&phase::PREFILL, t_all.elapsed().as_nanos());
             phase::add(&phase::WAIT, crate::pool::take_wait_nanos() as u128);
@@ -3649,13 +3713,17 @@ impl Model {
         kv: &mut KvCache,
         pool: Option<&Pool>,
         batch: usize,
-    ) -> Result<Vec<f32>, String> {
+        want_rows: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
         Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
-        if crate::config::get().pipe {
+        // The piped prefill returns one row, so a caller that asked for every row takes the plain path.
+        if crate::config::get().pipe && !want_rows {
             if let Some(p) = pool {
                 let unit = (batch.max(4)) & !3;
                 if tokens.len().is_multiple_of(unit) {
-                    return self.prefill_piped(tokens, kv, p, batch);
+                    return self
+                        .prefill_piped(tokens, kv, p, batch)
+                        .map(|row| vec![row]);
                 }
             }
         }
@@ -3676,7 +3744,7 @@ impl Model {
         let rope_tables: Vec<Vec<(f32, f32)>> = (0..tokens.len())
             .map(|i| rope_table(start + i, hd, c.rope_base))
             .collect();
-        let mut logits: Vec<f32> = Vec::new();
+        let mut rows_out: Vec<Vec<f32>> = Vec::new();
         let mut cursor = 0;
 
         while cursor < tokens.len() {
@@ -3861,13 +3929,16 @@ impl Model {
                 }
             }
 
-            if cursor + n == tokens.len() {
-                let xf = rmsnorm(&x[n - 1], &self.out_norm, c.eps);
-                logits = self.mm1(self.lm(), &quantize(&xf), pool);
+            if want_rows {
+                for xi in &x {
+                    rows_out.push(self.head_row(xi, pool));
+                }
+            } else if cursor + n == tokens.len() {
+                rows_out.push(self.head_row(&x[n - 1], pool));
             }
             cursor += n;
         }
-        Ok(logits)
+        Ok(rows_out)
     }
 }
 
@@ -3875,6 +3946,12 @@ impl Model {
 mod tests {
     /// A two-layer Llama small enough to run in a test, built by hand so the slice tests do not need a file.
     fn tiny_llama() -> Model {
+        tiny_llama_sized(8, 2, 4, 8)
+    }
+
+    /// The same hand-built model at a width the batch kernels accept: they quantize activations in super blocks
+    /// of 256, so an 8-wide model can only exercise the one-position path.
+    fn tiny_llama_sized(n_embd: usize, n_head: usize, head_dim: usize, n_ffn: usize) -> Model {
         fn mat(rows: usize, cols: usize, seed: u32) -> Mat {
             let mut st = seed;
             let mut data = Vec::with_capacity(rows * cols);
@@ -3884,10 +3961,6 @@ mod tests {
             }
             Mat::F32 { data, rows, cols }
         }
-        let n_embd = 8usize;
-        let n_head = 2usize;
-        let head_dim = 4usize;
-        let n_ffn = 8usize;
         let n_layer = 2usize;
         let vocab = 16usize;
         let mut layers = Vec::new();
@@ -3935,6 +4008,56 @@ mod tests {
             gemma: None,
             ds2: None,
         }
+    }
+
+    /// `prefill_rows` must return the row each position would have produced on its own. Verification compares a
+    /// draft against these rows, so a row shifted by one position would accept the wrong token and still look
+    /// like a working run: the numbers agree and the text is wrong.
+    #[test]
+    fn prefill_rows_matches_one_forward_per_position() {
+        let m = tiny_llama_sized(256, 4, 64, 256);
+        let c = &m.cfg;
+        let tokens = [3u32, 5, 7, 11];
+        let mut kv_serial = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut serial = Vec::new();
+        for (pos, t) in tokens.iter().enumerate() {
+            serial.push(m.forward(*t, pos, &mut kv_serial));
+        }
+
+        let mut kv_batched = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let rows = m
+            .prefill_rows(&tokens, &mut kv_batched, None, tokens.len())
+            .expect("rows");
+        assert_eq!(rows.len(), tokens.len(), "one row per position");
+        for (pos, (one, many)) in serial.iter().zip(rows.iter()).enumerate() {
+            assert_eq!(one.len(), many.len());
+            let worst = one
+                .iter()
+                .zip(many)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "position {pos} moved by {worst}");
+            assert_eq!(
+                crate::speculative::argmax(one),
+                crate::speculative::argmax(many),
+                "position {pos} picked a different token"
+            );
+        }
+
+        // The prompt path still gets one row, and it is the last one the batch would have produced.
+        let mut kv_plain = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let last = m
+            .prefill(&tokens, &mut kv_plain, None, tokens.len())
+            .expect("prefill");
+        let diff = last
+            .iter()
+            .zip(rows.last().expect("a last row"))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "prefill drifted from the batched last row by {diff}"
+        );
     }
 
     /// `forward_layers` with the model's full depth must be `forward`, bit for bit. Anything less means the two
