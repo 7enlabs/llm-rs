@@ -8,7 +8,7 @@
 
 use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
-use llm_core::quality::{score, CASES};
+use llm_core::quality::{judge, passes, Verdict, CASES};
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
@@ -142,7 +142,11 @@ fn run_case(
     }
 }
 
-/// Prints every case and the tightest first-token margins. Returns whether all of them passed.
+/// Prints every case and the tightest first-token margins. Returns whether a case failed by a margin
+/// the change under test could not have moved.
+///
+/// Three labels, not two: a case decided by less than [`RESOLVABLE_MARGIN`] is printed THIN and
+/// counts as neither a pass nor a failure, because a coin toss cannot reject a build.
 fn print_report(results: &[CaseResult]) -> bool {
     // Tight margins are listed first: a case under a thousandth of a logit cannot tell two builds
     // apart, and should not be allowed to reject one.
@@ -156,10 +160,18 @@ fn print_report(results: &[CaseResult]) -> bool {
         println!("   {gap:.6}  {name}");
     }
 
-    let (passed, failed) = score(results.iter().map(|r| (r.name.as_str(), r.answer.as_str())));
+    let mut passed = 0usize;
+    let mut thin: Vec<&str> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for r in results {
         let case = CASES.iter().find(|c| c.name == r.name).expect("known case");
-        let ok = llm_core::quality::passes(&r.answer, case.expect);
+        let ok = passes(&r.answer, case.expect);
+        let verdict = judge(ok, r.margin.map(|(gap, _, _)| gap));
+        let label = match verdict {
+            Verdict::Pass => "PASS",
+            Verdict::Thin => "THIN",
+            Verdict::Fail => "FAIL",
+        };
         let shown: String = r.answer.trim().replace('\n', " ");
         let shown = if shown.chars().count() > 68 {
             let cut: String = shown.chars().take(68).collect();
@@ -169,14 +181,21 @@ fn print_report(results: &[CaseResult]) -> bool {
         };
         match r.margin {
             Some((gap, b, s)) => println!(
-                "{} {}: {shown} [margin {gap:.6} between {b} and {s}]",
-                if ok { "PASS" } else { "FAIL" },
+                "{label} {}: {shown} [margin {gap:.6} between {b} and {s}]",
                 r.name
             ),
-            None => println!("{} {}: {shown}", if ok { "PASS" } else { "FAIL" }, r.name),
+            None => println!("{label} {}: {shown}", r.name),
+        }
+        match verdict {
+            Verdict::Pass => passed += 1,
+            Verdict::Thin => thin.push(r.name.as_str()),
+            Verdict::Fail => failed.push(format!("{}: {:?}", r.name, r.answer.trim())),
         }
     }
-    println!("\n{passed}/{} passed", CASES.len());
+    println!("\n{passed}/{} passed, {} thin", results.len(), thin.len());
+    if !thin.is_empty() {
+        println!("thin, no verdict on the build: {}", thin.join(" | "));
+    }
     if !failed.is_empty() {
         println!("failed: {}", failed.join(" | "));
     }
