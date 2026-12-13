@@ -1240,7 +1240,6 @@ fn the_usage_line_names_every_flag_that_is_parsed() {
     );
 }
 
-
 /// A run the machine cannot hold is refused with the number, before the first step.
 ///
 /// The failure this guards against is the one in #287: eight blocks on an 8 GiB box were shot by the OOM killer
@@ -1291,10 +1290,8 @@ fn the_memory_floor_is_printed_when_the_run_goes_ahead() {
     assert!(
         err.contains("GB available") || err.contains("available memory unknown"),
         "the line must end with what the machine has:\n{err}"
-
     );
 }
-
 
 /// #286: a checkpoint that is not the model in the file is refused at the save, not written and left for a loader.
 #[test]
@@ -1349,5 +1346,6 @@ fn save_partial_writes_the_truncated_file_and_says_so() {
     assert!(out.exists(), "no file at {}", out.display());
     assert!(
         e.contains("1 of the 3 blocks"),
-        "the save must say how much it wrote:\n{e}"    );
+        "the save must say how much it wrote:\n{e}"
+    );
 }

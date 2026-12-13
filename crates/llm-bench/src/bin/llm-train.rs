@@ -132,16 +132,16 @@ fn main() {
         // A latent-attention checkpoint has a compressed KV and a split rope, which `Model<Layer>` cannot hold, so
         // it takes a different loader and a different layer type. Refusing here with the reason beats reading it
         // as multi-head and training on nonsense.
-        return run_mla(
+        return run_mla(MlaRun {
             path,
-            parsed.layers,
-            &parsed.cfg,
-            &parsed.tokens,
-            parsed.eval,
-            parsed.save.as_deref(),
-            parsed.quant_q4k,
-            parsed.save_partial,
-        );
+            layers: parsed.layers,
+            cfg: &parsed.cfg,
+            tokens: &parsed.tokens,
+            eval: parsed.eval,
+            save: parsed.save.as_deref(),
+            quant_q4k: parsed.quant_q4k,
+            partial: parsed.save_partial,
+        });
     }
 
     run_dense(&parsed, path);
@@ -340,24 +340,7 @@ fn finish_run(
 ) {
     let save = parsed.save.as_deref();
     if let Some(adapter) = parsed.merge.as_deref() {
-        let lora = match llm_core::lora::Lora::load(adapter) {
-            Ok(l) => l,
-            Err(e) => die(&format!("load adapter {adapter}: {e}")),
-        };
-        let (folded, unmatched) = llm_core::train::merge_lora(model, &lora);
-        println!("merged: {folded} updates from {adapter}");
-        if !unmatched.is_empty() {
-            // Named, not counted: an adapter that does not fit this checkpoint is the common failure, and which
-            // tensors did not match says why (wrong layer count, wrong model, wrong projection set).
-            die(&format!(
-                "{} adapter updates matched no weight: {}",
-                unmatched.len(),
-                unmatched.join(", ")
-            ));
-        }
-        if save.is_none() {
-            die("--merge changes the weights but nothing wrote them; add --save");
-        }
+        apply_merge(model, adapter, save);
     }
     if let Some(out) = &save {
         save_model(model, path, out, parsed.quant_q4k);
@@ -366,21 +349,42 @@ fn finish_run(
     if parsed.eval {
         // Eval the file that was just written when there is one, since that is the model this run produced. Falling
         // back to the source is what made the two numbers describe different models before `--save` existed.
-        let target = save.unwrap_or(path);
-        let m = llm_core::model::Model::load(target, false)
-            .unwrap_or_else(|e| die(&format!("--eval needs a loadable model: {e}")));
-        let tk = Tokenizer::from_gguf(
-            &llm_core::Gguf::open(target).unwrap_or_else(|e| die(&format!("open {target}: {e}"))),
-        )
-        .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
-        println!("eval target: {target}");
-        run_eval(&m, &tk);
+        eval_file(save.unwrap_or(path));
     }
 
     // Only when this run actually updated the whole model. A `--merge` run with no steps folded an adapter into a
     // frozen base, and telling the reader every parameter was trained there is simply false.
     if parsed.cfg.epochs > 0 {
         println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
+    }
+}
+
+/// Fold a LoRA adapter into the dense model, refusing a run that would leave the result unwritten.
+///
+/// Kept beside `run_dense` rather than inline so that function stays under the length the linter allows; the two
+/// refusals here are about the adapter, not about the training loop.
+fn apply_merge(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    adapter: &str,
+    save: Option<&str>,
+) {
+    let lora = match llm_core::lora::Lora::load(adapter) {
+        Ok(l) => l,
+        Err(e) => die(&format!("load adapter {adapter}: {e}")),
+    };
+    let (folded, unmatched) = llm_core::train::merge_lora(model, &lora);
+    println!("merged: {folded} updates from {adapter}");
+    if !unmatched.is_empty() {
+        // Named, not counted: an adapter that does not fit this checkpoint is the common failure, and which
+        // tensors did not match says why (wrong layer count, wrong model, wrong projection set).
+        die(&format!(
+            "{} adapter updates matched no weight: {}",
+            unmatched.len(),
+            unmatched.join(", ")
+        ));
+    }
+    if save.is_none() {
+        die("--merge changes the weights but nothing wrote them; add --save");
     }
 }
 
@@ -464,21 +468,34 @@ fn save_model(
         Err(e) => die(&format!("save {out}: {e}")),
     }
 }
+/// Everything the latent-attention path takes from the command line, grouped so the signature stays under the
+/// argument limit the linter enforces (the #290 run crossed it at eight).
+struct MlaRun<'a> {
+    path: &'a str,
+    layers: Option<usize>,
+    cfg: &'a TrainConfig,
+    tokens: &'a Option<Vec<usize>>,
+    eval: bool,
+    save: Option<&'a str>,
+    quant_q4k: bool,
+    partial: bool,
+}
 
 /// Train a latent-attention checkpoint. Same report as the dense path, different layer type.
 ///
 /// The tokenizer is needed for `--eval`, and an MLA file carries one; a file without it fails the same way the
 /// dense path does rather than guessing a tokenisation.
-fn run_mla(
-    path: &str,
-    layers: Option<usize>,
-    cfg: &TrainConfig,
-    tokens: &Option<Vec<usize>>,
-    eval: bool,
-    save: Option<&str>,
-    quant_q4k: bool,
-    partial: bool,
-) {
+fn run_mla(args: MlaRun<'_>) {
+    let MlaRun {
+        path,
+        layers,
+        cfg,
+        tokens,
+        eval,
+        save,
+        quant_q4k,
+        partial,
+    } = args;
     let mut model = match load_mla_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load mla {path}: {e}")),
