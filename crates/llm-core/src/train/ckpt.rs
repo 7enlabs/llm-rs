@@ -41,7 +41,7 @@ pub fn save(path: &Path, model: &Model<Layer>, opt: &AdamW) -> io::Result<u64> {
     f.write_all(&opt.step_count.to_le_bytes())?;
     f.write_all(&opt.lr.to_le_bytes())?;
     f.write_all(&(weights.len() as u64).to_le_bytes())?;
-    for x in weights.iter().chain(m).chain(v) {
+    for x in weights.iter().chain(m.iter()).chain(v.iter()) {
         f.write_all(&x.to_le_bytes())?;
     }
     f.flush()?;

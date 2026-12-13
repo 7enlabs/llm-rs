@@ -1,6 +1,6 @@
 //! Train the dense training stack on a real checkpoint, and report numbers a gate can use.
 //!
-//! usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens "1,2,3"] [--eval]
+//! usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens "1,2,3"] [--eval]
 //!
 //! What this does: loads the first `--layers` layers of a gguf into `train::Model`, runs `train::run` on one short
 //! sequence, and prints the loss series, the gradient norms, and how many parameters moved. With `--eval` it also
@@ -39,12 +39,21 @@ fn number<T: std::str::FromStr>(argv: &[String], i: &mut usize) -> Option<T> {
 }
 
 /// Bytes a step needs before it allocates anything: f32 weights, gradients and the two Adam moments, which is
-/// 16 B per parameter, plus the logits buffer and one activation slab per layer.
+/// 16 B per parameter, or 9 when the moments are packed at four bits, plus the logits buffer and one
+/// activation slab per layer.
 ///
 /// A floor, not a ceiling. It leaves out the flattened copy that `--epochs > 0` takes to count how many
 /// parameters moved, and the temporaries inside a step, so a run that fits the floor can still grow past it.
-fn mem_floor(params: usize, layers: usize, d: usize, vocab: usize, seq: usize) -> u64 {
-    let params = 16 * params as u64;
+fn mem_floor(
+    params: usize,
+    layers: usize,
+    d: usize,
+    vocab: usize,
+    seq: usize,
+    packed: bool,
+) -> u64 {
+    let per_param = if packed { 9 } else { 16 };
+    let params = per_param * params as u64;
     let logits = 4 * vocab as u64 * seq as u64;
     let activations = 4 * layers as u64 * d as u64 * seq as u64 * 6;
     params + logits + activations
@@ -73,13 +82,14 @@ fn gb(bytes: u64) -> String {
 /// The failure this replaces is the one in #287: eight blocks on an 8 GiB box were killed by the OOM killer at
 /// 158 s with nothing on either stream, so the only evidence was `signal 9`. Ten percent of headroom because
 /// `mem_floor` is a floor.
-fn check_mem(params: usize, layers: usize, d: usize, vocab: usize, seq: usize) {
-    let need = mem_floor(params, layers, d, vocab, seq);
+fn check_mem(params: usize, layers: usize, d: usize, vocab: usize, seq: usize, packed: bool) {
+    let need = mem_floor(params, layers, d, vocab, seq, packed);
     match mem_available() {
         Some(avail) => {
             eprintln!(
-                "mem: need at least {} (16 B/param, logits, activations); {} available",
+                "mem: need at least {} ({} B/param, logits, activations); {} available",
                 gb(need),
+                if packed { 9 } else { 16 },
                 gb(avail)
             );
             if need + need / 10 > avail {
@@ -116,14 +126,14 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens *** [--eval]");
+        die("usage: llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]");
     }
     let path = &argv[1];
 
@@ -239,12 +249,13 @@ fn run_dense(parsed: &Args, path: &str) {
         model.n_params()
     );
     println!(
-        "run: epochs={} lr={} warmup={} floor={} seq={} tokens",
+        "run: epochs={} lr={} warmup={} floor={} seq={} tokens moments={}",
         cfg.epochs,
         cfg.lr,
         cfg.warmup,
         cfg.lr_floor,
-        input.len()
+        input.len(),
+        if cfg.moments_4bit { "4bit" } else { "f32" }
     );
     check_mem(
         model.n_params(),
@@ -252,6 +263,7 @@ fn run_dense(parsed: &Args, path: &str) {
         model.d,
         model.vocab,
         input.len(),
+        cfg.moments_4bit,
     );
 
     let base_fingerprint = model.fingerprint();
@@ -544,6 +556,7 @@ fn run_mla(args: MlaRun<'_>) {
         model.d,
         model.vocab,
         input.len(),
+        cfg.moments_4bit,
     );
 
     if let Some(out) = save {
@@ -970,6 +983,11 @@ fn parse_args(argv: &[String]) -> Args {
             // could never set either, so every run was a flat rate with no ramp. These two flags are the whole gap.
             "--warmup" => a.cfg.warmup = number(argv, &mut i).unwrap_or(a.cfg.warmup),
             "--lr-floor" => a.cfg.lr_floor = number(argv, &mut i).unwrap_or(a.cfg.lr_floor),
+            // The 28-layer run in #283 peaked at 20 GB for 751 M parameters, and two thirds of that was the two
+            // f32 moment arrays. Packing them fits the same run in a much smaller box, at the cost of a
+            // requantise per step, so it is a flag and not a change to the default.
+            "--moments4" => a.cfg.moments_4bit = true,
+            "--moments-f32" => a.cfg.moments_4bit = false,
             "--tokens" => {
                 i += 1;
                 a.tokens = argv.get(i).map(|v| {
