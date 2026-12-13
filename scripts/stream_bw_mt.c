@@ -14,7 +14,7 @@ typedef struct { int id; double gbs; } Arg;
 static void* run(void* p) {
   Arg* a = (Arg*)p;
   size_t n = (size_t)MB << 20;
-  float* buf = aligned_alloc(64, n);
+  float* buf = aligned_alloc(64, n); if (buf == NULL) { perror("aligned_alloc"); a->gbs = -1; return NULL; }
   memset(buf, 1, n);
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
