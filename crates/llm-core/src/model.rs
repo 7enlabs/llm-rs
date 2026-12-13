@@ -1883,6 +1883,16 @@ impl Kv {
         }
     }
 
+    /// Bytes the cache would hold once it has seen `tokens` positions. `bytes_used` reads the
+    /// length, which is zero before the prompt is stored, so a budget printed at startup has to
+    /// ask this instead or it reports a cache that costs nothing.
+    pub fn bytes_at(&self, layers: usize, tokens: usize) -> usize {
+        match self {
+            Kv::Half(c) => tokens * layers * (c.kv_dim + c.v_dim) * 2,
+            Kv::Packed(c) => tokens * c.bytes_per_cell(),
+        }
+    }
+
     pub fn ctx(&self) -> usize {
         match self {
             Kv::Half(c) => c.ctx,
@@ -5770,6 +5780,35 @@ mod kv_truncate_tests {
         assert_eq!(c.len, 4);
         c.truncate(0);
         assert_eq!(c.len, 0);
+    }
+
+    /// A startup budget is asked before the prompt is stored, so it must not read the length: the
+    /// old call printed 0.0 MB for a cache that later costs hundreds.
+    #[test]
+    fn bytes_at_sizes_the_cache_before_it_holds_anything() {
+        let m = super::tests::tiny_llama_sized(256, 4, 64, 256);
+        let c = &m.cfg;
+        let dim = c.n_head_kv * c.head_dim;
+        let ctx = 64usize;
+        let half = Kv::half(c.n_layer, ctx, dim, dim);
+        let packed = Kv::packed(c.n_layer, ctx, dim, dim, c.head_dim).expect("64 is one head");
+        for kv in [&half, &packed] {
+            assert_eq!(kv.bytes_used(c.n_layer), 0, "an empty cache holds nothing");
+            assert!(
+                kv.bytes_at(c.n_layer, ctx) > 0,
+                "a full cache has to have a size"
+            );
+            assert_eq!(kv.bytes_at(c.n_layer, 0), 0, "no tokens cannot cost bytes");
+        }
+        assert_eq!(
+            half.bytes_at(c.n_layer, ctx),
+            ctx * c.n_layer * dim * 2 * 2,
+            "f16 holds k and v at two bytes each"
+        );
+        assert!(
+            packed.bytes_at(c.n_layer, ctx) * 2 < half.bytes_at(c.n_layer, ctx),
+            "the packed cache is meant to be well under half the f16 size"
+        );
     }
 }
 

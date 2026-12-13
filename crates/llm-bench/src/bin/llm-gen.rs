@@ -204,7 +204,8 @@ fn main() {
         let model_mb = std::fs::metadata(path)
             .map(|m| m.len() as f64 / 1e6)
             .unwrap_or(0.0);
-        let kv_mb = kv.bytes_used(cfg.n_layer) as f64 / 1e6;
+        // Budget at full context: `bytes_used` reads the length, which is still zero here.
+        let kv_mb = kv.bytes_at(cfg.n_layer, ctx) as f64 / 1e6;
         eprintln!(
             "mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx} layout={}",
             if kv.is_packed() { "k8v4" } else { "f16" }
