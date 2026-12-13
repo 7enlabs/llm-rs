@@ -60,6 +60,9 @@ pub struct Config {
     pub q6k_v2: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
+    /// `LLM_RS_KV=k8v4` asks for the packed cache: INT8 keys, Q4_0 values. Off by default, because
+    /// it trades a quantisation error in the attention logits for memory.
+    pub kv_packed: bool,
     /// `LLM_RS_POOL_BATCH1=1`: let a one row matvec go through the worker pool.
     ///
     /// Off by default because it measured 2,6x slower than the caller doing the row itself: the pool
@@ -151,6 +154,7 @@ fn read() -> Config {
         i8_prefill: std::env::var("LLM_RS_I8")
             .map(|v| v == "1")
             .unwrap_or(false),
+        kv_packed: std::env::var("LLM_RS_KV").ok().as_deref() == Some("k8v4"),
         pipe: std::env::var("LLM_RS_PIPE").ok().as_deref() == Some("1"),
         q6_to_q4: match std::env::var("LLM_RS_Q6_TO_Q4").ok().as_deref() {
             Some("v") => Some("v"),

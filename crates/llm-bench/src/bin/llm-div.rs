@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Instant;
 
 use llm_core::gguf::Gguf;
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 
@@ -178,8 +178,8 @@ fn score_prompt(p: &Pair, prompt: &str, bufs: &mut (Vec<f64>, Vec<f64>)) -> Resu
         ));
     }
     let kv_dim = |m: &Model| m.cfg.n_head_kv * m.cfg.head_dim;
-    let mut kva = KvCache::new(p.a.cfg.n_layer, p.ctx, kv_dim(&p.a));
-    let mut kvb = KvCache::new(p.b.cfg.n_layer, p.ctx, kv_dim(&p.b));
+    let mut kva = Kv::half(p.a.cfg.n_layer, p.ctx, kv_dim(&p.a), kv_dim(&p.a));
+    let mut kvb = Kv::half(p.b.cfg.n_layer, p.ctx, kv_dim(&p.b), kv_dim(&p.b));
     let mut la =
         p.a.prefill(&ids, &mut kva, p.pool.as_ref(), p.batch)
             .map_err(|e| format!("prefill a: {e}"))?;

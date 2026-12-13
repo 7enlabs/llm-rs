@@ -28,7 +28,7 @@
 //!   can be right while the values are wrong, which is exactly why the other three are printed.
 
 use llm_core::hf_model;
-use llm_core::model::KvCache;
+use llm_core::model::Kv;
 use std::path::Path;
 
 fn main() {
@@ -112,7 +112,12 @@ fn read_reference(path: &str) -> Vec<f64> {
 /// Run the prompts as one growing prefix, the way a decode loop would.
 fn run(m: &llm_core::model::Model, tokens: &[u32], exact: bool) -> Vec<f64> {
     let kv_width = m.cfg.n_head_kv * m.cfg.head_dim;
-    let mut kv = KvCache::new(m.cfg.n_layer, m.cfg.ctx.max(tokens.len() + 1), kv_width);
+    let mut kv = Kv::half(
+        m.cfg.n_layer,
+        m.cfg.ctx.max(tokens.len() + 1),
+        kv_width,
+        kv_width,
+    );
     let mut keys: Vec<Vec<f32>> = vec![Vec::new(); m.cfg.n_layer];
     let mut values: Vec<Vec<f32>> = vec![Vec::new(); m.cfg.n_layer];
     let mut got = Vec::new();

@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
@@ -130,13 +130,15 @@ fn main() {
     for i in 0..passes {
         // A fresh cache per pass, allocated outside the timed region: the pass writes its own keys
         // and values, and a shared cache would carry the previous pass's positions.
-        let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+        let mut kv = Kv::half(
+            cfg.n_layer,
+            ctx,
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_head_kv * cfg.head_dim,
+        );
         let t0 = Instant::now();
         llm_core::model::GEMM_NS.with(|c| c.set(0));
-        let ran = match &i8w {
-            Some(w) => model.prefill_i8(w, &ids, &mut kv, threads.max(1)),
-            None => model.prefill(&ids, &mut kv, pool.as_ref(), 32),
-        };
+        let ran = model.prefill_best(i8w.as_ref(), &ids, &mut kv, pool.as_ref(), 32);
         if let Err(e) = ran {
             eprintln!("prefill failed: {e}");
             std::process::exit(1);
