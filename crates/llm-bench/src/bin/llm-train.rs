@@ -778,7 +778,11 @@ fn parse_args(argv: &[String]) -> Args {
         layers: Some(2),
         cfg: TrainConfig {
             epochs: 4,
-            lr: 3e-3,
+            // 3e-3 was the old default and it diverged on the dense full-parameter
+            // path: the 28-layer sweep in issue #283 lost 17.3162, while 3e-4 lost
+            // 7.3587 and 1e-5 lost 6.2899. 3e-4 is the largest step measured that
+            // did not blow up, so it is the default. Pass --lr for anything else.
+            lr: 3e-4,
             ..TrainConfig::default()
         },
         tokens: None,
