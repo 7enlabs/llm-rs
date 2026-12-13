@@ -59,6 +59,10 @@ pub struct TrainConfig {
     pub clip: f32,
     /// AdamW's decoupled weight decay.
     pub weight_decay: f32,
+    /// Hold the two Adam moments at four bits a code instead of f32, which is 1.06 B a parameter instead
+    /// of 8. The moments are the largest per-parameter allocation a dense run keeps, and they are the part
+    /// that tolerates noise: `m` is a mean of gradients and `v` only enters under a square root.
+    pub moments_4bit: bool,
 }
 
 impl Default for TrainConfig {
@@ -70,6 +74,7 @@ impl Default for TrainConfig {
             lr_floor: 0.0,
             clip: 1.0,
             weight_decay: 0.0,
+            moments_4bit: false,
         }
     }
 }
@@ -154,7 +159,11 @@ where
             }
 
             let opt = adam.get_or_insert_with(|| {
-                let mut a = AdamW::new(n_params, cfg.lr);
+                let mut a = if cfg.moments_4bit {
+                    AdamW::new_4bit(n_params, cfg.lr)
+                } else {
+                    AdamW::new(n_params, cfg.lr)
+                };
                 a.wd = cfg.weight_decay;
                 a
             });
@@ -276,6 +285,44 @@ mod tests {
             last < first * 0.8,
             "loss fell by less than a fifth: {first} to {last}, which is inside step-to-step noise"
         );
+    }
+
+    /// Four-bit moments are a memory trade, not a different run: on the same stack and the same batch the
+    /// loss still falls and lands close to the f32 run's, which is the only claim the flag makes.
+    #[test]
+    fn packed_moments_train_the_same_stack() {
+        let exact = run(
+            &mut stack(8, 8, 1),
+            &[batch()],
+            &TrainConfig {
+                epochs: 40,
+                lr: 1e-2,
+                ..TrainConfig::default()
+            },
+        );
+        let packed = run(
+            &mut stack(8, 8, 1),
+            &[batch()],
+            &TrainConfig {
+                epochs: 40,
+                lr: 1e-2,
+                moments_4bit: true,
+                ..TrainConfig::default()
+            },
+        );
+        let (e0, e1) = exact.ends(5).expect("two ends of the exact series");
+        let (p0, p1) = packed.ends(5).expect("two ends of the packed series");
+        assert!(
+            (e0 - p0).abs() <= e0 * 0.02,
+            "the packed run started elsewhere: {p0} vs {e0}"
+        );
+        assert!(p1 < p0, "the packed run did not learn: {p0} -> {p1}");
+        let rel = (e1 - p1).abs() / e1;
+        assert!(
+            rel < 0.10,
+            "packed ended at {p1} against {e1} ({rel} off), which is more than the grid should cost"
+        );
+        assert_eq!(packed.steps, exact.steps);
     }
 
     /// The same setup and the same seed twice must give the same series, or a before/after means nothing.
