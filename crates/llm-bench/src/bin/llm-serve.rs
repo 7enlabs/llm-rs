@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
 use llm_core::prompt_cache::PromptCache;
 use llm_core::state;
@@ -360,14 +360,14 @@ fn completions(
             Ok(saved)
                 if saved.tokens.len() >= shared && saved.tokens[..shared] == ids[..shared] =>
             {
-                let mut kv = saved.kv;
+                let mut kv = Kv::Half(saved.kv);
                 kv.truncate(shared);
                 cached_tokens = shared;
                 kv
             }
-            _ => KvCache::new(model.cfg.n_layer, ctx, kv_dim),
+            _ => Kv::half(model.cfg.n_layer, ctx, kv_dim, kv_dim),
         },
-        None => KvCache::new(model.cfg.n_layer, ctx, kv_dim),
+        None => Kv::half(model.cfg.n_layer, ctx, kv_dim, kv_dim),
     };
     let t1 = Instant::now();
     let mut logits = model
@@ -381,8 +381,8 @@ fn completions(
     let prefill_s = t1.elapsed().as_secs_f64();
     // Store the prompt side only, before the first generated token extends it: the next turn
     // sends this same prompt again with more text after it, and that is the prefix worth keeping.
-    if let Some(c) = cache.as_mut() {
-        match c.store(&ids, &kv) {
+    if let (Some(c), Some(half)) = (cache.as_mut(), kv.as_half()) {
+        match c.store(&ids, half) {
             Ok(0) => eprintln!(
                 "prompt cache: {} positions need more than the {} MB budget, not kept",
                 ids.len(),

@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
 use llm_core::prompt_cache::PromptCache;
 use llm_core::state;
@@ -97,7 +97,7 @@ fn parse_args() -> Args {
 fn cold_pass(model: &Model, pool: Option<&Pool>, full: &[u32], ctx: usize) -> Vec<f32> {
     let cfg = &model.cfg;
     let kv_dim = cfg.n_head_kv * cfg.head_dim;
-    let mut kv = KvCache::new(cfg.n_layer, ctx, kv_dim);
+    let mut kv = Kv::half(cfg.n_layer, ctx, kv_dim, kv_dim);
     model
         .prefill(full, &mut kv, pool, 32)
         .unwrap_or_else(|e| die(format!("cold prefill failed: {e}")))
@@ -153,12 +153,15 @@ fn main() {
     let mut cache = PromptCache::open(dir, CACHE_BUDGET)
         .unwrap_or_else(|e| die(format!("cache open failed: {e}")));
     // The saved session is the head only: that is the part turn two repeats.
-    let mut saved_kv = KvCache::new(cfg.n_layer, ctx, kv_dim);
+    let mut saved_kv = Kv::half(cfg.n_layer, ctx, kv_dim, kv_dim);
     if let Err(e) = model.prefill(&args.head, &mut saved_kv, pool.as_ref(), 32) {
         die(format!("save prefill failed: {e}"));
     }
+    let half = saved_kv
+        .as_half()
+        .unwrap_or_else(|| die("llm-cache saves the f16 cache only".to_string()));
     let bytes = cache
-        .store(&args.head, &saved_kv)
+        .store(&args.head, half)
         .unwrap_or_else(|e| die(format!("store failed: {e}")));
     println!(
         "saved {} positions, {} bytes on disk, {} entries indexed",
@@ -184,7 +187,7 @@ fn main() {
         if restored.tokens != full[..shared] {
             die("restored tokens are not the shared prefix: cache is inconsistent");
         }
-        let mut kv = restored.kv;
+        let mut kv = Kv::Half(restored.kv);
         let t0 = Instant::now();
         warm_logits = model
             .prefill(&full[shared..], &mut kv, pool.as_ref(), 32)

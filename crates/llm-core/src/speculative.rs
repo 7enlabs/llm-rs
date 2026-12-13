@@ -150,12 +150,12 @@ pub fn round<D, T>(
     draft: D,
     target: T,
     k: usize,
-    cache: &mut crate::model::KvCache,
-    draft_cache: &mut crate::model::KvCache,
+    cache: &mut crate::model::Kv,
+    draft_cache: &mut crate::model::Kv,
 ) -> Result<(Vec<u32>, usize, usize), Mismatch>
 where
-    D: Fn(u32, usize, &mut crate::model::KvCache) -> Vec<f32>,
-    T: Fn(u32, usize, &mut crate::model::KvCache) -> Vec<f32>,
+    D: Fn(u32, usize, &mut crate::model::Kv) -> Vec<f32>,
+    T: Fn(u32, usize, &mut crate::model::Kv) -> Vec<f32>,
 {
     if k == 0 {
         return Err(Mismatch {
@@ -163,11 +163,11 @@ where
         });
     }
     let base = committed.len();
-    if cache.len != base {
+    if cache.len() != base {
         return Err(Mismatch {
             why: format!(
                 "the cache holds {} positions but the prefix is {base}",
-                cache.len
+                cache.len()
             ),
         });
     }
@@ -217,9 +217,9 @@ where
         committed.push(*t);
     }
     let want = committed.len();
-    if want > cache.len {
+    if want > cache.len() {
         // The bonus token was not part of the pass; reserve its slot so the next round sees a coherent length.
-        cache.len = want.min(cache.ctx);
+        cache.set_len(want.min(cache.ctx()));
     } else {
         cache.truncate(want);
     }
@@ -242,10 +242,10 @@ pub fn round_batched<P>(
     committed: &mut Vec<u32>,
     drafted: &[u32],
     target_many: P,
-    cache: &mut crate::model::KvCache,
+    cache: &mut crate::model::Kv,
 ) -> Result<(Vec<u32>, usize, usize), Mismatch>
 where
-    P: Fn(&[u32], &mut crate::model::KvCache) -> Vec<Vec<f32>>,
+    P: Fn(&[u32], &mut crate::model::Kv) -> Vec<Vec<f32>>,
 {
     if drafted.is_empty() {
         return Err(Mismatch {
@@ -253,11 +253,11 @@ where
         });
     }
     let base = committed.len();
-    if cache.len != base.saturating_sub(1) && cache.len != base {
+    if cache.len() != base.saturating_sub(1) && cache.len() != base {
         return Err(Mismatch {
             why: format!(
                 "the cache holds {} positions, the prefix is {base}; a batched pass starts at base - 1",
-                cache.len
+                cache.len()
             ),
         });
     }
@@ -266,7 +266,7 @@ where
     })?;
 
     // The pass scores positions `base - 1 ..= base - 1 + k`: the prefix token, then each draft token. The cache
-    // length is moved to `base - 1` first so a scorer that reads `cache.len + i` lands on those positions. That
+    // length is moved to `base - 1` first so a scorer that reads `cache.len() + i` lands on those positions. That
     // is the bug this line fixes: leaving `len` at `base` scored the prefix token at the position of the first
     // draft token, which `verify` then compared against the wrong draft entry.
     cache.truncate(base - 1);
@@ -290,8 +290,8 @@ where
         committed.push(*t);
     }
     let want = committed.len();
-    if want > cache.len {
-        cache.len = want.min(cache.ctx);
+    if want > cache.len() {
+        cache.set_len(want.min(cache.ctx()));
     } else {
         cache.truncate(want);
     }
@@ -348,7 +348,7 @@ impl<'a> SliceDraft<'a> {
         &self,
         prefix: &[u32],
         k: usize,
-        cache: &mut crate::model::KvCache,
+        cache: &mut crate::model::Kv,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), Mismatch> {
         if self.n_layer == 0 {
             return Err(Mismatch {
@@ -363,7 +363,7 @@ impl<'a> SliceDraft<'a> {
         if k == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let pos0 = cache.len;
+        let pos0 = cache.len();
         if prefix.len() != pos0 + 1 {
             return Err(Mismatch {
                 why: format!(
@@ -400,7 +400,7 @@ impl<'a> SliceDraft<'a> {
         &self,
         prefix: &[u32],
         k: usize,
-        cache: &mut crate::model::KvCache,
+        cache: &mut crate::model::Kv,
     ) -> Result<Vec<u32>, Mismatch> {
         if self.n_layer == 0 {
             return Err(Mismatch {
@@ -416,11 +416,11 @@ impl<'a> SliceDraft<'a> {
             return Ok(Vec::new());
         }
         // The contract is: the cache holds every prefix token **except the last**. The next position to score is
-        // therefore `cache.len`, and the token at that position is `prefix[cache.len]`.
+        // therefore `cache.len()`, and the token at that position is `prefix[cache.len()]`.
         //
         // Getting this wrong is the whole history of this function: it produced a plausible draft from a shifted
         // history, three times, each version looking right until it was compared against greedy.
-        let pos0 = cache.len;
+        let pos0 = cache.len();
         if prefix.len() != pos0 + 1 {
             return Err(Mismatch {
                 why: format!(
@@ -696,11 +696,11 @@ pub fn round_batched_sampled<P, R>(
     drafted: &[u32],
     draft_logits: &[Vec<f32>],
     target_many: P,
-    cache: &mut crate::model::KvCache,
+    cache: &mut crate::model::Kv,
     u: &mut R,
 ) -> Result<(Vec<u32>, usize, usize), Mismatch>
 where
-    P: Fn(&[u32], &mut crate::model::KvCache) -> Vec<Vec<f32>>,
+    P: Fn(&[u32], &mut crate::model::Kv) -> Vec<Vec<f32>>,
     R: FnMut() -> f64,
 {
     if drafted.is_empty() {
@@ -747,8 +747,8 @@ where
         committed.push(*t);
     }
     let want = committed.len();
-    if want > cache.len {
-        cache.len = want.min(cache.ctx);
+    if want > cache.len() {
+        cache.set_len(want.min(cache.ctx()));
     } else {
         cache.truncate(want);
     }
@@ -996,3 +996,7 @@ impl SpeculationGate {
 #[cfg(test)]
 #[path = "speculative_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "speculative_draft_tests.rs"]
+mod draft_tests;

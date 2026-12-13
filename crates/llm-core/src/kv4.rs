@@ -8,10 +8,12 @@
 //! Why this split: the key row is multiplied by the query, so its error moves the attention
 //! scores directly. Eight bits per key keeps the score close to f16 (test `k8_scores_stay_close
 //! _to_f16`). The value row is only ever summed with softmax weights, which averages its error
-//! down, so four bits are enough, provided the row is first rotated: a Hadamard rotation spreads
-//! one large coordinate over every block, so a per-32-block scale no longer sees an outlier
-//! sitting alone. On eight synthetic rows with one coordinate at 12x the rest the rotation cuts
-//! the summed absolute error by a third, 58.3 against 87.7 (test
+//! down, so four bits are enough, provided each block is first rotated: a Hadamard rotation
+//! spreads one large coordinate over its own 32 values, so the block scale no longer spends all
+//! its range on that outlier. The rotation must stay inside the block, because a scale is per
+//! block and a caller unpacks one head's slice at a time (`a_wide_row_round_trips_head_by_head`
+//! fails above 50% if it does not). On eight synthetic rows with one coordinate at 12x the rest
+//! the rotation cuts the summed absolute error by 41.5%, 51.3 against 87.7 (test
 //! `rotation_beats_plain_q4_on_a_spiky_row`).
 //!
 //! Cell size at `head_dim = 128`: keys `hd` bytes + `hd/64` f16 scales = 132, values
@@ -184,18 +186,24 @@ pub fn dot_k8_q8(q: &[i8], qscale: &[f32], codes: &[i8], scales: &[u16]) -> f32 
     acc
 }
 
-/// Pack one value row: rotate, then Q4_0 every 32 values. `dst` must hold
+/// Pack one value row: rotate each 32-value block, then Q4_0 it. `dst` must hold
 /// `(src.len() / Q4_BLOCK) * Q4_BLOCK_BYTES` bytes.
+///
+/// The rotation stays inside a block on purpose. Q4_0 keeps one scale per 32 values, so spreading
+/// one large coordinate over its own block is all the precision that scale can spend; mixing across
+/// blocks would only make a caller's slice (one head, say) unreadable without the rest of the row.
 pub fn store_v4(dst: &mut [u8], src: &[f32]) {
     let n = src.len();
     assert!(
-        n.is_power_of_two(),
-        "a rotated row must be a power of two, got {n}"
+        n.is_multiple_of(Q4_BLOCK),
+        "a packed row must be a multiple of {Q4_BLOCK}, got {n}"
     );
     let blocks = n.div_ceil(Q4_BLOCK);
     assert_eq!(dst.len(), blocks * Q4_BLOCK_BYTES);
     let mut rot = src.to_vec();
-    fwht(&mut rot);
+    for block in rot.chunks_mut(Q4_BLOCK) {
+        fwht(block);
+    }
     for (block, out) in rot
         .chunks(Q4_BLOCK)
         .zip(dst.as_chunks_mut::<Q4_BLOCK_BYTES>().0)
@@ -219,8 +227,13 @@ pub fn store_v4(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-/// Unpack one value row and undo the rotation.
-pub fn load_v4(dst: &mut [f32], src: &[u8]) {
+/// Unpack one value row without undoing the rotation. Any slice aligned to `Q4_BLOCK` unpacks on
+/// its own.
+///
+/// The rotation is linear and every block is rotated the same way, so a caller that sums many
+/// weighted rows can sum in the rotated space and undo the rotation once at the end instead of once
+/// per row. Same arithmetic, and it takes the transform off the per-position path.
+fn load_v4_rot(dst: &mut [f32], src: &[u8]) {
     let blocks = dst.len().div_ceil(Q4_BLOCK);
     assert_eq!(src.len(), blocks * Q4_BLOCK_BYTES);
     for (block, packed) in dst
@@ -239,11 +252,19 @@ pub fn load_v4(dst: &mut [f32], src: &[u8]) {
             }
         }
     }
-    fwht(dst);
+}
+
+/// Unpack one value row and undo the rotation.
+pub fn load_v4(dst: &mut [f32], src: &[u8]) {
+    load_v4_rot(dst, src);
+    for block in dst.chunks_mut(Q4_BLOCK) {
+        fwht(block);
+    }
 }
 
 /// A KV cache stored as `k8v4`, layer-major exactly like [`crate::model::KvCache`], so a
 /// caller can swap between the two by position.
+#[derive(Debug)]
 pub struct KvCache4 {
     k: Vec<i8>,
     ks: Vec<u16>,
@@ -256,16 +277,30 @@ pub struct KvCache4 {
 }
 
 impl KvCache4 {
-    /// Fails when a width cannot carry the packing: keys need `kv_dim % 64 == 0`, values need a
-    /// power-of-two `v_dim` that is a multiple of 32.
-    pub fn new(layers: usize, ctx: usize, kv_dim: usize, v_dim: usize) -> Result<Self, String> {
-        if !kv_dim.is_multiple_of(Q8_GROUP) {
-            return Err(format!("kv_dim {kv_dim} is not a multiple of {Q8_GROUP}"));
-        }
-        if !v_dim.is_multiple_of(Q4_BLOCK) || !v_dim.is_power_of_two() {
+    /// Fails when a width cannot carry the packing. Every head must be a whole number of
+    /// `Q8_GROUP` keys and of `Q4_BLOCK` values, and `kv_dim`/`v_dim` must be whole heads: a head
+    /// of 96 values would pass a `kv_dim` check but score a row of 96 against one 64-value scale,
+    /// which reads the wrong numbers instead of failing. Phi-3's head is 96 wide, so this check is
+    /// the one that keeps the packed layout off it.
+    pub fn new(
+        layers: usize,
+        ctx: usize,
+        kv_dim: usize,
+        v_dim: usize,
+        head_dim: usize,
+    ) -> Result<Self, String> {
+        if head_dim == 0 || !kv_dim.is_multiple_of(head_dim) || !v_dim.is_multiple_of(head_dim) {
             return Err(format!(
-                "v_dim {v_dim} must be a power of two and a multiple of {Q4_BLOCK}"
+                "kv_dim {kv_dim} and v_dim {v_dim} are not whole heads of {head_dim}"
             ));
+        }
+        if !head_dim.is_multiple_of(Q8_GROUP) || !head_dim.is_multiple_of(Q4_BLOCK) {
+            return Err(format!(
+                "head_dim {head_dim} is not a multiple of {Q8_GROUP} and {Q4_BLOCK}"
+            ));
+        }
+        if !v_dim.is_multiple_of(Q4_BLOCK) {
+            return Err(format!("v_dim {v_dim} is not a multiple of {Q4_BLOCK}"));
         }
         let cells = layers * ctx;
         Ok(KvCache4 {
@@ -322,19 +357,23 @@ impl KvCache4 {
         Ok(())
     }
 
-    /// Attention scores for one head over `0..=pos`, written to `out`.
+    /// Attention scores for one head over `from..=pos`, written to `out[from..=pos]`. Positions
+    /// before `from` are left alone, the same as the f16 cache, so a sliding window costs nothing
+    /// for the positions it masks.
+    #[allow(clippy::too_many_arguments)]
     pub fn scores(
         &self,
         layer: usize,
         kvh: usize,
         hd: usize,
+        from: usize,
         pos: usize,
         q: Q8Query<'_>,
         out: &mut [f32],
     ) {
         let base = layer * self.ctx * self.kv_dim + kvh * hd;
         let sbase = layer * self.ctx * (self.kv_dim / Q8_GROUP) + kvh * (hd / Q8_GROUP);
-        for (t, o) in out.iter_mut().enumerate().take(pos + 1) {
+        for (t, o) in out.iter_mut().enumerate().take(pos + 1).skip(from) {
             let ko = base + t * self.kv_dim;
             let so = sbase + t * (self.kv_dim / Q8_GROUP);
             *o = dot_k8_q8(
@@ -346,12 +385,19 @@ impl KvCache4 {
         }
     }
 
-    /// `out += w[t] * value[t]` for every weighted position, one head.
+    /// `out += w[t] * value[t]` for `from..=pos`, one head. The caller passes the mask it already
+    /// applied, so a window that dropped the old positions as `-inf` (weight exactly zero) can also
+    /// skip their rows instead of unpacking rows whose weight adds nothing.
+    ///
+    /// `out` must be zero on entry: the rows are stored rotated, so the sum is un-rotated once at
+    /// the end, which is only the same as rotating the increment when there was nothing there yet.
+    #[allow(clippy::too_many_arguments)]
     pub fn accumulate(
         &self,
         layer: usize,
         kvh: usize,
         hd: usize,
+        from: usize,
         pos: usize,
         w: &[f32],
         out: &mut [f32],
@@ -359,13 +405,23 @@ impl KvCache4 {
         let cell = (self.v_dim / Q4_BLOCK) * Q4_BLOCK_BYTES;
         let base = layer * self.ctx * cell + kvh * (hd / Q4_BLOCK) * Q4_BLOCK_BYTES;
         let per = (hd / Q4_BLOCK) * Q4_BLOCK_BYTES;
+        let out = &mut out[..hd];
+        debug_assert!(
+            out.iter().all(|v| *v == 0.0),
+            "accumulate needs a zeroed out; the single un-rotation at the end assumes it"
+        );
         let mut row = vec![0f32; hd];
-        for (t, wt) in w.iter().enumerate().take(pos + 1) {
+        for (t, wt) in w.iter().enumerate().take(pos + 1).skip(from) {
             let vo = base + t * cell;
-            load_v4(&mut row, &self.v[vo..vo + per]);
+            load_v4_rot(&mut row, &self.v[vo..vo + per]);
             for (o, r) in out.iter_mut().zip(&row) {
                 *o += wt * r;
             }
+        }
+        // Rows are stored rotated, so the weighted sum is rotated too. Undo it once here instead of
+        // once per position: the transform is linear, so the two orders agree.
+        for block in out.chunks_mut(Q4_BLOCK) {
+            fwht(block);
         }
     }
 }
@@ -383,6 +439,33 @@ mod tests {
                 ((s >> 8) as f32 / 8_388_608.0) - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    fn a_wide_row_round_trips_head_by_head() {
+        let (layers, ctx, kv_dim, v_dim) = (2, 8, 1024, 1024);
+        let mut c = KvCache4::new(layers, ctx, kv_dim, v_dim, 128).unwrap();
+        let mut v = noise(v_dim, 11);
+        v[3] = 40.0;
+        let k = noise(kv_dim, 13);
+        c.store(0, 0, &k, &v).unwrap();
+        let hd = 128;
+        let per = (hd / Q4_BLOCK) * Q4_BLOCK_BYTES;
+        let mut row = vec![0f32; hd];
+        for h in 0..v_dim / hd {
+            let vo = h * per;
+            load_v4(&mut row, &c.v[vo..vo + per]);
+            let want = &v[h * hd..(h + 1) * hd];
+            let err: f32 = want.iter().zip(&row).map(|(a, b)| (a - b) * (a - b)).sum();
+            let norm: f32 = want.iter().map(|a| a * a).sum();
+            let rel = (err / norm).sqrt();
+            // Q4_0's own RMS error after rotation is about 9% on this noise; a rotation that
+            // mixes heads reads back above 50% here.
+            assert!(
+                rel <= 0.12,
+                "head {h} reads back at {rel:.4} relative error"
+            );
+        }
     }
 
     #[test]
@@ -406,7 +489,7 @@ mod tests {
 
     #[test]
     fn one_cell_is_204_bytes_at_head_dim_128() {
-        let c = KvCache4::new(28, 4096, 8 * 128, 8 * 128).expect("valid widths");
+        let c = KvCache4::new(28, 4096, 8 * 128, 8 * 128, 128).expect("valid widths");
         // One head: 128 key bytes + two f16 scales + four Q4_0 blocks of 18 = 204 bytes.
         let per_layer = c.bytes_per_cell() / 28;
         assert_eq!(per_layer, 8 * 204, "unexpected cell size");
@@ -506,7 +589,7 @@ mod tests {
     #[test]
     fn the_packed_cache_holds_a_prefix_and_reads_it_back() {
         let (layers, hd) = (2, 128);
-        let mut c = KvCache4::new(layers, 8, hd, hd).expect("valid widths");
+        let mut c = KvCache4::new(layers, 8, hd, hd, hd).expect("valid widths");
         let mut rows_k = Vec::new();
         let mut rows_v = Vec::new();
         for pos in 0..3 {
@@ -530,6 +613,7 @@ mod tests {
             0,
             0,
             hd,
+            0,
             2,
             Q8Query {
                 codes: &q8,
@@ -549,7 +633,7 @@ mod tests {
 
         let w = [0.5f32, 0.25, 0.25];
         let mut out = vec![0f32; hd];
-        c.accumulate(0, 0, hd, 2, &w, &mut out);
+        c.accumulate(0, 0, hd, 0, 2, &w, &mut out);
         let truth: Vec<f32> = (0..hd)
             .map(|i| 0.5 * rows_v[0][i] + 0.25 * rows_v[1][i] + 0.25 * rows_v[2][i])
             .collect();
@@ -562,6 +646,62 @@ mod tests {
         assert!(err < scale * 0.2, "value row error {err}");
         assert_eq!(c.bytes_used(), 3 * c.bytes_per_cell());
     }
+    /// A window pass leaves the positions before `from` alone and scores the rest exactly as a full
+    /// pass would. The packed cache used to fill them, which made a windowed model pay for every
+    /// masked position and left two code paths disagreeing about what `out` holds on entry.
+    #[test]
+    fn a_windowed_pass_skips_the_masked_positions() {
+        let (layers, hd) = (1usize, 128usize);
+        let ctx = 8;
+        let mut c = KvCache4::new(layers, ctx, hd, hd, hd).expect("valid widths");
+        for pos in 0..5 {
+            let k = noise(hd, 40 + pos as u32);
+            let v = noise(hd, 90 + pos as u32);
+            c.store(0, pos, &k, &v).expect("store");
+        }
+        let q = noise(hd, 7);
+        let mut q8 = vec![0i8; hd];
+        let mut qs = vec![0f32; hd / Q8_GROUP];
+        quantize_query(&q, &mut q8, &mut qs);
+        let query = Q8Query {
+            codes: &q8,
+            scales: &qs,
+        };
+
+        let mut full = vec![0f32; 5];
+        c.scores(0, 0, hd, 0, 4, query, &mut full);
+        let mut window = vec![f32::NAN; 5];
+        c.scores(0, 0, hd, 3, 4, query, &mut window);
+        for (t, s) in window.iter().take(3).enumerate() {
+            assert!(s.is_nan(), "position {t} was written by a window pass");
+        }
+        for (t, (a, b)) in window.iter().zip(&full).enumerate().skip(3) {
+            assert_eq!(a, b, "position {t} differs from the full pass");
+        }
+
+        // The same weights, with the masked positions at exactly zero, must give the same sum.
+        let w_full = [0f32, 0.0, 0.0, 0.5, 0.5];
+        let mut out_full = vec![0f32; hd];
+        let mut out_win = vec![0f32; hd];
+        c.accumulate(0, 0, hd, 0, 4, &w_full, &mut out_full);
+        c.accumulate(0, 0, hd, 3, 4, &w_full, &mut out_win);
+        let err = out_full
+            .iter()
+            .zip(&out_win)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(err < 1e-5, "windowed sum differs by {err}");
+    }
+
+    /// Phi-3's head is 96 wide, and 3072 keys is a multiple of 64, so a width-only check accepts it
+    /// and then scores 96 values against a single 64-wide scale. The head width itself has to be
+    /// the thing that refuses.
+    #[test]
+    fn a_head_dim_that_cannot_hold_the_grouping_is_refused() {
+        let err = KvCache4::new(4, 16, 96, 96, 96).unwrap_err();
+        assert!(err.contains("96"), "{err}");
+        assert!(KvCache4::new(4, 16, 8 * 128, 8 * 128, 128).is_ok());
+    }
+
     /// Not part of the gate: prints the cost of one attention score and one value row so the
     /// numbers in the pull request come from a run, not from an estimate.
     #[test]

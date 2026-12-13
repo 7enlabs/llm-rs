@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
@@ -189,14 +189,27 @@ fn main() {
         Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0),
         None => (cfg.n_layer / 2).max(1),
     };
-    let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+    // Only the target cache follows `LLM_RS_KV`: the draft cache is short lived and its scores
+    // never reach a token.
+    let mut kv = Kv::build(
+        &llm_core::config::get(),
+        cfg.n_layer,
+        ctx,
+        cfg.n_head_kv * cfg.head_dim,
+        cfg.n_head_kv * cfg.head_dim,
+        cfg.head_dim,
+    );
     if llm_core::config::get().mem {
         // Budget the engine itself accounts for, so a gate can judge peak RSS against it.
         let model_mb = std::fs::metadata(path)
             .map(|m| m.len() as f64 / 1e6)
             .unwrap_or(0.0);
-        let kv_mb = (kv.k.len() + kv.v.len()) as f64 * 4.0 / 1e6;
-        eprintln!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
+        // Budget at full context: `bytes_used` reads the length, which is still zero here.
+        let kv_mb = kv.bytes_at(cfg.n_layer, ctx) as f64 / 1e6;
+        eprintln!(
+            "mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx} layout={}",
+            if kv.is_packed() { "k8v4" } else { "f16" }
+        );
     }
     let ids = tok.encode_prompt(prompt);
     eprintln!(
@@ -224,8 +237,8 @@ fn main() {
                     .count();
                 if common > 0 {
                     start = common;
-                    kv = saved.kv;
-                    kv.len = common;
+                    kv = llm_core::model::Kv::Half(saved.kv);
+                    kv.set_len(common);
                     eprintln!(
                         "state: reusing {start} of {} saved tokens from {}",
                         saved.tokens.len(),
@@ -252,10 +265,7 @@ fn main() {
     } else {
         None
     };
-    let ran = match &i8w {
-        Some(w) => model.prefill_i8(w, &ids[start..], &mut kv, batch.max(1)),
-        None => model.prefill(&ids[start..], &mut kv, pool.as_ref(), batch),
-    };
+    let ran = model.prefill_best(i8w.as_ref(), &ids[start..], &mut kv, pool.as_ref(), batch);
     let mut logits = match ran {
         Ok(v) => v,
         Err(e) => {
@@ -325,7 +335,12 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let mut draft_kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+        let mut draft_kv = Kv::half(
+            cfg.n_layer,
+            ctx,
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_head_kv * cfg.head_dim,
+        );
         let mut committed: Vec<u32> = ids.clone();
         let (mut accepted, mut drafted, mut rounds) = (0usize, 0usize, 0usize);
         // The gate watches acceptance and gives up when the draft stops paying. Measured on this box, a draft
@@ -594,11 +609,11 @@ fn main() {
         (ids.len() - start) as f64 / prefill_s.max(1e-9),
         out_ids.len()
     );
-    if let Some(p) = state_path.as_ref() {
+    if let (Some(p), Some(half)) = (state_path.as_ref(), kv.as_half()) {
         let mut all = ids.clone();
         all.extend(out_ids.iter().copied());
-        all.truncate(kv.len);
-        match llm_core::state::save(p, &all, &kv) {
+        all.truncate(kv.len());
+        match llm_core::state::save(p, &all, half) {
             Ok(bytes) => eprintln!(
                 "state: wrote {} tokens, {bytes} bytes to {}",
                 all.len(),
