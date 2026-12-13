@@ -1134,6 +1134,27 @@ fn a_bad_number_keeps_the_default() {
     );
 }
 
+/// Issue #283: the default step size has to be one the dense path survives.
+///
+/// The 28-layer sweep lost 17.3162 at 3e-3 and 7.3587 at 3e-4, so 3e-4 is the
+/// default. A run that names no `--lr` must pick it up, and this test pins that:
+/// if someone puts 3e-3 back, the banner says `lr=0.003` and this fails.
+#[test]
+fn a_run_without_lr_uses_the_safe_default() {
+    let dir = scratch("flags-default-lr");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 68, 1);
+    let (out, err, ok) = run(&[gguf.to_str().unwrap(), "--layers", "1", "--epochs", "1"]);
+    assert!(ok, "the run failed\n{out}{err}");
+    assert!(
+        out.contains("run: ") && out.contains("lr=0.0003"),
+        "the default lr is not 3e-4:\n{out}"
+    );
+    assert!(
+        !out.contains("lr=0.003"),
+        "the default went back to the diverging 3e-3:\n{out}"
+    );
+}
+
 /// Step 3 of #99: training must not make the model worse on the quality cases.
 ///
 /// The gate in the issue is "loss falls on a small set, and `llm-eval` accuracy does not go backwards". The first
