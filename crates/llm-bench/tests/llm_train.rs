@@ -43,6 +43,20 @@ fn run(args: &[&str]) -> (String, String, bool) {
     )
 }
 
+/// `run`, with one environment variable set, for the guards that read the machine.
+fn run_env(args: &[&str], key: &str, value: &str) -> (String, String, bool) {
+    let out = Command::new(train_bin())
+        .args(args)
+        .env(key, value)
+        .output()
+        .expect("run llm-train");
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.success(),
+    )
+}
+
 /// A run on a real checkpoint must move the loss and say how many parameters moved.
 #[test]
 fn a_run_on_a_generated_checkpoint_reports_a_loss_that_moved() {
@@ -1223,5 +1237,58 @@ fn the_usage_line_names_every_flag_that_is_parsed() {
     assert!(
         both.contains("load adapter"),
         "--lora and --load were rejected as flags rather than at the load:\n{both}"
+    );
+}
+
+/// A run the machine cannot hold is refused with the number, before the first step.
+///
+/// The failure this guards against is the one in #287: eight blocks on an 8 GiB box were shot by the OOM killer
+/// at 158 s with nothing printed, so the only evidence was `signal 9`. The guard reads MemAvailable, and the test
+/// pins it through `LLM_RS_MEM_AVAILABLE` because the CI machine has as much memory as the fixture needs.
+#[test]
+fn a_run_that_cannot_fit_is_refused_before_it_starts() {
+    let dir = scratch("mem-refuse");
+    let gguf = gen::write_gguf_gqa(&dir, 2, 11, 1);
+    let (out, err, ok) = run_env(
+        &[gguf.to_str().unwrap(), "--layers", "1", "--epochs", "1"],
+        "LLM_RS_MEM_AVAILABLE",
+        "1000000",
+    );
+    assert!(
+        !ok,
+        "a run with one megabyte available should not start.\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        err.contains("needs at least"),
+        "the refusal must carry the estimate, not just an exit code:\n{err}"
+    );
+    assert!(
+        err.contains("available"),
+        "the refusal must say what the machine has:\n{err}"
+    );
+    assert!(
+        !out.contains("steps:"),
+        "it took steps after deciding it could not fit:\n{out}"
+    );
+}
+
+/// When the run fits, the floor is printed anyway: the number is only useful next to what the run actually used.
+#[test]
+fn the_memory_floor_is_printed_when_the_run_goes_ahead() {
+    let dir = scratch("mem-print");
+    let gguf = gen::write_gguf_gqa(&dir, 2, 11, 1);
+    let (out, err, ok) = run_env(
+        &[gguf.to_str().unwrap(), "--layers", "1", "--epochs", "1"],
+        "LLM_RS_MEM_AVAILABLE",
+        &(1u64 << 40).to_string(),
+    );
+    assert!(ok, "the run should fit.\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        err.contains("mem: need at least"),
+        "no memory floor on stderr:\n{err}"
+    );
+    assert!(
+        err.contains("GB available") || err.contains("available memory unknown"),
+        "the line must end with what the machine has:\n{err}"
     );
 }
