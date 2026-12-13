@@ -90,12 +90,16 @@ fn run_case(
             margin: None,
         };
     }
-    let mut kv = Kv::half(
+    let mut kv = Kv::build(
+        &llm_core::config::get(),
         cfg.n_layer,
         ctx,
         cfg.n_head_kv * cfg.head_dim,
         cfg.n_head_kv * cfg.head_dim,
+        cfg.head_dim,
     );
+    static LAYOUT: std::sync::Once = std::sync::Once::new();
+    LAYOUT.call_once(|| eprintln!("kv: layout={}", if kv.is_packed() { "k8v4" } else { "f16" }));
     let batch = llm_core::config::get().prefill_batch;
     // `LLM_RS_I8=1` sends the prompt through the batched integer pass instead.
     let i8w = if llm_core::config::get().i8_prefill {
