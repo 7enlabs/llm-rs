@@ -1052,12 +1052,28 @@ fn numeric_flags_reach_the_config() {
 
     // The banner echoes what the run is about to use, so it is the observable form of the parsed config.
     let (out, err, ok) = run(&[
-        g, "--layers", "1", "--epochs", "7", "--lr", "0.125", "--tokens", "1,2,3,4",
+        g,
+        "--layers",
+        "1",
+        "--epochs",
+        "7",
+        "--lr",
+        "0.125",
+        "--warmup",
+        "2",
+        "--lr-floor",
+        "0.0625",
+        "--tokens",
+        "1,2,3,4",
     ]);
     assert!(ok, "the run failed\n{out}{err}");
     assert!(
         out.contains("epochs=7"),
         "the run did not use --epochs 7:\n{out}"
+    );
+    assert!(
+        out.contains("warmup=2") && out.contains("floor=0.0625"),
+        "the run did not use --warmup 2 --lr-floor 0.0625:\n{out}"
     );
     assert!(
         out.contains("lr=0.125"),
