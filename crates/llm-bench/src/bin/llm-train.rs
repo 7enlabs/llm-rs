@@ -123,7 +123,7 @@ fn main() {
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens *** [--eval]");
+        die("usage: llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]");
     }
     let path = &argv[1];
 
