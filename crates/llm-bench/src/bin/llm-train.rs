@@ -13,7 +13,7 @@
 //! to assume.
 
 use llm_core::config;
-use llm_core::model::KvCache;
+use llm_core::model::Kv;
 use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
 use llm_core::train::{
@@ -858,9 +858,10 @@ fn run_eval(m: &llm_core::model::Model, tk: &Tokenizer) {
         if ids.is_empty() {
             continue;
         }
-        let mut kv = KvCache::new(
+        let mut kv = Kv::half(
             m.cfg.n_layer,
             ids.len() + n_predict + 8,
+            m.cfg.n_head_kv * m.cfg.head_dim,
             m.cfg.n_head_kv * m.cfg.head_dim,
         );
         let mut logits = match m.prefill(&ids, &mut kv, None, batch) {
@@ -875,7 +876,7 @@ fn run_eval(m: &llm_core::model::Model, tk: &Tokenizer) {
             }
             out.push(next);
             let pos = ids.len() + step;
-            if pos >= kv.ctx {
+            if pos >= kv.ctx() {
                 break;
             }
             logits = m.forward_pooled(next, pos, &mut kv, None);

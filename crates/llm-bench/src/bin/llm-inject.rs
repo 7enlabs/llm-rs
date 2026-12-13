@@ -8,7 +8,7 @@
 //!
 //! usage: llm-inject --model M --ids 1,2,3 [--vec FILE] [--proj FILE] [--at K]
 
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 
 const USAGE: &str = "llm-inject --model FILE --ids a,b,c [--vec FILE] [--proj FILE] [--at K]";
 
@@ -68,7 +68,12 @@ fn load_vectors(vec_path: &str, proj_path: Option<&str>, n_embd: usize) -> Vec<V
 
 fn run_text(model: &Model, ids: &[u32]) -> Vec<f32> {
     let cfg = &model.cfg;
-    let mut kv = KvCache::new(cfg.n_layer, ids.len() + 64, cfg.n_head_kv * cfg.head_dim);
+    let mut kv = Kv::half(
+        cfg.n_layer,
+        ids.len() + 64,
+        cfg.n_head_kv * cfg.head_dim,
+        cfg.n_head_kv * cfg.head_dim,
+    );
     let mut logits = Vec::new();
     for (pos, id) in ids.iter().enumerate() {
         logits = model.forward(*id, pos, &mut kv);
@@ -78,9 +83,10 @@ fn run_text(model: &Model, ids: &[u32]) -> Vec<f32> {
 
 fn run_injected(model: &Model, ids: &[u32], at: usize, vectors: &[Vec<f32>]) -> Vec<f32> {
     let cfg = &model.cfg;
-    let mut kv = KvCache::new(
+    let mut kv = Kv::half(
         cfg.n_layer,
         ids.len() + vectors.len() + 64,
+        cfg.n_head_kv * cfg.head_dim,
         cfg.n_head_kv * cfg.head_dim,
     );
     let mut logits = Vec::new();

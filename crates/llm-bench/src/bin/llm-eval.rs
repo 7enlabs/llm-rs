@@ -6,7 +6,7 @@
 //! to have a number that moves when the weights change and does not move when the box is busy, so it
 //! can be compared between two builds and between two quantisations.
 
-use llm_core::model::{KvCache, Model};
+use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
 use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
@@ -90,7 +90,12 @@ fn run_case(
             margin: None,
         };
     }
-    let mut kv = KvCache::new(cfg.n_layer, ctx, cfg.n_head_kv * cfg.head_dim);
+    let mut kv = Kv::half(
+        cfg.n_layer,
+        ctx,
+        cfg.n_head_kv * cfg.head_dim,
+        cfg.n_head_kv * cfg.head_dim,
+    );
     let batch = llm_core::config::get().prefill_batch;
     // `LLM_RS_I8=1` sends the prompt through the batched integer pass instead.
     let i8w = if llm_core::config::get().i8_prefill {
@@ -98,10 +103,7 @@ fn run_case(
     } else {
         None
     };
-    let ran = match &i8w {
-        Some(w) => model.prefill_i8(w, &ids, &mut kv, batch.max(1)),
-        None => model.prefill(&ids, &mut kv, pool, batch),
-    };
+    let ran = model.prefill_best(i8w.as_ref(), &ids, &mut kv, pool, batch);
     let mut logits = match ran {
         Ok(v) => v,
         Err(e) => {

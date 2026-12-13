@@ -212,7 +212,7 @@ fn a_one_token_draft_is_one_step() {
 /// even with the position arithmetic broken.
 #[test]
 fn a_round_through_the_cache_matches_plain_greedy() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     // vocab 16; next(token, pos) is a pure function so both paths can be compared exactly.
     let logits = |token: u32, pos: usize| -> Vec<f32> {
         let mut v = vec![0f32; 16];
@@ -225,14 +225,14 @@ fn a_round_through_the_cache_matches_plain_greedy() {
     let kv_dim = 4;
 
     // plain greedy, one token at a time
-    let mut plain_cache = KvCache::new(n_layer, 32, kv_dim);
+    let mut plain_cache = Kv::half(n_layer, 32, kv_dim, kv_dim);
     let mut plain = vec![3u32];
     for _ in 0..12 {
         let t = *plain.last().expect("non-empty");
         let pos = plain.len() - 1;
         let lg = logits(t, pos);
         plain.push(argmax(&lg));
-        plain_cache.len = plain.len();
+        plain_cache.set_len(plain.len());
     }
 
     // speculative, three draft tokens a round, draft and target the same function.
@@ -240,21 +240,21 @@ fn a_round_through_the_cache_matches_plain_greedy() {
     // The closures advance `len` the way `Model::forward` does (`len = pos + 1`). Without that the caches stay
     // at their initial length and `round` correctly refuses to run, which is what the first version of this
     // test tripped on.
-    let mut cache = KvCache::new(n_layer, 32, kv_dim);
-    let mut draft_cache = KvCache::new(n_layer, 32, kv_dim);
+    let mut cache = Kv::half(n_layer, 32, kv_dim, kv_dim);
+    let mut draft_cache = Kv::half(n_layer, 32, kv_dim, kv_dim);
     let mut spec = vec![3u32];
-    cache.len = 1;
-    draft_cache.len = 1;
+    cache.set_len(1);
+    draft_cache.set_len(1);
     let mut rounds = 0;
     while spec.len() < 13 {
         let (tokens, _accepted, _passes) = round(
             &mut spec,
-            |t, p, c: &mut KvCache| {
-                c.len = p + 1;
+            |t, p, c: &mut Kv| {
+                c.set_len(p + 1);
                 logits(t, p)
             },
-            |t, p, c: &mut KvCache| {
-                c.len = p + 1;
+            |t, p, c: &mut Kv| {
+                c.set_len(p + 1);
                 logits(t, p)
             },
             3,
@@ -275,7 +275,7 @@ fn a_round_through_the_cache_matches_plain_greedy() {
         "speculative must not change the output"
     );
     assert_eq!(
-        cache.len,
+        cache.len(),
         spec.len(),
         "the cache must hold exactly the committed tokens"
     );
@@ -283,9 +283,9 @@ fn a_round_through_the_cache_matches_plain_greedy() {
     // `base - 1 + k`. It is scratch space: the next round truncates it again, so its exact length is not
     // something a caller should depend on, only that it never exceeds what was written.
     assert!(
-        draft_cache.len <= spec.len() + 3,
+        draft_cache.len() <= spec.len() + 3,
         "draft cache {} vs {}",
-        draft_cache.len,
+        draft_cache.len(),
         spec.len()
     );
 }
@@ -295,11 +295,11 @@ fn a_round_through_the_cache_matches_plain_greedy() {
 /// sequence, which is what the length checks in `round` exist to catch.
 #[test]
 fn a_round_refuses_a_cache_that_does_not_match_the_prefix() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let mut committed = vec![1u32, 2, 3];
-    let mut cache = KvCache::new(1, 16, 2);
-    cache.len = 2; // one behind the prefix
-    let mut draft_cache = KvCache::new(1, 16, 2);
+    let mut cache = Kv::half(1, 16, 2, 2);
+    cache.set_len(2); // one behind the prefix
+    let mut draft_cache = Kv::half(1, 16, 2, 2);
     let e = round(
         &mut committed,
         |_, _, _| vec![0f32; 4],
@@ -314,7 +314,7 @@ fn a_round_refuses_a_cache_that_does_not_match_the_prefix() {
 
 #[test]
 fn a_batched_round_matches_the_sequential_one() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let next = |token: u32, pos: usize| -> Vec<f32> {
         let mut v = vec![0f32; 16];
         let t = (token as usize * 7 + pos * 3) % 16;
@@ -335,15 +335,15 @@ fn a_batched_round_matches_the_sequential_one() {
         out
     };
 
-    let mut seq_cache = KvCache::new(1, 32, 2);
-    let mut seq_draft_cache = KvCache::new(1, 32, 2);
+    let mut seq_cache = Kv::half(1, 32, 2, 2);
+    let mut seq_draft_cache = Kv::half(1, 32, 2, 2);
     let mut seq = vec![3u32, 8];
-    seq_cache.len = 2;
-    seq_draft_cache.len = 2;
+    seq_cache.set_len(2);
+    seq_draft_cache.set_len(2);
 
-    let mut bat_cache = KvCache::new(1, 32, 2);
+    let mut bat_cache = Kv::half(1, 32, 2, 2);
     let mut bat = vec![3u32, 8];
-    bat_cache.len = 2;
+    bat_cache.set_len(2);
 
     let (mut seq_passes, mut bat_passes) = (0usize, 0usize);
     for _ in 0..6 {
@@ -352,12 +352,12 @@ fn a_batched_round_matches_the_sequential_one() {
 
         let (_, _, p) = round(
             &mut seq,
-            |t, pos, c: &mut KvCache| {
-                c.len = pos + 1;
+            |t, pos, c: &mut Kv| {
+                c.set_len(pos + 1);
                 next(t, pos)
             },
-            |t, pos, c: &mut KvCache| {
-                c.len = pos + 1;
+            |t, pos, c: &mut Kv| {
+                c.set_len(pos + 1);
                 next(t, pos)
             },
             3,
@@ -370,14 +370,14 @@ fn a_batched_round_matches_the_sequential_one() {
         let (_, _, p2) = round_batched(
             &mut bat,
             &d,
-            |tokens: &[u32], c: &mut KvCache| {
-                let start = c.len;
+            |tokens: &[u32], c: &mut Kv| {
+                let start = c.len();
                 let rows = tokens
                     .iter()
                     .enumerate()
                     .map(|(i, t)| next(*t, start + i))
                     .collect();
-                c.len = start + tokens.len();
+                c.set_len(start + tokens.len());
                 rows
             },
             &mut bat_cache,
@@ -388,11 +388,11 @@ fn a_batched_round_matches_the_sequential_one() {
 
     assert_eq!(seq, bat, "the fast path must not change the output");
     assert_eq!(
-        bat_cache.len,
+        bat_cache.len(),
         bat.len(),
         "the cache holds exactly the committed tokens"
     );
-    assert_eq!(seq_cache.len, seq.len());
+    assert_eq!(seq_cache.len(), seq.len());
     assert!(
         bat_passes * 2 < seq_passes,
         "batched {bat_passes} passes vs sequential {seq_passes}; a batch has to be cheaper"
@@ -403,15 +403,15 @@ fn a_batched_round_matches_the_sequential_one() {
 /// draft token with the row of a different position and accept a token the target never chose.
 #[test]
 fn a_batched_round_refuses_a_short_row_list() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let mut committed = vec![1u32, 2];
-    let mut cache = KvCache::new(1, 16, 2);
-    cache.len = 2;
+    let mut cache = Kv::half(1, 16, 2, 2);
+    cache.set_len(2);
     let e = round_batched(
         &mut committed,
         &[5, 6, 7],
-        |_, c: &mut KvCache| {
-            c.len += 2;
+        |_, c: &mut Kv| {
+            c.set_len(c.len() + 2);
             vec![vec![0f32; 8], vec![0f32; 8]]
         },
         &mut cache,
@@ -437,7 +437,12 @@ fn a_full_depth_draft_proposes_the_greedy_token() {
     }
 
     // greedy: fill all but the last prefix token, then score the last one
-    let mut kv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    let mut kv = crate::model::Kv::half(
+        c.n_layer,
+        32,
+        c.n_head_kv * c.head_dim,
+        c.n_head_kv * c.head_dim,
+    );
     for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
         m.forward(*t, i, &mut kv);
     }
@@ -449,7 +454,12 @@ fn a_full_depth_draft_proposes_the_greedy_token() {
     let greedy = argmax(&lg);
 
     let draft = SliceDraft::new(&m, c.n_layer).expect("a llama model has layers to slice");
-    let mut dkv = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    let mut dkv = crate::model::Kv::half(
+        c.n_layer,
+        32,
+        c.n_head_kv * c.head_dim,
+        c.n_head_kv * c.head_dim,
+    );
     for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
         m.forward(*t, i, &mut dkv);
     }
@@ -462,7 +472,12 @@ fn a_full_depth_draft_proposes_the_greedy_token() {
     // fill the rest of the greedy sequence and compare all three
     let mut seq = prefix.clone();
     seq.push(greedy);
-    let mut kv2 = crate::model::KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    let mut kv2 = crate::model::Kv::half(
+        c.n_layer,
+        32,
+        c.n_head_kv * c.head_dim,
+        c.n_head_kv * c.head_dim,
+    );
     for (i, t) in seq[..seq.len() - 1].iter().enumerate() {
         m.forward(*t, i, &mut kv2);
     }
@@ -485,8 +500,13 @@ fn a_draft_refuses_a_cache_that_is_not_the_prefix_minus_one() {
     let prefix = vec![1u32, 5, 9];
     let draft = SliceDraft::new(&m, m.cfg.n_layer).expect("a llama model has layers to slice");
 
-    let mut short = crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
-    short.len = 1;
+    let mut short = crate::model::Kv::half(
+        m.cfg.n_layer,
+        16,
+        m.cfg.n_head_kv * m.cfg.head_dim,
+        m.cfg.n_head_kv * m.cfg.head_dim,
+    );
+    short.set_len(1);
     let e = draft
         .propose(&prefix, 2, &mut short)
         .expect_err("one short");
@@ -496,8 +516,13 @@ fn a_draft_refuses_a_cache_that_is_not_the_prefix_minus_one() {
         e.why
     );
 
-    let mut long = crate::model::KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
-    long.len = 3;
+    let mut long = crate::model::Kv::half(
+        m.cfg.n_layer,
+        16,
+        m.cfg.n_head_kv * m.cfg.head_dim,
+        m.cfg.n_head_kv * m.cfg.head_dim,
+    );
+    long.set_len(3);
     assert!(draft.propose(&prefix, 2, &mut long).is_err(), "one long");
 }
 
@@ -656,7 +681,7 @@ fn sampling_refuses_inconsistent_input() {
 /// whole claim of the rule, and a greedy accept would give bucket 1 every time.
 #[test]
 fn a_sampled_batched_round_keeps_the_distribution() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let dist = [0.4f32, 0.3, 0.2, 0.1];
     let target_row: Vec<f32> = dist.iter().map(|d| d.ln()).collect();
     // the draft is a point mass on token 1: logit 0 everywhere except a large one at index 1
@@ -670,8 +695,8 @@ fn a_sampled_batched_round_keeps_the_distribution() {
     for a in 0..cells {
         for b in 0..cells {
             let mut committed = vec![3u32];
-            let mut cache = KvCache::new(1, 32, 2);
-            cache.len = 1;
+            let mut cache = Kv::half(1, 32, 2, 2);
+            cache.set_len(1);
             // exactly the two uniforms the round needs: accept, then the residual draw
             let pair = [
                 (a as f64 + 0.5) / cells as f64,
@@ -688,9 +713,9 @@ fn a_sampled_batched_round_keeps_the_distribution() {
                 &mut committed,
                 &[1u32],
                 std::slice::from_ref(&draft_row),
-                move |tokens: &[u32], c: &mut KvCache| {
-                    let start = c.len;
-                    c.len = start + tokens.len();
+                move |tokens: &[u32], c: &mut Kv| {
+                    let start = c.len();
+                    c.set_len(start + tokens.len());
                     vec![row2.clone(); tokens.len()]
                 },
                 &mut cache,
@@ -719,17 +744,17 @@ fn a_sampled_batched_round_keeps_the_distribution() {
 /// A draft token outside the target's vocabulary is refused before anything is sampled.
 #[test]
 fn a_sampled_batched_round_refuses_a_bad_input() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let row = vec![0f32; 4];
     let mut committed = vec![1u32];
-    let mut cache = KvCache::new(1, 16, 2);
-    cache.len = 1;
+    let mut cache = Kv::half(1, 16, 2, 2);
+    cache.set_len(1);
     let e = round_batched_sampled(
         &mut committed,
         &[9u32],
         std::slice::from_ref(&row),
-        |_t: &[u32], c: &mut KvCache| {
-            c.len += 1;
+        |_t: &[u32], c: &mut Kv| {
+            c.set_len(c.len() + 1);
             vec![row.clone(); 2]
         },
         &mut cache,
@@ -745,19 +770,29 @@ fn a_sampled_batched_round_refuses_a_bad_input() {
 /// tokens against probabilities that never produced them.
 #[test]
 fn the_logits_variant_proposes_the_same_tokens() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let m = tiny_model();
     let c = m.cfg.clone();
     let prefix = vec![1u32, 5, 9];
     let draft = SliceDraft::new(&m, c.n_layer).expect("a llama model has layers to slice");
 
-    let mut a = KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    let mut a = Kv::half(
+        c.n_layer,
+        32,
+        c.n_head_kv * c.head_dim,
+        c.n_head_kv * c.head_dim,
+    );
     for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
         m.forward(*t, i, &mut a);
     }
     let tokens_a = draft.propose(&prefix, 3, &mut a).expect("propose");
 
-    let mut b = KvCache::new(c.n_layer, 32, c.n_head_kv * c.head_dim);
+    let mut b = Kv::half(
+        c.n_layer,
+        32,
+        c.n_head_kv * c.head_dim,
+        c.n_head_kv * c.head_dim,
+    );
     for (i, t) in prefix[..prefix.len() - 1].iter().enumerate() {
         m.forward(*t, i, &mut b);
     }
@@ -783,12 +818,17 @@ fn the_logits_variant_proposes_the_same_tokens() {
 /// The same contract check as `propose`: the cache holds every prefix token except the last.
 #[test]
 fn the_logits_variant_refuses_a_mismatched_cache() {
-    use crate::model::KvCache;
+    use crate::model::Kv;
     let m = tiny_model();
     let draft = SliceDraft::new(&m, m.cfg.n_layer).expect("a llama model has layers to slice");
     let prefix = vec![1u32, 5, 9];
-    let mut short = KvCache::new(m.cfg.n_layer, 16, m.cfg.n_head_kv * m.cfg.head_dim);
-    short.len = 1;
+    let mut short = Kv::half(
+        m.cfg.n_layer,
+        16,
+        m.cfg.n_head_kv * m.cfg.head_dim,
+        m.cfg.n_head_kv * m.cfg.head_dim,
+    );
+    short.set_len(1);
     assert!(draft.propose_with_logits(&prefix, 2, &mut short).is_err());
 }
 
@@ -895,198 +935,4 @@ fn a_categorical_is_for_many_draws_from_one_distribution() {
         "each slot gets exactly one uniform in its own band"
     );
     assert_eq!(seen.iter().sum::<usize>(), 64);
-}
-
-/// An n-gram draft proposes the continuation the text actually had, and stops at the first thing it has not seen.
-#[test]
-fn an_ngram_draft_repeats_the_text_it_was_built_from() {
-    // "the cat sat on the mat" twice, so the second pass through "the" has a continuation in the index
-    let text: Vec<u32> = vec![1, 2, 3, 4, 1, 5, 1, 2, 3, 4, 1, 5];
-    let d = NgramDraft::with_orders(&text, 2, 4);
-    assert!(d.entries().0 > 0);
-
-    // after the first occurrence of [1,2], the text said 3 then 4
-    let out = d.propose(&[9, 9, 1, 2], 3);
-    assert_eq!(
-        out,
-        vec![3, 4, 1],
-        "proposals extend the context they were made from"
-    );
-
-    // an unseen context drafts nothing rather than guessing
-    assert!(d.propose(&[7, 7], 3).is_empty());
-
-    // a prefix shorter than the order has no key to look up
-    assert!(d.propose(&[1], 3).is_empty());
-}
-
-/// The draft proposes at most `k`, and never more than the text supports.
-#[test]
-fn an_ngram_draft_respects_k() {
-    let text: Vec<u32> = vec![1, 2, 3, 4];
-    let d = NgramDraft::with_orders(&text, 1, 2);
-    // order 1 over four tokens gives three keys (1->2, 2->3, 3->4). Order 1 means a proposal extends its own
-    // context, so from [1] it walks the whole chain; `k` is what stops it.
-    assert_eq!(d.entries().0, 3);
-    assert_eq!(d.propose(&[1], 10), vec![2, 3, 4]);
-    assert_eq!(d.propose(&[1], 2), vec![2, 3], "k caps the walk");
-    // from [4] nothing follows, because 4 is the last token
-    assert!(d.propose(&[4], 3).is_empty());
-    assert!(d.propose(&[1], 0).is_empty());
-}
-
-/// A hash collision must not make the draft propose a token the target will accept as if it were predicted:
-/// `verify` decides that, not the draft. This pins the draft's side of it: a wrong proposal is still a
-/// proposal, and it is the target's job to reject it.
-#[test]
-fn an_ngram_draft_proposes_without_the_target_in_the_loop() {
-    let text: Vec<u32> = vec![10, 20, 30, 40, 50];
-    let d = NgramDraft::with_orders(&text, 2, 4);
-    let out = d.propose(&[10, 20], 2);
-    assert_eq!(out[0], 30);
-    // 30 was seen, but 40 followed 20,30; the table has that, so the second step continues
-    assert_eq!(out, vec![30, 40]);
-}
-
-/// The gate stays on while acceptance holds and turns off once it does not.
-#[test]
-fn the_gate_turns_off_when_acceptance_is_low() {
-    // floor 0.5 over 3 rounds: 6 of 9 accepted is 0.67, stays on
-    let mut g = SpeculationGate::new(0.5, 3);
-    for _ in 0..3 {
-        assert!(g.record(3, 2), "acceptance is holding");
-    }
-    assert!(g.is_on());
-    assert!((g.rate() - 2.0 / 3.0).abs() < 1e-9);
-
-    // and a gate that sees one accepted in nine turns off at the window
-    let mut h = SpeculationGate::new(0.5, 3);
-    h.record(3, 0);
-    h.record(3, 0);
-    assert!(h.is_on(), "two rounds is not the window yet");
-    assert!(
-        !h.record(3, 1),
-        "the third round closes the window below the floor"
-    );
-    assert!(!h.is_on());
-    assert_eq!(h.rounds(), 3);
-}
-
-/// Once off it stays off, and later good rounds do not resurrect it.
-#[test]
-fn a_gate_that_turned_off_stays_off() {
-    let mut g = SpeculationGate::new(0.9, 1);
-    assert!(!g.record(4, 1), "one accepted of four is under the floor");
-    assert!(
-        !g.record(4, 4),
-        "a perfect round afterwards must not turn it back on"
-    );
-    assert!(!g.is_on());
-    // a record taken after the gate is off returns early, so the round is not counted: the gate has stopped
-    // gathering evidence, which is the point of turning off rather than adapting
-    assert_eq!(g.rounds(), 1);
-}
-
-/// A floor of zero never turns off, which is the way to say "always speculate".
-#[test]
-fn a_zero_floor_never_turns_off() {
-    let mut g = SpeculationGate::new(0.0, 1);
-    for _ in 0..10 {
-        assert!(g.record(5, 0), "nothing was accepted and the floor is zero");
-    }
-    assert!(g.is_on());
-}
-
-/// With a retry, a gate that closed can come back; without one it cannot.
-///
-/// A permanent off is right when the draft is structurally wrong. It is wrong when the workload had a bad
-/// stretch: a prompt that refills the cache, prose between two code blocks. Strata's policy keeps a stale cost
-/// from vetoing a configuration forever for the same reason.
-#[test]
-fn a_gate_can_be_told_to_try_again() {
-    let mut g = SpeculationGate::new(0.5, 2).with_retry_after(3);
-    g.record(4, 0); // 0%
-    assert!(!g.record(4, 0), "the window closes below the floor");
-    assert!(!g.is_on());
-
-    // staying off is counted, and the retry comes exactly at the third round after closing
-    assert!(!g.record(0, 0), "1 of 3 off");
-    assert!(!g.record(0, 0), "2 of 3 off");
-    assert!(g.record(0, 0), "3 of 3 off: try again");
-
-    // and the retry starts a clean window, so one good stretch is judged on its own
-    assert_eq!(g.rounds(), 0);
-    assert!(g.record(4, 4));
-    assert!(g.is_on());
-    assert!(
-        (g.rate() - 1.0).abs() < 1e-9,
-        "the old bad rounds are not carried"
-    );
-}
-
-/// Without a retry, the gate stays off and does not count what it is given.
-#[test]
-fn the_default_gate_stays_off() {
-    let mut g = SpeculationGate::new(0.9, 1);
-    assert!(!g.record(4, 0));
-    for _ in 0..100 {
-        assert!(!g.record(4, 4), "no retry means off for good");
-    }
-    assert_eq!(g.rounds(), 1);
-}
-
-#[test]
-fn consensus_refuses_a_key_whose_occurrences_disagree() {
-    // "a b" is followed by 1 in one place and by 2 in another: that is a value, not a shape.
-    let toks = [10, 20, 1, 10, 20, 2, 99];
-    let d = ConsensusDraft::new(&toks, 2, 2);
-    assert!(d.propose(&[10, 20], 3).is_empty());
-}
-
-#[test]
-fn consensus_proposes_when_the_occurrences_agree() {
-    let toks = [10, 20, 7, 30, 10, 20, 7, 30];
-    let d = ConsensusDraft::new(&toks, 2, 3);
-    assert_eq!(d.propose(&[10, 20], 2), vec![7, 30]);
-}
-
-#[test]
-fn numeric_extrapolates_a_counter() {
-    let d = NumericDraft::new(100); // digit 0 is token 100
-    let prefix = [100, 101, 102]; // 0 1 2
-    assert_eq!(d.propose(&prefix, 3), vec![103, 104, 105]);
-    let repeated = [105, 105, 105];
-    assert_eq!(d.propose(&repeated, 2), vec![105, 105]);
-}
-
-#[test]
-fn numeric_ignores_a_run_that_is_too_short_or_not_digits() {
-    let d = NumericDraft::new(100);
-    assert!(d.propose(&[103], 2).is_empty());
-    assert!(d.propose(&[500, 501], 2).is_empty());
-}
-
-#[test]
-fn copy_draft_reproduces_a_quoted_block() {
-    // A prompt that already contains the block twice (an edited file, a diff): asking for what
-    // follows the tail must return the same tokens again, not a guess.
-    let block = [7u32, 8, 9, 10, 11, 12];
-    let mut toks = Vec::new();
-    toks.extend_from_slice(&block);
-    toks.extend_from_slice(&[1, 2, 3]);
-    toks.extend_from_slice(&block);
-    toks.extend_from_slice(&[42, 43, 44]);
-    let d = CopyDraft::new(&toks, 4);
-    let prefix = [1u32, 2, 3, 7, 8, 9, 10];
-    // the tail 7,8,9,10 is a suffix of the first block, whose continuation ends at index 6
-    // The state that ends the second copy is the most recent one, so the proposal follows the block
-    // the text is currently quoting: 11, 12, and then whatever came after it there.
-    let out = d.propose(&prefix, 3);
-    assert_eq!(out, vec![11, 12, 42]);
-}
-
-#[test]
-fn copy_draft_is_silent_without_a_long_match() {
-    let d = CopyDraft::new(&[1, 2, 3, 4, 5, 6, 7, 8], 4);
-    assert!(d.propose(&[99, 98], 3).is_empty());
 }

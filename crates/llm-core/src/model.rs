@@ -1045,15 +1045,9 @@ fn attn_one(
     group: usize,
     hd: usize,
     inv: f32,
-    ctx: usize,
-    kv_dim: usize,
-    // v_dim is the stride of one value head. Separate from kv_dim because a gguf may give V its own width; the K
-    // reads and the V reads below use their own stride and must not share one.
-    v_dim: usize,
     li: usize,
     pos: usize,
-    kcache: &[u16],
-    vcache: &[u16],
+    kv: &Kv,
     q: &[f32],
     scores: &mut [f32],
     out: &mut [f32],
@@ -1061,39 +1055,13 @@ fn attn_one(
     for hh in 0..n_head {
         let kvh = hh / group;
         let qh = &q[hh * hd..(hh + 1) * hd];
-        let layer_base = li * ctx * kv_dim + kvh * hd;
-        let mut t = 0;
-        while t + 8 <= pos + 1 {
-            let s = dot8_f16(qh, &kcache[layer_base..], kv_dim, t, hd);
-            scores[t..t + 8].copy_from_slice(&s);
-            t += 8;
-        }
-        while t <= pos {
-            let kb = layer_base + t * kv_dim;
-            scores[t] = dot_f16(qh, &kcache[kb..kb + hd]);
-            t += 1;
-        }
+        kv.scores(li, kvh, hd, Span::upto(pos), qh, &mut scores[..pos + 1]);
         for v in scores[..pos + 1].iter_mut() {
             *v *= inv;
         }
         softmax_inplace(&mut scores[..pos + 1]);
-        let out = &mut out[hh * hd..(hh + 1) * hd];
-        // the value half is indexed by its own stride and its own layer base
-        let v_base = li * ctx * v_dim + kvh * hd;
-        let mut t = 0;
-        while t + 8 <= pos + 1 {
-            let mut w = [0f32; 8];
-            for (k, wt) in w.iter_mut().enumerate() {
-                *wt = scores[t + k];
-            }
-            axpy8_f16(out, w, &vcache[v_base..], v_dim, t, hd);
-            t += 8;
-        }
-        while t <= pos {
-            let vb = v_base + t * v_dim;
-            axpy_f16(out, scores[t], &vcache[vb..vb + hd]);
-            t += 1;
-        }
+        let dst = &mut out[hh * hd..(hh + 1) * hd];
+        kv.accumulate(li, kvh, hd, 0, pos, &scores[..pos + 1], dst);
     }
 }
 
@@ -1813,6 +1781,251 @@ impl KvCache {
             v_dim,
         }
     }
+
+    pub fn ctx(&self) -> usize {
+        self.ctx
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.kv_dim
+    }
+
+    pub fn v_dim(&self) -> usize {
+        self.v_dim
+    }
+}
+
+/// The cached positions one attention pass reads: `from..=to`. A sliding-window model starts at
+/// `from > 0`, everything else at 0.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub from: usize,
+    pub to: usize,
+}
+
+impl Span {
+    pub fn upto(to: usize) -> Span {
+        Span { from: 0, to }
+    }
+}
+
+/// Where the attention keys and values live.
+///
+/// Two layouts behind one name, so attention asks for scores and for a weighted sum instead of
+/// indexing the buffers. [`KvCache`] stores every key and value as f16; [`crate::kv4::KvCache4`]
+/// stores keys as INT8 and values as Q4_0 after a rotation, 204 bytes per head per position against
+/// 512 for f16. It buys memory, not speed: the module docs of `kv4` measure a packed scoring dot at
+/// 6.1 ns against 5.8 ns for a single-head f16 dot, and an unpacked value row at about 2.4x the f16
+/// cost. `LLM_RS_KV` picks one.
+pub enum Kv {
+    Half(KvCache),
+    Packed(crate::kv4::KvCache4),
+}
+
+impl Kv {
+    pub fn half(layers: usize, ctx: usize, kv_dim: usize, v_dim: usize) -> Kv {
+        Kv::Half(KvCache::with_widths(layers, ctx, kv_dim, v_dim))
+    }
+
+    /// Fails when the widths cannot carry the packing; the caller falls back to [`Kv::Half`] and
+    /// says so, because a cache that silently changes layout is worse than one that does not exist.
+    pub fn packed(
+        layers: usize,
+        ctx: usize,
+        kv_dim: usize,
+        v_dim: usize,
+        head_dim: usize,
+    ) -> Result<Kv, String> {
+        Ok(Kv::Packed(crate::kv4::KvCache4::new(
+            layers, ctx, kv_dim, v_dim, head_dim,
+        )?))
+    }
+
+    /// The cache the config asks for. `LLM_RS_KV=k8v4` builds the packed one; if the widths cannot
+    /// carry the packing the reason goes to stderr and f16 runs, because a cache that silently
+    /// changes layout is worse than a cache that says no.
+    pub fn build(
+        cfg: &crate::config::Config,
+        layers: usize,
+        ctx: usize,
+        kv_dim: usize,
+        v_dim: usize,
+        head_dim: usize,
+    ) -> Kv {
+        if cfg.kv_packed {
+            match Kv::packed(layers, ctx, kv_dim, v_dim, head_dim) {
+                Ok(k) => return k,
+                Err(why) => eprintln!("kv: LLM_RS_KV=k8v4 not used: {why}"),
+            }
+        }
+        Kv::half(layers, ctx, kv_dim, v_dim)
+    }
+
+    /// The f16 cache, for the two callers that serialize it. `None` for the packed layout, which has
+    /// no on-disk form yet.
+    pub fn as_half(&self) -> Option<&KvCache> {
+        match self {
+            Kv::Half(c) => Some(c),
+            Kv::Packed(_) => None,
+        }
+    }
+
+    pub fn is_packed(&self) -> bool {
+        matches!(self, Kv::Packed(_))
+    }
+
+    /// Bytes the cache holds for the positions it has seen. Takes the layer count because the f16
+    /// layout is sized by it and the cache does not carry it.
+    pub fn bytes_used(&self, layers: usize) -> usize {
+        match self {
+            Kv::Half(c) => c.len * layers * (c.kv_dim + c.v_dim) * 2,
+            Kv::Packed(c) => c.bytes_used(),
+        }
+    }
+
+    pub fn ctx(&self) -> usize {
+        match self {
+            Kv::Half(c) => c.ctx,
+            Kv::Packed(c) => c.ctx,
+        }
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        match self {
+            Kv::Half(c) => c.kv_dim,
+            Kv::Packed(c) => c.kv_dim,
+        }
+    }
+
+    pub fn v_dim(&self) -> usize {
+        match self {
+            Kv::Half(c) => c.v_dim,
+            Kv::Packed(c) => c.v_dim,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Kv::Half(c) => c.len,
+            Kv::Packed(c) => c.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Set once the last layer of one position is stored; the cache does not know how many layers
+    /// the model has, so the caller says when a position is complete.
+    pub fn set_len(&mut self, len: usize) {
+        match self {
+            Kv::Half(c) => c.len = len,
+            Kv::Packed(c) => c.len = len,
+        }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        match self {
+            Kv::Half(c) => c.truncate(len),
+            Kv::Packed(c) => c.len = len.min(c.len),
+        }
+    }
+
+    pub fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
+        match self {
+            Kv::Half(c) => {
+                let base = layer * c.ctx * c.kv_dim + pos * c.kv_dim;
+                let vbase = layer * c.ctx * c.v_dim + pos * c.v_dim;
+                store_f16(&mut c.k[base..base + c.kv_dim], k);
+                store_f16(&mut c.v[vbase..vbase + c.v_dim], v);
+            }
+            Kv::Packed(c) => {
+                c.store(layer, pos, k, v)
+                    .expect("widths were checked when the cache was built");
+            }
+        }
+    }
+
+    /// Attention scores of one query head against the cached positions the span names, written to
+    /// `out[span.from..=span.to]`. A model with a sliding window masks the rest itself.
+    pub fn scores(
+        &self,
+        layer: usize,
+        kvh: usize,
+        hd: usize,
+        span: Span,
+        q: &[f32],
+        out: &mut [f32],
+    ) {
+        let (from, pos) = (span.from, span.to);
+        match self {
+            Kv::Half(c) => {
+                let layer_base = layer * c.ctx * c.kv_dim + kvh * hd;
+                let mut t = from;
+                while t + 8 <= pos + 1 {
+                    let s = dot8_f16(q, &c.k[layer_base..], c.kv_dim, t, hd);
+                    out[t..t + 8].copy_from_slice(&s);
+                    t += 8;
+                }
+                while t <= pos {
+                    let kb = layer_base + t * c.kv_dim;
+                    out[t] = dot_f16(q, &c.k[kb..kb + hd]);
+                    t += 1;
+                }
+            }
+            Kv::Packed(c) => {
+                let groups = hd / crate::kv4::Q8_GROUP;
+                let mut codes = vec![0i8; hd];
+                let mut scales = vec![0f32; groups];
+                crate::kv4::quantize_query(q, &mut codes, &mut scales);
+                c.scores(
+                    layer,
+                    kvh,
+                    hd,
+                    from,
+                    pos,
+                    crate::kv4::Q8Query {
+                        codes: &codes,
+                        scales: &scales,
+                    },
+                    out,
+                );
+            }
+        }
+    }
+
+    /// `out += w[t] * value[t]` across every cached position `from..=pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accumulate(
+        &self,
+        layer: usize,
+        kvh: usize,
+        hd: usize,
+        from: usize,
+        pos: usize,
+        w: &[f32],
+        out: &mut [f32],
+    ) {
+        match self {
+            Kv::Half(c) => {
+                let v_layer_base = layer * c.ctx * c.v_dim + kvh * hd;
+                let mut t = from;
+                while t + 8 <= pos + 1 {
+                    let mut eight = [0f32; 8];
+                    for (k, wt) in eight.iter_mut().enumerate() {
+                        *wt = w[t + k];
+                    }
+                    axpy8_f16(out, eight, &c.v[v_layer_base..], c.v_dim, t, hd);
+                    t += 8;
+                }
+                for (t, wt) in w.iter().enumerate().take(pos + 1).skip(t) {
+                    let vb = v_layer_base + t * c.v_dim;
+                    axpy_f16(out, *wt, &c.v[vb..vb + hd]);
+                }
+            }
+            Kv::Packed(c) => c.accumulate(layer, kvh, hd, from, pos, w, out),
+        }
+    }
 }
 
 /// One chunk's worth of state while it is in flight.
@@ -1840,11 +2053,10 @@ struct St {
 
 /// Everything the pipeline's caller side needs that is not per chunk.
 struct PCtx<'a> {
-    kv: &'a mut KvCache,
+    kv: &'a mut Kv,
     rope: &'a [Vec<(f32, f32)>],
     start: usize,
     hd: usize,
-    kv_dim: usize,
     q_dim: usize,
     group: usize,
     inv: f32,
@@ -2534,7 +2746,7 @@ impl Model {
     }
 
     /// One decode step: returns logits for the next token.
-    pub fn forward(&self, token: u32, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+    pub fn forward(&self, token: u32, pos: usize, kv: &mut Kv) -> Vec<f32> {
         self.forward_pooled(token, pos, kv, None)
     }
 
@@ -2547,7 +2759,7 @@ impl Model {
         &self,
         token: u32,
         pos: usize,
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
     ) -> (Vec<f32>, Vec<crate::expert_cache::ExpertId>) {
         if let Some(d) = &self.ds2 {
@@ -2563,7 +2775,7 @@ impl Model {
         &self,
         token: u32,
         pos: usize,
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
     ) -> Vec<f32> {
         if let Some(ga) = &self.gemma {
@@ -2577,7 +2789,7 @@ impl Model {
         }
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
+        let _kv_dim = c.n_head_kv * c.head_dim;
 
         #[inline]
         fn mm(m: &Mat, act: &ActQ8, pool: Option<&Pool>) -> Vec<f32> {
@@ -2616,7 +2828,7 @@ impl Model {
         // Reused across heads and layers: the per token path should not allocate.
         let mut head_buf = vec![0f32; c.head_dim];
         let mut attn = vec![0f32; q_dim];
-        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
+        let mut scores = vec![0f32; kv.ctx().min(pos + 1).max(1)];
 
         for (li, layer) in self.layers.iter().enumerate() {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
@@ -2668,13 +2880,9 @@ impl Model {
                 rope_style(head, pos, c.rope_base, c.rope_interleaved);
             }
 
-            // append to cache
-            let base = li * kv.ctx * kv_dim + pos * kv_dim;
-            let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
-            store_f16(&mut kv.k[base..base + kv_dim], &k);
-            store_f16(&mut kv.v[vbase..vbase + kv.v_dim], &v);
+            kv.store(li, pos, &k, &v);
             if li + 1 == self.layers.len() {
-                kv.len = pos + 1;
+                kv.set_len(pos + 1);
             }
 
             let group = c.n_head / c.n_head_kv;
@@ -2687,39 +2895,13 @@ impl Model {
                 let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
                 let inv = 1.0 / (c.head_dim as f32).sqrt();
                 let hd = c.head_dim;
-                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
-                let v_layer_base = li * kv.ctx * kv.v_dim + kvh * hd;
-                // Four positions at a time: the query stays in registers for the dots and the
-                // output vector stays in registers across the weighted adds.
-                let mut t = 0;
-                while t + 8 <= pos + 1 {
-                    let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
-                    scores[t..t + 8].copy_from_slice(&s);
-                    t += 8;
-                }
-                while t <= pos {
-                    let kb = layer_base + t * kv_dim;
-                    scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
-                    t += 1;
-                }
+                kv.scores(li, kvh, hd, Span::upto(pos), qh, &mut scores[..pos + 1]);
                 for v in scores[..pos + 1].iter_mut() {
                     *v *= inv;
                 }
                 softmax_inplace(&mut scores[..pos + 1]);
                 let out = &mut attn[hh * hd..(hh + 1) * hd];
-                let mut t = 0;
-                while t + 8 <= pos + 1 {
-                    let mut w = [0f32; 8];
-                    for (k, wt) in w.iter_mut().enumerate() {
-                        *wt = scores[t + k];
-                    }
-                    axpy8_f16(out, w, &kv.v[v_layer_base..], kv.v_dim, t, hd);
-                    t += 8;
-                }
-                for (t, wt) in scores.iter().enumerate().take(pos + 1).skip(t) {
-                    let vb = v_layer_base + t * kv.v_dim;
-                    axpy_f16(out, *wt, &kv.v[vb..vb + hd]);
-                }
+                kv.accumulate(li, kvh, hd, 0, pos, &scores[..pos + 1], out);
             }
 
             if phase::enabled() {
@@ -2794,13 +2976,7 @@ impl Model {
     /// The same early-stopped stack, starting from a caller-supplied embedding row instead of a
     /// token id. This is the seam an image path needs: everything below the embedding table is
     /// identical, so an injected vector travels exactly the path a real token would.
-    pub fn forward_layers(
-        &self,
-        token: u32,
-        pos: usize,
-        n_layer: usize,
-        kv: &mut KvCache,
-    ) -> Vec<f32> {
+    pub fn forward_layers(&self, token: u32, pos: usize, n_layer: usize, kv: &mut Kv) -> Vec<f32> {
         self.forward_layers_embedding(self.tok_embd.row(token as usize), pos, n_layer, kv)
     }
 
@@ -2814,7 +2990,7 @@ impl Model {
     /// Returns logits, like [`Model::forward`]. Feeding `embed(t)` here must reproduce
     /// `forward(t, ..)` bit for bit; a test asserts exactly that. The width check is explicit
     /// because a projector that does not match the text model must fail loudly, not truncate.
-    pub fn forward_embedding(&self, x: Vec<f32>, pos: usize, kv: &mut KvCache) -> Vec<f32> {
+    pub fn forward_embedding(&self, x: Vec<f32>, pos: usize, kv: &mut Kv) -> Vec<f32> {
         assert_eq!(
             x.len(),
             self.cfg.n_embd,
@@ -2830,12 +3006,12 @@ impl Model {
         mut x: Vec<f32>,
         pos: usize,
         n_layer: usize,
-        kv: &mut KvCache,
+        kv: &mut Kv,
     ) -> Vec<f32> {
         let c = &self.cfg;
         let n = n_layer.min(self.layers.len());
         let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
+        let _kv_dim = c.n_head_kv * c.head_dim;
         let inv = 1.0 / (c.head_dim as f32).sqrt();
         let group = c.n_head / c.n_head_kv;
 
@@ -2875,14 +3051,11 @@ impl Model {
                 rope_style(head, pos, c.rope_base, c.rope_interleaved);
             }
 
-            let base = li * kv.ctx * kv_dim + pos * kv_dim;
-            let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
-            store_f16(&mut kv.k[base..base + kv_dim], &k);
-            store_f16(&mut kv.v[vbase..vbase + kv.v_dim], &v);
+            kv.store(li, pos, &k, &v);
             // Only the last layer this slice runs advances the cache, and only to `pos + 1`, so the target's
             // next pass starts where this one stopped.
             if li + 1 == n {
-                kv.len = pos + 1;
+                kv.set_len(pos + 1);
             }
 
             attn.iter_mut().for_each(|v| *v = 0.0);
@@ -2893,18 +3066,13 @@ impl Model {
                 let kvh = hh / group;
                 let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
                 let hd = c.head_dim;
-                let layer_base = li * kv.ctx * kv_dim + kvh * hd;
-                let v_layer_base = li * kv.ctx * kv.v_dim + kvh * hd;
-                for (t, sc) in scores.iter_mut().enumerate().take(pos + 1) {
-                    let kb = layer_base + t * kv_dim;
-                    *sc = dot_f16(qh, &kv.k[kb..kb + hd]) * inv;
+                kv.scores(li, kvh, hd, Span::upto(pos), qh, &mut scores[..pos + 1]);
+                for sc in scores[..pos + 1].iter_mut() {
+                    *sc *= inv;
                 }
                 softmax_inplace(&mut scores[..pos + 1]);
                 let out = &mut attn[hh * hd..(hh + 1) * hd];
-                for (t, wt) in scores.iter().enumerate().take(pos + 1) {
-                    let vb = v_layer_base + t * kv.v_dim;
-                    axpy_f16(out, *wt, &kv.v[vb..vb + hd]);
-                }
+                kv.accumulate(li, kvh, hd, 0, pos, &scores[..pos + 1], out);
             }
 
             let attn_out = layer.wo.gemv(&quantize(&attn));
@@ -3108,7 +3276,7 @@ impl Model {
         q: &[f32],
         k: &[f32],
         v: &[f32],
-        kv: &mut KvCache,
+        kv: &mut Kv,
         attn: &mut [f32],
         scores: &mut Vec<f32>,
         pos: usize,
@@ -3116,13 +3284,10 @@ impl Model {
         window: Option<usize>,
     ) {
         let c = &self.cfg;
-        let kv_dim = c.n_head_kv * c.head_dim;
-        let base = li * kv.ctx * kv_dim + pos * kv_dim;
-        let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
-        store_f16(&mut kv.k[base..base + kv_dim], k);
-        store_f16(&mut kv.v[vbase..vbase + kv.v_dim], v);
+        let _kv_dim = c.n_head_kv * c.head_dim;
+        kv.store(li, pos, k, v);
         if li + 1 == self.layers.len() {
-            kv.len = pos + 1;
+            kv.set_len(pos + 1);
         }
         let group = c.n_head / c.n_head_kv;
         let first = match window {
@@ -3138,19 +3303,17 @@ impl Model {
         for hh in 0..c.n_head {
             let kvh = hh / group;
             let qh = &q[hh * hd..(hh + 1) * hd];
-            let layer_base = li * kv.ctx * kv_dim + kvh * hd;
-            let v_layer_base = li * kv.ctx * kv.v_dim + kvh * hd;
-            let mut t = first;
-            while t + 8 <= pos + 1 {
-                let s = dot8_f16(qh, &kv.k[layer_base..], kv_dim, t, hd);
-                scores[t..t + 8].copy_from_slice(&s);
-                t += 8;
-            }
-            while t <= pos {
-                let kb = layer_base + t * kv_dim;
-                scores[t] = dot_f16(qh, &kv.k[kb..kb + hd]);
-                t += 1;
-            }
+            kv.scores(
+                li,
+                kvh,
+                hd,
+                Span {
+                    from: first,
+                    to: pos,
+                },
+                qh,
+                &mut scores[..pos + 1],
+            );
             for v in scores[..pos + 1].iter_mut() {
                 *v *= inv;
                 if let Some(cap) = softcap {
@@ -3164,20 +3327,7 @@ impl Model {
             }
             softmax_inplace(&mut scores[..pos + 1]);
             let out = &mut attn[hh * hd..(hh + 1) * hd];
-            let mut t = first;
-            while t + 8 <= pos + 1 {
-                let mut w = [0f32; 8];
-                for (k, wt) in w.iter_mut().enumerate() {
-                    *wt = scores[t + k];
-                }
-                axpy8_f16(out, w, &kv.v[v_layer_base..], kv.v_dim, t, hd);
-                t += 8;
-            }
-            while t <= pos {
-                let vb = v_layer_base + t * kv.v_dim;
-                axpy_f16(out, scores[t], &kv.v[vb..vb + hd]);
-                t += 1;
-            }
+            kv.accumulate(li, kvh, hd, first, pos, &scores[..pos + 1], out);
         }
     }
 
@@ -3188,7 +3338,7 @@ impl Model {
         &self,
         token: u32,
         pos: usize,
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
         ga: &GemmaArch,
     ) -> Vec<f32> {
@@ -3198,7 +3348,7 @@ impl Model {
             *v *= ga.embed_scale;
         }
         let mut attn = vec![0f32; c.n_head * c.head_dim];
-        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
+        let mut scores = vec![0f32; kv.ctx().min(pos + 1).max(1)];
         let mm = |m: &Mat, a: &ActQ8| match pool {
             Some(p) => p.gemv_mat(m, a),
             None => m.gemv(a),
@@ -3297,14 +3447,14 @@ impl Model {
         &self,
         token: u32,
         pos: usize,
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
         pa: &Phi2Arch,
     ) -> Vec<f32> {
         let c = &self.cfg;
         let mut x = self.tok_embd.row(token as usize);
         let mut attn = vec![0f32; c.n_head * c.head_dim];
-        let mut scores = vec![0f32; kv.ctx.min(pos + 1).max(1)];
+        let mut scores = vec![0f32; kv.ctx().min(pos + 1).max(1)];
         let mm = |m: &Mat, a: &ActQ8| {
             let timed = phase::enabled();
             let t0 = std::time::Instant::now();
@@ -3400,7 +3550,7 @@ impl Model {
     pub fn prefill(
         &self,
         tokens: &[u32],
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
         batch: usize,
     ) -> Result<Vec<f32>, String> {
@@ -3458,7 +3608,7 @@ impl Model {
     pub fn prefill_rows(
         &self,
         tokens: &[u32],
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
         batch: usize,
     ) -> Result<Vec<Vec<f32>>, String> {
@@ -3549,49 +3699,29 @@ impl Model {
                         }
                         rope_with_style(&mut kk[sl], &pc.rope[pos - pc.start], c.rope_interleaved);
                     }
-                    let base = li * pc.kv.ctx * pc.kv_dim + pos * pc.kv_dim;
-                    let vbase = li * pc.kv.ctx * pc.kv.v_dim + pos * pc.kv.v_dim;
-                    store_f16(&mut pc.kv.k[base..base + pc.kv_dim], kk);
-                    store_f16(&mut pc.kv.v[vbase..vbase + pc.kv.v_dim], &st.vs[b]);
+                    pc.kv.store(li, pos, kk, &st.vs[b]);
                     if li + 1 == self.layers.len() {
-                        pc.kv.len = pos + 1;
+                        pc.kv.set_len(pos + 1);
                     }
                     let mut attn = vec![0f32; pc.q_dim];
                     for hh in 0..c.n_head {
                         let kvh = hh / pc.group;
                         let qh = &q[hh * pc.hd..(hh + 1) * pc.hd];
-                        let layer_base = li * pc.kv.ctx * pc.kv_dim + kvh * pc.hd;
-                        let v_layer_base = li * pc.kv.ctx * pc.kv.v_dim + kvh * pc.hd;
-                        let mut t = 0;
-                        while t + 8 <= pos + 1 {
-                            let sc = dot8_f16(qh, &pc.kv.k[layer_base..], pc.kv_dim, t, pc.hd);
-                            st.scores[t..t + 8].copy_from_slice(&sc);
-                            t += 8;
-                        }
-                        while t <= pos {
-                            let kb = layer_base + t * pc.kv_dim;
-                            st.scores[t] = dot_f16(qh, &pc.kv.k[kb..kb + pc.hd]);
-                            t += 1;
-                        }
+                        pc.kv.scores(
+                            li,
+                            kvh,
+                            pc.hd,
+                            Span::upto(pos),
+                            qh,
+                            &mut st.scores[..pos + 1],
+                        );
                         for v in st.scores[..pos + 1].iter_mut() {
                             *v *= pc.inv;
                         }
                         softmax_inplace(&mut st.scores[..pos + 1]);
                         let dst = &mut attn[hh * pc.hd..(hh + 1) * pc.hd];
-                        let mut t = 0;
-                        while t + 8 <= pos + 1 {
-                            let mut w = [0f32; 8];
-                            for (j, wt) in w.iter_mut().enumerate() {
-                                *wt = st.scores[t + j];
-                            }
-                            axpy8_f16(dst, w, &pc.kv.v[v_layer_base..], pc.kv.v_dim, t, pc.hd);
-                            t += 8;
-                        }
-                        while t <= pos {
-                            let vb = v_layer_base + t * pc.kv.v_dim;
-                            axpy_f16(dst, st.scores[t], &pc.kv.v[vb..vb + pc.hd]);
-                            t += 1;
-                        }
+                        pc.kv
+                            .accumulate(li, kvh, pc.hd, 0, pos, &st.scores[..pos + 1], dst);
                     }
                     st.attn.push(attn);
                 }
@@ -3637,14 +3767,14 @@ impl Model {
     fn prefill_piped(
         &self,
         tokens: &[u32],
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: &Pool,
         batch: usize,
     ) -> Result<Vec<f32>, String> {
-        Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
+        Self::check_prompt_fits(tokens.len(), kv.len(), kv.ctx())?;
         let c = &self.cfg;
         let hd = c.head_dim;
-        let start = kv.len;
+        let start = kv.len();
         let stages = self.layers.len() * 4;
         let batch = (batch.max(4)) & !3;
         let rope: Vec<Vec<(f32, f32)>> = (0..tokens.len())
@@ -3655,7 +3785,6 @@ impl Model {
             rope: &rope,
             start,
             hd,
-            kv_dim: c.n_head_kv * hd,
             q_dim: c.n_head * hd,
             group: c.n_head / c.n_head_kv,
             inv: 1.0 / (hd as f32).sqrt(),
@@ -3670,12 +3799,12 @@ impl Model {
         let mut logits: Vec<f32> = Vec::new();
         while cursor < tokens.len() {
             let n1 = batch.min(tokens.len() - cursor);
-            let mut a = St::new(emb(cursor, n1), start + cursor, pc.kv.ctx);
+            let mut a = St::new(emb(cursor, n1), start + cursor, pc.kv.ctx());
             let n2 = batch.min(tokens.len() - cursor - n1);
             pool.set_group(0);
             self.pipe_dispatch(&mut a, 0, pool, 0);
             if n2 >= 4 {
-                let mut b = St::new(emb(cursor + n1, n2), start + cursor + n1, pc.kv.ctx);
+                let mut b = St::new(emb(cursor + n1, n2), start + cursor + n1, pc.kv.ctx());
                 for s in 0..stages - 1 {
                     self.pipe_dispatch(&mut b, s, pool, 1);
                     self.pipe_finish(&mut a, s, pool, 0, &mut pc);
@@ -3710,12 +3839,12 @@ impl Model {
     fn prefill_inner(
         &self,
         tokens: &[u32],
-        kv: &mut KvCache,
+        kv: &mut Kv,
         pool: Option<&Pool>,
         batch: usize,
         want_rows: bool,
     ) -> Result<Vec<Vec<f32>>, String> {
-        Self::check_prompt_fits(tokens.len(), kv.len, kv.ctx)?;
+        Self::check_prompt_fits(tokens.len(), kv.len(), kv.ctx())?;
         // The piped prefill returns one row, so a caller that asked for every row takes the plain path.
         if crate::config::get().pipe && !want_rows {
             if let Some(p) = pool {
@@ -3729,11 +3858,11 @@ impl Model {
         }
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
+        let _kv_dim = c.n_head_kv * c.head_dim;
         let group = c.n_head / c.n_head_kv;
         let hd = c.head_dim;
         let inv = 1.0 / (hd as f32).sqrt();
-        let start = kv.len;
+        let start = kv.len();
         let batch = batch.max(1);
         // One stage pool per prefill, not one per attention call: see `stage`.
         let stage_threads = crate::config::get()
@@ -3811,15 +3940,12 @@ impl Model {
                         }
                     }
                     let t_kv = phase::enabled().then(std::time::Instant::now);
-                    let base = li * kv.ctx * kv_dim + pos * kv_dim;
-                    let vbase = li * kv.ctx * kv.v_dim + pos * kv.v_dim;
-                    store_f16(&mut kv.k[base..base + kv_dim], k);
-                    store_f16(&mut kv.v[vbase..vbase + kv.v_dim], &vs[b]);
+                    kv.store(li, pos, k, &vs[b]);
                     if let Some(t) = t_kv {
                         phase::add(&phase::KVSTORE, t.elapsed().as_nanos());
                     }
                     if li + 1 == self.layers.len() {
-                        kv.len = pos + 1;
+                        kv.set_len(pos + 1);
                     }
                 }
                 // Once every row of the chunk is in the cache, a token's attention only reads
@@ -3827,11 +3953,9 @@ impl Model {
                 // through the stage pool: a spawn per stage was measured and loses, a wake wins,
                 // 49 ms to 33 ms of attention and 20 ms off the pass (spec 012).
                 let t_attn = phase::enabled().then(std::time::Instant::now);
-                let kc: &[u16] = &kv.k;
-                let vc: &[u16] = &kv.v;
-                let ctx = kv.ctx;
-                // captured before the closure so the move does not borrow `kv` again
-                let v_stride = kv.v_dim;
+                let ctx = kv.ctx();
+                // A shared borrow, taken once: attention only reads the cache.
+                let kview: &Kv = &*kv;
                 if stage.workers() > 0 && n > 1 {
                     let outs = crate::stage::SharedMut::new(&mut attns);
                     let qs_ref = &qs;
@@ -3843,13 +3967,9 @@ impl Model {
                             group,
                             hd,
                             inv,
-                            ctx,
-                            kv_dim,
-                            v_stride,
                             li,
                             start + cursor + b,
-                            kc,
-                            vc,
+                            kview,
                             &qs_ref[b],
                             &mut scores,
                             out,
@@ -3863,13 +3983,9 @@ impl Model {
                             group,
                             hd,
                             inv,
-                            ctx,
-                            kv_dim,
-                            v_stride,
                             li,
                             start + cursor + b,
-                            kc,
-                            vc,
+                            kview,
                             &qs[b],
                             &mut scores,
                             out,
@@ -3951,7 +4067,12 @@ mod tests {
 
     /// The same hand-built model at a width the batch kernels accept: they quantize activations in super blocks
     /// of 256, so an 8-wide model can only exercise the one-position path.
-    fn tiny_llama_sized(n_embd: usize, n_head: usize, head_dim: usize, n_ffn: usize) -> Model {
+    pub(super) fn tiny_llama_sized(
+        n_embd: usize,
+        n_head: usize,
+        head_dim: usize,
+        n_ffn: usize,
+    ) -> Model {
         fn mat(rows: usize, cols: usize, seed: u32) -> Mat {
             let mut st = seed;
             let mut data = Vec::with_capacity(rows * cols);
@@ -4018,13 +4139,23 @@ mod tests {
         let m = tiny_llama_sized(256, 4, 64, 256);
         let c = &m.cfg;
         let tokens = [3u32, 5, 7, 11];
-        let mut kv_serial = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_serial = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let mut serial = Vec::new();
         for (pos, t) in tokens.iter().enumerate() {
             serial.push(m.forward(*t, pos, &mut kv_serial));
         }
 
-        let mut kv_batched = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_batched = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let rows = m
             .prefill_rows(&tokens, &mut kv_batched, None, tokens.len())
             .expect("rows");
@@ -4045,7 +4176,12 @@ mod tests {
         }
 
         // The prompt path still gets one row, and it is the last one the batch would have produced.
-        let mut kv_plain = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_plain = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let last = m
             .prefill(&tokens, &mut kv_plain, None, tokens.len())
             .expect("prefill");
@@ -4068,7 +4204,12 @@ mod tests {
         let c = &m.cfg;
         for pos in 0..4 {
             let full = {
-                let mut kv = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+                let mut kv = Kv::half(
+                    c.n_layer,
+                    16,
+                    c.n_head_kv * c.head_dim,
+                    c.n_head_kv * c.head_dim,
+                );
                 // fill the prefix so attention has something to read
                 for p in 0..pos {
                     m.forward(7, p, &mut kv);
@@ -4076,7 +4217,12 @@ mod tests {
                 m.forward(7, pos, &mut kv)
             };
             let sliced = {
-                let mut kv = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+                let mut kv = Kv::half(
+                    c.n_layer,
+                    16,
+                    c.n_head_kv * c.head_dim,
+                    c.n_head_kv * c.head_dim,
+                );
                 for p in 0..pos {
                     m.forward(7, p, &mut kv);
                 }
@@ -4104,9 +4250,19 @@ mod tests {
         if c.n_layer < 2 {
             return;
         }
-        let mut kv1 = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv1 = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let a = m.forward_layers(7, 0, 1, &mut kv1);
-        let mut kv2 = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv2 = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let b = m.forward_layers(7, 0, c.n_layer, &mut kv2);
         let worst = a
             .iter()
@@ -4119,7 +4275,7 @@ mod tests {
             c.n_layer
         );
         // and the cache only advanced for the layers it ran
-        assert_eq!(kv1.len, 1, "the cache advances to pos + 1");
+        assert_eq!(kv1.len(), 1, "the cache advances to pos + 1");
     }
     /// A tiny deterministic source, so the two kernels see the same numbers without a crate.
     /// Every caller is an aarch64 test, so on x86 it would be dead code.
@@ -4456,9 +4612,19 @@ mod tests {
             l.q_norm = Some(vec![1.0; m.cfg.head_dim]);
             l.k_norm = Some(vec![1.0; m.cfg.head_dim]);
         }
-        let mut kv_a = KvCache::new(m.cfg.n_layer, 4, m.cfg.n_head_kv * m.cfg.head_dim);
+        let mut kv_a = Kv::half(
+            m.cfg.n_layer,
+            4,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+        );
         let a = m.forward(3, 0, &mut kv_a);
-        let mut kv_b = KvCache::new(m.cfg.n_layer, 4, m.cfg.n_head_kv * m.cfg.head_dim);
+        let mut kv_b = Kv::half(
+            m.cfg.n_layer,
+            4,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+        );
         let b = m.forward_layers(3, 0, m.cfg.n_layer, &mut kv_b);
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(&b) {
@@ -4488,8 +4654,18 @@ mod tests {
     fn embedding_seam_reproduces_the_token_path_bit_for_bit() {
         let m = tiny_llama();
         let c = &m.cfg;
-        let mut kv_token = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
-        let mut kv_embed = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_token = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
+        let mut kv_embed = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let token = 3u32;
         let by_token = m.forward(token, 0, &mut kv_token);
         let by_embed = m.forward_embedding(m.embed(token), 0, &mut kv_embed);
@@ -4504,8 +4680,18 @@ mod tests {
     fn an_injected_vector_changes_the_logits_and_stays_finite() {
         let m = tiny_llama();
         let c = &m.cfg;
-        let mut kv_text = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
-        let mut kv_image = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv_text = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
+        let mut kv_image = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let text_only = m.forward(3, 0, &mut kv_text);
         let mut picture = m.embed(3);
         for v in picture.iter_mut() {
@@ -4523,7 +4709,12 @@ mod tests {
     fn the_seam_rejects_a_wrong_width() {
         let m = tiny_llama();
         let c = &m.cfg;
-        let mut kv = KvCache::new(c.n_layer, 16, c.n_head_kv * c.head_dim);
+        let mut kv = Kv::half(
+            c.n_layer,
+            16,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+        );
         let wrong = vec![0.0f32; c.n_embd + 1];
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             m.forward_embedding(wrong, 0, &mut kv);
@@ -4542,10 +4733,10 @@ mod tests {
         let k_w = c.n_head_kv * c.head_dim;
 
         // equal widths: the same numbers `new` produced before `with_widths` existed
-        let mut kv_same = KvCache::with_widths(c.n_layer, ctx, k_w, k_w);
+        let mut kv_same = Kv::Half(KvCache::with_widths(c.n_layer, ctx, k_w, k_w));
         m.forward(1, 0, &mut kv_same);
         let same = m.forward(2, 1, &mut kv_same);
-        let mut kv_ref = KvCache::new(c.n_layer, ctx, k_w);
+        let mut kv_ref = Kv::half(c.n_layer, ctx, k_w, k_w);
         m.forward(1, 0, &mut kv_ref);
         assert_eq!(
             same,
@@ -4556,13 +4747,14 @@ mod tests {
         // The output check is not the gate, and finding that out cost the first two versions of this test: with
         // `pos = 0` or `pos = 1` a wrong stride still lands on bytes the read happens to want. What the stride
         // actually controls is **where the write lands**, so this checks the cache itself.
-        let mut kv_wide = KvCache::with_widths(c.n_layer, ctx, k_w, k_w * 2);
+        let mut kv_wide = Kv::Half(KvCache::with_widths(c.n_layer, ctx, k_w, k_w * 2));
         m.forward(1, 0, &mut kv_wide);
         m.forward(2, 1, &mut kv_wide);
         // row 0 of layer 0 holds the first four value numbers, and the rest of its row must be untouched zeros
         // rather than the start of row 1: a store at the wrong stride would smear row 1 into row 0's tail.
-        let row0 = &kv_wide.v[0..k_w * 2];
-        let row1 = &kv_wide.v[k_w * 2..k_w * 4];
+        let wide = kv_wide.as_half().expect("this test builds the f16 cache");
+        let row0 = &wide.v[0..k_w * 2];
+        let row1 = &wide.v[k_w * 2..k_w * 4];
         assert!(
             row1.iter().any(|b| *b != 0),
             "row 1 was never written at the wider stride"
@@ -4952,7 +5144,7 @@ impl Model {
             add_bias_flat(&mut q, qr, &layer.qbias);
             add_bias_flat(&mut k, kr, &layer.kbias);
             add_bias_flat(&mut v, kr, &layer.vbias);
-            let kvbase = li * kv.ctx * kv_dim;
+            let kvbase = li * kv.ctx() * kv_dim;
             let per_tok = n.div_ceil(threads.max(1));
             // Every slice below is cut from n, never from the length of another slice, so a padded
             // buffer cannot shift an offset and a short last chunk cannot index past the rope table.
@@ -4962,7 +5154,7 @@ impl Model {
                 let mut krest: &mut [f32] = &mut k;
                 let mut vrest: &mut [f32] = &mut v;
                 let first = kvbase + start * kv_dim;
-                let vfirst = li * kv.ctx * kv.v_dim + start * kv.v_dim;
+                let vfirst = li * kv.ctx() * kv.v_dim + start * kv.v_dim;
                 let mut kcache: &mut [u16] = &mut kv.k[first..];
                 let mut vcache: &mut [u16] = &mut kv.v[vfirst..];
                 let mut lo = 0usize;
@@ -5249,6 +5441,23 @@ impl Model {
         let last = quantize(&xf);
         Ok(self.lm().gemv(&last))
     }
+    /// The integer prefill when the cache is f16 and the caller asked for it, the general prefill
+    /// otherwise. Three binaries call prefill and none of them should spell this out.
+    pub fn prefill_best(
+        &self,
+        i8: Option<&I8Weights>,
+        tokens: &[u32],
+        kv: &mut Kv,
+        pool: Option<&Pool>,
+        batch: usize,
+    ) -> Result<Vec<f32>, String> {
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(w), Kv::Half(c)) = (i8, &mut *kv) {
+            return self.prefill_i8(w, tokens, c, batch);
+        }
+        self.prefill(tokens, kv, pool, batch)
+    }
+
     /// The integer prefill needs AVX-512, which this target does not have. Say so once, plainly,
     /// instead of returning numbers from a kernel that was never compiled.
     #[cfg(not(target_arch = "x86_64"))]
@@ -5430,6 +5639,126 @@ unsafe fn axpy8_f16_avx512(
 #[cfg(test)]
 mod kv_truncate_tests {
     use super::*;
+
+    /// A tiny deterministic source, so the two layouts see the same numbers without a crate.
+    fn lcg(seed: &mut u64) -> f32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+    }
+
+    /// The packed cache is a quantisation, so it cannot equal f16. What it must not do is change the
+    /// answer: scores and the weighted value sum have to stay inside the error the packing implies,
+    /// which is one INT8 step for the keys and one Q4 step for the values.
+    #[test]
+    fn packed_cache_tracks_the_f16_cache() {
+        let (layers, ctx, dim) = (2usize, 12usize, 128usize);
+        let mut half = Kv::half(layers, ctx, dim, dim);
+        let mut packed = Kv::packed(layers, ctx, dim, dim, dim).expect("128 divides 128");
+        let mut seed = 7u64;
+        let mut worst_score = 0f32;
+        let mut worst_value = 0f32;
+        for pos in 0..8 {
+            let k: Vec<f32> = (0..dim).map(|_| lcg(&mut seed)).collect();
+            let v: Vec<f32> = (0..dim).map(|_| lcg(&mut seed)).collect();
+            half.store(0, pos, &k, &v);
+            packed.store(0, pos, &k, &v);
+            let q: Vec<f32> = (0..dim).map(|_| lcg(&mut seed)).collect();
+            let mut sa = vec![0f32; pos + 1];
+            let mut sb = vec![0f32; pos + 1];
+            half.scores(0, 0, dim, Span::upto(pos), &q, &mut sa);
+            packed.scores(0, 0, dim, Span::upto(pos), &q, &mut sb);
+            for (a, b) in sa.iter().zip(sb.iter()) {
+                let err = (a - b).abs() / a.abs().max(1.0);
+                worst_score = worst_score.max(err);
+            }
+            // a softmax-shaped weight vector, so the value sum sees the weights a model would pass
+            let mut w = vec![0f32; pos + 1];
+            for (t, x) in w.iter_mut().enumerate() {
+                *x = ((t as f32) - (pos as f32)).exp();
+            }
+            let sum: f32 = w.iter().sum();
+            for x in w.iter_mut() {
+                *x /= sum;
+            }
+            let mut va = vec![0f32; dim];
+            let mut vb = vec![0f32; dim];
+            half.accumulate(0, 0, dim, 0, pos, &w, &mut va);
+            packed.accumulate(0, 0, dim, 0, pos, &w, &mut vb);
+            // Per component the sum can be near zero by cancellation, so the error is measured
+            // against the row's own magnitude instead of each component.
+            let num: f32 = va
+                .iter()
+                .zip(vb.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt();
+            let den: f32 = va.iter().map(|a| a * a).sum::<f32>().sqrt();
+            worst_value = worst_value.max(num / den.max(1e-6));
+            assert_eq!(half.len(), packed.len());
+        }
+        println!("worst score error {worst_score:.4}, worst value error {worst_value:.4}");
+        assert!(
+            worst_score < 0.02,
+            "int8 keys moved a score by {worst_score:.4}"
+        );
+        // Q4_0 keeps one scale per 32 values, so a row of uniform noise quantises to a step of
+        // |max|/8 and a sum of such rows lands about 0.18 away relative to its own length. The
+        // bound here only catches a packing that is wrong, not one that is lossy: whether the loss
+        // survives into the tokens is answered on a real model, not on uniform noise.
+        assert!(
+            worst_value < 0.25,
+            "Q4 values moved a sum by {worst_value:.4}"
+        );
+    }
+
+    /// The end-to-end check the unit tests cannot make: the same tiny model, the same tokens, one
+    /// run on f16 and one on the packed cache, must pick the same next token at every position.
+    #[test]
+    fn the_packed_cache_reaches_the_same_token_as_f16() {
+        let m = super::tests::tiny_llama_sized(256, 4, 64, 256);
+        let c = &m.cfg;
+        let dim = c.n_head_kv * c.head_dim;
+        let mut half = Kv::half(c.n_layer, 64, dim, dim);
+        let mut packed = Kv::packed(c.n_layer, 64, dim, dim, c.head_dim).expect("64 is one head");
+        let tokens = [3u32, 5, 7, 11, 13, 17, 19, 23, 29, 31];
+        let top = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, x)| {
+                    if *x > bv {
+                        (i, *x)
+                    } else {
+                        (bi, bv)
+                    }
+                })
+                .0
+        };
+        let mut same = 0;
+        let mut worst = 0f32;
+        for (pos, t) in tokens.iter().enumerate() {
+            let a = m.forward(*t, pos, &mut half);
+            let b = m.forward(*t, pos, &mut packed);
+            if top(&a) == top(&b) {
+                same += 1;
+            }
+            let scale = a.iter().fold(0f32, |mx, v| mx.max(v.abs())).max(1.0);
+            for (x, y) in a.iter().zip(&b) {
+                worst = worst.max((x - y).abs() / scale);
+            }
+        }
+        println!(
+            "packed vs f16: {same}/{} same argmax, worst logit move {worst:.4} of the peak",
+            tokens.len()
+        );
+        assert_eq!(
+            same,
+            tokens.len(),
+            "the packed cache picked a different token"
+        );
+        assert!(worst < 0.25, "logits moved {worst:.4} of the peak");
+    }
 
     #[test]
     fn truncate_moves_the_end_back_and_never_forward() {
