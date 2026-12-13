@@ -66,6 +66,13 @@ pub(super) fn dense(
     Ok(out)
 }
 
+/// How many blocks the file holds, so a caller can tell whether `max_layers` truncates before it trains or saves.
+pub fn file_block_count(path: &str) -> Result<usize, String> {
+    let g = Gguf::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let a = arch(&g);
+    u(&g, &format!("{a}.block_count"))
+}
+
 /// Read a whole dense llama-family checkpoint into the training stack.
 ///
 /// `max_layers` truncates the stack, which is how a test or a small run trains the first `n` layers of a big file

@@ -116,7 +116,7 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens ***] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--eval]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
@@ -140,6 +140,7 @@ fn main() {
             parsed.eval,
             parsed.save.as_deref(),
             parsed.quant_q4k,
+            parsed.save_partial,
         );
     }
 
@@ -281,6 +282,12 @@ fn run_dense(parsed: &Args, path: &str) {
         return;
     }
 
+    // Refused before the steps, not after them: the file this run would write holds part of the stack, and two
+    // minutes of training does not change that (#286).
+    if let Some(out) = save {
+        check_truncation(out, path, model.layers.len(), parsed.save_partial);
+    }
+
     // Only when there are steps to take: the copy is one more full model (3 GB at 751 M parameters), and a run
     // that trains nothing (--epochs 0, the path used to convert a file) has nothing to compare against.
     let before_params = (cfg.epochs > 0).then(|| model.flatten());
@@ -411,6 +418,31 @@ struct LoraRun<'a> {
 ///
 /// Split out of `main` because one optimiser per (expert, slot), the stepping loop, and the base-did-not-move
 /// check are a page of code with nothing to do with argument parsing.
+/// Refuse to write a file that holds fewer blocks than the checkpoint the run started from.
+///
+/// #286: `--layers 2 --save` wrote a 1.4 GB file that loaded, produced replacement characters and scored 0/12.
+/// The warning about the truncation was printed once, before the run, and never at the moment the file appeared.
+/// A file that is not the model in the file either says so as it is written, or is not written.
+fn check_truncation(out: &str, src: &str, trained: usize, partial: bool) {
+    let total = match llm_core::train::file_block_count(src) {
+        Ok(n) => n,
+        Err(e) => die(&format!("read the block count of {src}: {e}")),
+    };
+    if trained >= total {
+        return;
+    }
+    if partial {
+        eprintln!(
+            "save: {out} holds {trained} of the {total} blocks in {src}, because --save-partial was given"
+        );
+        return;
+    }
+    die(&format!(
+        "--save would write {trained} of the {total} blocks in {src}, which loads as a different model. \
+         Train the whole stack with --layers {total}, or add --save-partial to write the truncated file anyway."
+    ));
+}
+
 /// Write the trained dense model, reporting the size and the format it actually used.
 fn save_model(
     model: &llm_core::train::Model<llm_core::train::Layer>,
@@ -445,6 +477,7 @@ fn run_mla(
     eval: bool,
     save: Option<&str>,
     quant_q4k: bool,
+    partial: bool,
 ) {
     let mut model = match load_mla_for_training(path, layers) {
         Ok(m) => m,
@@ -472,6 +505,10 @@ fn run_mla(
         model.vocab,
         input.len(),
     );
+
+    if let Some(out) = save {
+        check_truncation(out, path, model.layers.len(), partial);
+    }
 
     let before = model.flatten();
     let report = run(&mut model, &[(input, target, mask)], cfg);
@@ -818,6 +855,9 @@ struct Args {
     load: Option<String>,
     /// Read the checkpoint as a Mixture-of-Latent-Attention file, which the plain loader cannot represent.
     mla: bool,
+    /// Write the file even though `--layers` kept only part of the stack. Without this the save is refused, because
+    /// the result loads as a different model (#286).
+    save_partial: bool,
     /// Write the saved tensors as Q4_K instead of f32, so the file is about a quarter the size.
     quant_q4k: bool,
     merge: Option<String>,
@@ -864,6 +904,7 @@ fn parse_args(argv: &[String]) -> Args {
         save: None,
         load: None,
         mla: false,
+        save_partial: false,
         quant_q4k: false,
         merge: None,
         shard: None,
@@ -940,6 +981,7 @@ fn parse_args(argv: &[String]) -> Args {
                 check_save_name(save, a.lora.is_some());
             }
             "--eval" => a.eval = true,
+            "--save-partial" => a.save_partial = true,
             "--mla" => a.mla = true,
             "--merge" => {
                 i += 1;
