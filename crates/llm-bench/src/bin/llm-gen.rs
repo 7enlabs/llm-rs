@@ -149,6 +149,14 @@ fn main() {
         },
         None => 0,
     };
+    // `--spec-adaptive`: read `--speculate <k>` as a ceiling and let the run find the window that pays, instead
+    // of drafting k tokens on every round whether or not the target keeps them. The search and its three
+    // noise rules live in `llm_core::spec_policy`.
+    let spec_adaptive = args.iter().any(|a| a == "--spec-adaptive");
+    if spec_adaptive && spec_k == 0 {
+        eprintln!("llm-gen: --spec-adaptive needs --speculate <ceiling>");
+        std::process::exit(2);
+    }
     // `--draft-source ngram` drafts from an n-gram index of the prompt instead of a layer slice, which costs no
     // model at all. The published comparison has it beating a trained draft head on code editing, and the
     // acceptance measured on this engine's own source is 25-59% depending on order.
@@ -316,17 +324,29 @@ fn main() {
         // the same size as the target ran 812 tok/s against 2112 for greedy, so a run that keeps drafting past
         // a collapsed acceptance is spending what it hoped to save. `--spec-floor 0` never turns it off.
         let mut gate = SpeculationGate::new(spec_floor, 3);
+        // Adaptive window: `spec_k` is the ceiling and the run starts there, probing downward. On this engine a
+        // round costs one target pass per drafted token plus one draft pass, so a small window is not cheap to
+        // try: measured at 4 cores, k=1 rounds ran the same 96 tokens in 9.7 s against 3.8 s at k=4, because
+        // every round still pays two target passes to advance one token. Probing up from 1 would spend the run
+        // paying that to learn what the ceiling already gives.
+        let mut policy: Option<llm_core::spec_policy::DraftPolicy> = if spec_adaptive {
+            Some(llm_core::spec_policy::DraftPolicy::new(spec_k).with_initial(spec_k))
+        } else {
+            None
+        };
         let mut fell_back = false;
         // `kv` holds every prompt position; the draft scores the last one itself
 
         while committed.len() < ids.len() + n_predict {
+            let round_start = Instant::now();
+            let want_k = policy.as_ref().map_or(spec_k, |p| p.k());
             // the first proposal comes from the row we already have; later ones from a forward pass
             let draft_tokens: Vec<u32> = if let Some(ix) = ngram_index.as_ref() {
                 // no model, no cache, no priming: one lookup per proposed token
-                let want = (ids.len() + n_predict - committed.len()).min(spec_k);
+                let want = (ids.len() + n_predict - committed.len()).min(want_k);
                 ix.propose(&committed, want)
             } else {
-                let want = (ids.len() + n_predict - committed.len()).min(spec_k);
+                let want = (ids.len() + n_predict - committed.len()).min(want_k);
                 draft_kv.truncate(committed.len() - 1);
                 let mut look = committed.clone();
                 let mut out = Vec::with_capacity(want);
@@ -373,6 +393,11 @@ fn main() {
                 out_ids.push(t);
                 gate.record(0, 0);
                 rounds += 1;
+                if let Some(p) = policy.as_mut() {
+                    // drafted == 0: the policy ignores this round rather than reading it as a zero
+                    p.observe(0, 0, round_start.elapsed().as_secs_f64() * 1000.0);
+                    p.choose();
+                }
                 if t == tok.eos {
                     break;
                 }
@@ -412,6 +437,14 @@ fn main() {
             kv.truncate(committed.len());
             accepted += a.from_draft;
             rounds += 1;
+            if let Some(p) = policy.as_mut() {
+                p.observe(
+                    draft_tokens.len(),
+                    a.from_draft,
+                    round_start.elapsed().as_secs_f64() * 1000.0,
+                );
+                p.choose();
+            }
             if !gate.record(draft_tokens.len(), a.from_draft) {
                 fell_back = true;
                 break;
@@ -439,6 +472,20 @@ fn main() {
             accepted as f64 / drafted.max(1) as f64,
             if fell_back { ", gate turned speculation off" } else { "" }
         );
+        if let Some(p) = &policy {
+            let seen: Vec<String> = p
+                .measured()
+                .iter()
+                .map(|(k, g)| format!("k={k}:{g:.3}"))
+                .collect();
+            eprintln!(
+                "draft window: settled on {} of max {} after {} judged rounds, accepted tok/ms {}",
+                p.incumbent(),
+                spec_k,
+                p.rounds(),
+                seen.join(" ")
+            );
+        }
     } else {
         for step in 0..n_predict {
             dump_step(&logits, &mut dump_file);
