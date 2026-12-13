@@ -601,8 +601,8 @@ pub mod ckpt;
 mod runner;
 pub mod scratch;
 pub use from_gguf::{
-    load as load_for_training, save as save_for_training, save_with as save_for_training_with,
-    Quant,
+    file_block_count, load as load_for_training, save as save_for_training,
+    save_with as save_for_training_with, Quant,
 };
 pub use from_gguf_mla::load_mla as load_mla_for_training;
 pub use merge::{merge_lora, merge_lora_mla};
