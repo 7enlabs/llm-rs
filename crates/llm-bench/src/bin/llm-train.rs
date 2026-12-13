@@ -116,7 +116,7 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens ***] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--eval]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
@@ -132,15 +132,16 @@ fn main() {
         // A latent-attention checkpoint has a compressed KV and a split rope, which `Model<Layer>` cannot hold, so
         // it takes a different loader and a different layer type. Refusing here with the reason beats reading it
         // as multi-head and training on nonsense.
-        return run_mla(
+        return run_mla(MlaRun {
             path,
-            parsed.layers,
-            &parsed.cfg,
-            &parsed.tokens,
-            parsed.eval,
-            parsed.save.as_deref(),
-            parsed.quant_q4k,
-        );
+            layers: parsed.layers,
+            cfg: &parsed.cfg,
+            tokens: &parsed.tokens,
+            eval: parsed.eval,
+            save: parsed.save.as_deref(),
+            quant_q4k: parsed.quant_q4k,
+            partial: parsed.save_partial,
+        });
     }
 
     run_dense(&parsed, path);
@@ -281,6 +282,12 @@ fn run_dense(parsed: &Args, path: &str) {
         return;
     }
 
+    // Refused before the steps, not after them: the file this run would write holds part of the stack, and two
+    // minutes of training does not change that (#286).
+    if let Some(out) = save {
+        check_truncation(out, path, model.layers.len(), parsed.save_partial);
+    }
+
     // Only when there are steps to take: the copy is one more full model (3 GB at 751 M parameters), and a run
     // that trains nothing (--epochs 0, the path used to convert a file) has nothing to compare against.
     let before_params = (cfg.epochs > 0).then(|| model.flatten());
@@ -333,24 +340,7 @@ fn finish_run(
 ) {
     let save = parsed.save.as_deref();
     if let Some(adapter) = parsed.merge.as_deref() {
-        let lora = match llm_core::lora::Lora::load(adapter) {
-            Ok(l) => l,
-            Err(e) => die(&format!("load adapter {adapter}: {e}")),
-        };
-        let (folded, unmatched) = llm_core::train::merge_lora(model, &lora);
-        println!("merged: {folded} updates from {adapter}");
-        if !unmatched.is_empty() {
-            // Named, not counted: an adapter that does not fit this checkpoint is the common failure, and which
-            // tensors did not match says why (wrong layer count, wrong model, wrong projection set).
-            die(&format!(
-                "{} adapter updates matched no weight: {}",
-                unmatched.len(),
-                unmatched.join(", ")
-            ));
-        }
-        if save.is_none() {
-            die("--merge changes the weights but nothing wrote them; add --save");
-        }
+        apply_merge(model, adapter, save);
     }
     if let Some(out) = &save {
         save_model(model, path, out, parsed.quant_q4k);
@@ -359,21 +349,42 @@ fn finish_run(
     if parsed.eval {
         // Eval the file that was just written when there is one, since that is the model this run produced. Falling
         // back to the source is what made the two numbers describe different models before `--save` existed.
-        let target = save.unwrap_or(path);
-        let m = llm_core::model::Model::load(target, false)
-            .unwrap_or_else(|e| die(&format!("--eval needs a loadable model: {e}")));
-        let tk = Tokenizer::from_gguf(
-            &llm_core::Gguf::open(target).unwrap_or_else(|e| die(&format!("open {target}: {e}"))),
-        )
-        .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
-        println!("eval target: {target}");
-        run_eval(&m, &tk);
+        eval_file(save.unwrap_or(path));
     }
 
     // Only when this run actually updated the whole model. A `--merge` run with no steps folded an adapter into a
     // frozen base, and telling the reader every parameter was trained there is simply false.
     if parsed.cfg.epochs > 0 {
         println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
+    }
+}
+
+/// Fold a LoRA adapter into the dense model, refusing a run that would leave the result unwritten.
+///
+/// Kept beside `run_dense` rather than inline so that function stays under the length the linter allows; the two
+/// refusals here are about the adapter, not about the training loop.
+fn apply_merge(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    adapter: &str,
+    save: Option<&str>,
+) {
+    let lora = match llm_core::lora::Lora::load(adapter) {
+        Ok(l) => l,
+        Err(e) => die(&format!("load adapter {adapter}: {e}")),
+    };
+    let (folded, unmatched) = llm_core::train::merge_lora(model, &lora);
+    println!("merged: {folded} updates from {adapter}");
+    if !unmatched.is_empty() {
+        // Named, not counted: an adapter that does not fit this checkpoint is the common failure, and which
+        // tensors did not match says why (wrong layer count, wrong model, wrong projection set).
+        die(&format!(
+            "{} adapter updates matched no weight: {}",
+            unmatched.len(),
+            unmatched.join(", ")
+        ));
+    }
+    if save.is_none() {
+        die("--merge changes the weights but nothing wrote them; add --save");
     }
 }
 
@@ -411,6 +422,31 @@ struct LoraRun<'a> {
 ///
 /// Split out of `main` because one optimiser per (expert, slot), the stepping loop, and the base-did-not-move
 /// check are a page of code with nothing to do with argument parsing.
+/// Refuse to write a file that holds fewer blocks than the checkpoint the run started from.
+///
+/// #286: `--layers 2 --save` wrote a 1.4 GB file that loaded, produced replacement characters and scored 0/12.
+/// The warning about the truncation was printed once, before the run, and never at the moment the file appeared.
+/// A file that is not the model in the file either says so as it is written, or is not written.
+fn check_truncation(out: &str, src: &str, trained: usize, partial: bool) {
+    let total = match llm_core::train::file_block_count(src) {
+        Ok(n) => n,
+        Err(e) => die(&format!("read the block count of {src}: {e}")),
+    };
+    if trained >= total {
+        return;
+    }
+    if partial {
+        eprintln!(
+            "save: {out} holds {trained} of the {total} blocks in {src}, because --save-partial was given"
+        );
+        return;
+    }
+    die(&format!(
+        "--save would write {trained} of the {total} blocks in {src}, which loads as a different model. \
+         Train the whole stack with --layers {total}, or add --save-partial to write the truncated file anyway."
+    ));
+}
+
 /// Write the trained dense model, reporting the size and the format it actually used.
 fn save_model(
     model: &llm_core::train::Model<llm_core::train::Layer>,
@@ -432,20 +468,34 @@ fn save_model(
         Err(e) => die(&format!("save {out}: {e}")),
     }
 }
+/// Everything the latent-attention path takes from the command line, grouped so the signature stays under the
+/// argument limit the linter enforces (the #290 run crossed it at eight).
+struct MlaRun<'a> {
+    path: &'a str,
+    layers: Option<usize>,
+    cfg: &'a TrainConfig,
+    tokens: &'a Option<Vec<usize>>,
+    eval: bool,
+    save: Option<&'a str>,
+    quant_q4k: bool,
+    partial: bool,
+}
 
 /// Train a latent-attention checkpoint. Same report as the dense path, different layer type.
 ///
 /// The tokenizer is needed for `--eval`, and an MLA file carries one; a file without it fails the same way the
 /// dense path does rather than guessing a tokenisation.
-fn run_mla(
-    path: &str,
-    layers: Option<usize>,
-    cfg: &TrainConfig,
-    tokens: &Option<Vec<usize>>,
-    eval: bool,
-    save: Option<&str>,
-    quant_q4k: bool,
-) {
+fn run_mla(args: MlaRun<'_>) {
+    let MlaRun {
+        path,
+        layers,
+        cfg,
+        tokens,
+        eval,
+        save,
+        quant_q4k,
+        partial,
+    } = args;
     let mut model = match load_mla_for_training(path, layers) {
         Ok(m) => m,
         Err(e) => die(&format!("load mla {path}: {e}")),
@@ -472,6 +522,10 @@ fn run_mla(
         model.vocab,
         input.len(),
     );
+
+    if let Some(out) = save {
+        check_truncation(out, path, model.layers.len(), partial);
+    }
 
     let before = model.flatten();
     let report = run(&mut model, &[(input, target, mask)], cfg);
@@ -818,6 +872,9 @@ struct Args {
     load: Option<String>,
     /// Read the checkpoint as a Mixture-of-Latent-Attention file, which the plain loader cannot represent.
     mla: bool,
+    /// Write the file even though `--layers` kept only part of the stack. Without this the save is refused, because
+    /// the result loads as a different model (#286).
+    save_partial: bool,
     /// Write the saved tensors as Q4_K instead of f32, so the file is about a quarter the size.
     quant_q4k: bool,
     merge: Option<String>,
@@ -868,6 +925,7 @@ fn parse_args(argv: &[String]) -> Args {
         save: None,
         load: None,
         mla: false,
+        save_partial: false,
         quant_q4k: false,
         merge: None,
         shard: None,
@@ -944,6 +1002,7 @@ fn parse_args(argv: &[String]) -> Args {
                 check_save_name(save, a.lora.is_some());
             }
             "--eval" => a.eval = true,
+            "--save-partial" => a.save_partial = true,
             "--mla" => a.mla = true,
             "--merge" => {
                 i += 1;
