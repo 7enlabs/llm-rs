@@ -157,6 +157,14 @@ fn main() {
         eprintln!("llm-gen: --spec-adaptive needs --speculate <ceiling>");
         std::process::exit(2);
     }
+    // `--spec-batched`: verify the whole draft in one target pass instead of one pass per drafted token. The
+    // rows come from `Model::prefill_rows`, which keeps the logit row at every position the stack just scored.
+    let spec_batched = args.iter().any(|a| a == "--spec-batched");
+    if spec_batched && spec_k == 0 {
+        eprintln!("llm-gen: --spec-batched needs --speculate <k>");
+        std::process::exit(2);
+    }
+
     // `--draft-source ngram` drafts from an n-gram index of the prompt instead of a layer slice, which costs no
     // model at all. The published comparison has it beating a trained draft head on code editing, and the
     // acceptance measured on this engine's own source is 25-59% depending on order.
@@ -404,23 +412,44 @@ fn main() {
                 continue;
             }
             drafted += draft_tokens.len();
-            // The verification pass has to score one position per draft token, and `prefill` returns only the
-            // last row. So this runs `forward` per draft position on the shared cache, which is the same
-            // arithmetic `prefill` does without the batching. `round_batched` exists for a caller whose target
-            // can score a batch; this binary's target cannot, and pretending otherwise would verify a draft
-            // against one row repeated.
-            let mut rows = Vec::with_capacity(draft_tokens.len() + 1);
+            // Two ways to score the draft. By default `forward` runs once per position on the shared cache,
+            // which is what `prefill` does without batching. `--spec-batched` scores the prefix token and every
+            // draft token in one pass instead, and costs the same head matvecs but one layer stack.
             let prefix_last = *committed.last().expect("non-empty");
             kv.truncate(committed.len() - 1);
-            rows.push(model.forward_pooled(
-                prefix_last,
-                committed.len() - 1,
-                &mut kv,
-                pool.as_ref(),
-            ));
-            for (i, t) in draft_tokens.iter().enumerate() {
-                rows.push(model.forward_pooled(*t, committed.len() + i, &mut kv, pool.as_ref()));
-            }
+            let rows = if spec_batched {
+                // One pass over the prefix token plus every draft token. `prefill_rows` keeps a row at each
+                // scored position, which is what `verify` compares the draft against, so the stack runs once
+                // for k+1 tokens instead of k+1 times.
+                let mut batch = Vec::with_capacity(draft_tokens.len() + 1);
+                batch.push(prefix_last);
+                batch.extend_from_slice(&draft_tokens);
+                let n_batch = batch.len();
+                match model.prefill_rows(&batch, &mut kv, pool.as_ref(), n_batch) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        eprintln!("llm-gen: batched verify failed: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                let mut rows = Vec::with_capacity(draft_tokens.len() + 1);
+                rows.push(model.forward_pooled(
+                    prefix_last,
+                    committed.len() - 1,
+                    &mut kv,
+                    pool.as_ref(),
+                ));
+                for (i, t) in draft_tokens.iter().enumerate() {
+                    rows.push(model.forward_pooled(
+                        *t,
+                        committed.len() + i,
+                        &mut kv,
+                        pool.as_ref(),
+                    ));
+                }
+                rows
+            };
             let a = match llm_core::speculative::verify(&draft_tokens, &rows) {
                 Ok(a) => a,
                 Err(e) => {
