@@ -12,6 +12,7 @@
 //! it is a loop that proves the training path works on a real file. The output says so rather than leaving a reader
 //! to assume.
 
+use llm_core::config;
 use llm_core::model::KvCache;
 use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
@@ -35,6 +36,68 @@ fn die(msg: &str) -> ! {
 fn number<T: std::str::FromStr>(argv: &[String], i: &mut usize) -> Option<T> {
     *i += 1;
     argv.get(*i).and_then(|v| v.parse().ok())
+}
+
+/// Bytes a step needs before it allocates anything: f32 weights, gradients and the two Adam moments, which is
+/// 16 B per parameter, plus the logits buffer and one activation slab per layer.
+///
+/// A floor, not a ceiling. It leaves out the flattened copy that `--epochs > 0` takes to count how many
+/// parameters moved, and the temporaries inside a step, so a run that fits the floor can still grow past it.
+fn mem_floor(params: usize, layers: usize, d: usize, vocab: usize, seq: usize) -> u64 {
+    let params = 16 * params as u64;
+    let logits = 4 * vocab as u64 * seq as u64;
+    let activations = 4 * layers as u64 * d as u64 * seq as u64 * 6;
+    params + logits + activations
+}
+
+/// `MemAvailable` in bytes, from `/proc/meminfo`; `LLM_RS_MEM_AVAILABLE` pins it first, because the refusal test
+/// needs a machine smaller than the one running it.
+fn mem_available() -> Option<u64> {
+    if let Some(v) = config::get().mem_available {
+        return Some(v);
+    }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// Refuse a run the machine cannot hold, before it takes a step.
+///
+/// The failure this replaces is the one in #287: eight blocks on an 8 GiB box were killed by the OOM killer at
+/// 158 s with nothing on either stream, so the only evidence was `signal 9`. Ten percent of headroom because
+/// `mem_floor` is a floor.
+fn check_mem(params: usize, layers: usize, d: usize, vocab: usize, seq: usize) {
+    let need = mem_floor(params, layers, d, vocab, seq);
+    match mem_available() {
+        Some(avail) => {
+            eprintln!(
+                "mem: need at least {} (16 B/param, logits, activations); {} available",
+                gb(need),
+                gb(avail)
+            );
+            if need + need / 10 > avail {
+                die(&format!(
+                    "this run needs at least {} and the machine has {} available. Lower --layers, train on a \
+                     shorter shard, or use a bigger machine.",
+                    gb(need),
+                    gb(avail)
+                ));
+            }
+        }
+        // Not knowing is not a reason to refuse: every non-Linux build lands here, and so does a /proc that
+        // cannot be read. The floor is still printed, so a run that dies has a number next to it.
+        None => eprintln!(
+            "mem: need at least {}; available memory unknown here",
+            gb(need)
+        ),
+    }
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -181,6 +244,13 @@ fn run_dense(parsed: &Args, path: &str) {
         cfg.warmup,
         cfg.lr_floor,
         input.len()
+    );
+    check_mem(
+        model.n_params(),
+        model.layers.len(),
+        model.d,
+        model.vocab,
+        input.len(),
     );
 
     let base_fingerprint = model.fingerprint();
@@ -395,6 +465,13 @@ fn run_mla(
     let input = seq[..seq.len() - 1].to_vec();
     let target = seq[1..].to_vec();
     let mask = vec![true; input.len()];
+    check_mem(
+        model.n_params(),
+        model.layers.len(),
+        model.d,
+        model.vocab,
+        input.len(),
+    );
 
     let before = model.flatten();
     let report = run(&mut model, &[(input, target, mask)], cfg);

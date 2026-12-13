@@ -98,6 +98,10 @@ pub struct Config {
     pub attn_pool: Option<usize>,
     /// `LLM_RS_PREFILL_BATCH`: tokens pushed through one weight pass, 1 disables it.
     pub prefill_batch: usize,
+    /// `LLM_RS_MEM_AVAILABLE`: pin what the machine reports as available, in bytes. The refusal in
+    /// `llm-train` has to be tested on a machine smaller than the one running the test, and
+    /// `/proc/meminfo` only ever describes the machine that runs it.
+    pub mem_available: Option<u64>,
 }
 
 fn read() -> Config {
@@ -166,6 +170,9 @@ fn read() -> Config {
             .map(|s| &*Box::leak(s.into_boxed_str())),
         kinds_verbose: std::env::var("LLM_RS_KINDS_VERBOSE").is_ok(),
         attn_pool: std::env::var("LLM_RS_ATTN_POOL")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+        mem_available: std::env::var("LLM_RS_MEM_AVAILABLE")
             .ok()
             .and_then(|v| v.parse().ok()),
         prefill_batch: std::env::var("LLM_RS_PREFILL_BATCH")
