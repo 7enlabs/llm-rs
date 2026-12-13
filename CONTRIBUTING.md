@@ -41,8 +41,11 @@ the `pre-push` column above describes nothing, and the push goes out unchecked u
 
 Every number in a PR body comes from a command that was actually run, and the body names the
 command. "Faster" without the two medians is not a claim. The production gate
-(`scripts/verify.sh`, `scripts/bench.sh`) reads a real model and measures bandwidth, so it runs on
-the work box, not on a shared runner; paste its output and say which machine.
+(`scripts/verify.sh`, `scripts/bench.sh`, `scripts/eval-sabotage.sh`) reads a real model and
+measures bandwidth or quality, so it runs on the work box, not on a shared runner; paste its
+output and say which machine. `eval-sabotage.sh` is the one that proves the eval still says no: it
+runs the shipped build and a deliberately degraded one, and fails when the wrong build does not
+lose by more than the noise floor.
 
 When a change is measured and does not pay, say so and remove it. A reverted experiment that was
 measured is worth more than a feature that was not.
