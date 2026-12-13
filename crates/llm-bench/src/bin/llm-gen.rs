@@ -103,11 +103,11 @@ fn main() {
     let load_s = t0.elapsed().as_secs_f64();
     let cfg = model.cfg.clone();
     let ctx = cfg.ctx.min(4096);
-    println!(
+    eprintln!(
         "loaded in {load_s:.1} s: {} layers, {} heads ({} kv), dim {}, vocab {}",
         cfg.n_layer, cfg.n_head, cfg.n_head_kv, cfg.n_embd, cfg.vocab
     );
-    println!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
+    eprintln!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
 
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -121,14 +121,14 @@ fn main() {
         None
     };
     if let Some(p) = &pool {
-        println!(
+        eprintln!(
             "threads: {} + caller ({} logical cores, {} left for the system)",
             p.size(),
             cores,
             cores - p.size() - 1
         );
     } else {
-        println!("threads: 1 of {cores} logical cores");
+        eprintln!("threads: 1 of {cores} logical cores");
     }
     // `--routing <file>`: one line per expert picked, `layer,index`, in the order the model touched them.
     let routing_path = args
@@ -180,10 +180,10 @@ fn main() {
             .map(|m| m.len() as f64 / 1e6)
             .unwrap_or(0.0);
         let kv_mb = (kv.k.len() + kv.v.len()) as f64 * 4.0 / 1e6;
-        println!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
+        eprintln!("mem model={model_mb:.1} MB kv={kv_mb:.1} MB ctx={ctx}");
     }
     let ids = tok.encode_prompt(prompt);
-    println!(
+    eprintln!(
         "prompt: {} chars -> {} tokens: {:?}",
         prompt.chars().count(),
         ids.len(),
@@ -210,16 +210,16 @@ fn main() {
                     start = common;
                     kv = saved.kv;
                     kv.len = common;
-                    println!(
+                    eprintln!(
                         "state: reusing {start} of {} saved tokens from {}",
                         saved.tokens.len(),
                         p.display()
                     );
                 } else {
-                    println!("state: {} shares no prefix, ignoring", p.display());
+                    eprintln!("state: {} shares no prefix, ignoring", p.display());
                 }
             }
-            Err(e) => println!("state: {} not loaded: {e}", p.display()),
+            Err(e) => eprintln!("state: {} not loaded: {e}", p.display()),
         }
     }
     // One position has to go through the model to produce logits, so a fully reused prompt still
@@ -487,12 +487,12 @@ fn main() {
                 }
                 let sizes = [8usize, 16, 32, 64];
                 let report = llm_core::expert_cache::simulate(&routing_log, &sizes);
-                println!(
+                eprintln!(
                     "routing: {} decisions, {} distinct experts -> {path}",
                     report.calls, report.distinct
                 );
                 for (size, hits, calls) in &report.by_size {
-                    println!(
+                    eprintln!(
                         "  cache {size:3}: {hits}/{calls} hits = {:.1}%",
                         *hits as f64 / (*calls).max(1) as f64 * 100.0
                     );
@@ -502,7 +502,7 @@ fn main() {
         }
     }
     let text = tok.decode(&out_ids);
-    println!(
+    eprintln!(
         "\n--- output ({:.2} s, {:.1} tok/s) ---",
         gen_s,
         out_ids.len() as f64 / gen_s.max(1e-9)
@@ -511,7 +511,7 @@ fn main() {
         println!("{}", llm_core::model::phase::dump());
     }
     println!("{text}");
-    println!(
+    eprintln!(
         "\nprefill {:.2} s for {} tokens ({:.1} tok/s), decode {} tokens",
         prefill_s,
         ids.len() - start,
@@ -523,12 +523,12 @@ fn main() {
         all.extend(out_ids.iter().copied());
         all.truncate(kv.len);
         match llm_core::state::save(p, &all, &kv) {
-            Ok(bytes) => println!(
+            Ok(bytes) => eprintln!(
                 "state: wrote {} tokens, {bytes} bytes to {}",
                 all.len(),
                 p.display()
             ),
-            Err(e) => println!("state: {} not written: {e}", p.display()),
+            Err(e) => eprintln!("state: {} not written: {e}", p.display()),
         }
     }
 }
