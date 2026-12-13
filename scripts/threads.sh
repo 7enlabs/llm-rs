@@ -21,7 +21,7 @@ for t in "${lv[@]}"; do : >"$tmp/$t"; done
 
 for _ in $(seq "$rounds"); do
   for t in "${lv[@]}"; do
-    v=$(LLM_RS_THREADS=$t "$gen" "$model" hi "$tokens" 0 2>/dev/null |
+    v=$(LLM_RS_THREADS=$t "$gen" "$model" hi "$tokens" 0 2>&1 >/dev/null |
       grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)
     [ -n "$v" ] && echo "$v" >>"$tmp/$t"
   done

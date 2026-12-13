@@ -203,6 +203,17 @@ fn gen_bin() -> PathBuf {
 
 /// Run `llm-gen`, returning stdout.
 fn run(gguf: &Path, prompt: &str, n: usize, extra: &[&str]) -> String {
+    let (s, _) = run_raw(gguf, prompt, n, extra);
+    // the last non-empty line that starts with the BPE marker is the decoded text
+    s.lines()
+        .rfind(|l| l.starts_with('\u{2581}'))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Run `llm-gen`, returning stdout and stderr separately: a test that cares which stream a line landed on
+/// cannot see that through `run`.
+fn run_raw(gguf: &Path, prompt: &str, n: usize, extra: &[&str]) -> (String, String) {
     // position 5 is the optional forced-token list; an empty string is how a caller skips it so a later flag
     // is not read as a token ("forced token \"--speculate\" is not a number" is what that mistake looks like)
     let out = Command::new(gen_bin())
@@ -219,12 +230,45 @@ fn run(gguf: &Path, prompt: &str, n: usize, extra: &[&str]) -> String {
         "llm-gen failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let s = String::from_utf8_lossy(&out.stdout).to_string();
-    // the last non-empty line that starts with the BPE marker is the decoded text
-    s.lines()
-        .rfind(|l| l.starts_with('\u{2581}'))
-        .unwrap_or("")
-        .to_string()
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// stdout carries the generation and nothing else.
+///
+/// A pipe, or a script that does `$(llm-gen ...)`, reads stdout. Loader lines, the output header and the timing
+/// footer are diagnostics: on stdout they arrive mixed with the answer, which is why this file's own `run` used
+/// to search for the BPE marker to find the text at all. They belong on stderr, where the device line already is.
+#[test]
+fn stdout_is_only_the_generated_text() {
+    let dir = scratch("stdout-only");
+    let gguf = write_gguf(&dir, 4, 3);
+    let (out, err) = run_raw(&gguf, "5 9", 8, &[]);
+    for banned in [
+        "loaded in",
+        "tokenizer:",
+        "threads:",
+        "mem model=",
+        "prompt:",
+        "--- output",
+        "prefill ",
+        "state:",
+    ] {
+        assert!(
+            !out.contains(banned),
+            "stdout carries the diagnostic {banned:?}:\n{out}"
+        );
+    }
+    assert!(
+        out.contains('\u{2581}'),
+        "the generation left stdout entirely:\n{out:?}"
+    );
+    assert!(
+        err.contains("loaded in"),
+        "the loader report should move to stderr, not disappear:\n{err:?}"
+    );
 }
 
 fn scratch(name: &str) -> PathBuf {

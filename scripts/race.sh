@@ -33,7 +33,7 @@ printf '%-8s %-10s %-10s %-8s\n' threads llm-rs llama.cpp ratio
 for t in 1 4; do
   ours=()
   for _ in $(seq "$repeats"); do
-    ours+=("$(LLM_RS_THREADS=$t "$gen" "$model" "hi" "$tokens" 0 2>/dev/null |
+    ours+=("$(LLM_RS_THREADS=$t "$gen" "$model" "hi" "$tokens" 0 2>&1 >/dev/null |
       grep -oE '[0-9.]+ tok/s' | head -1 | cut -d' ' -f1)")
   done
   theirs=$("$bench" -m "$model" -p 0 -n "$tokens" -r "$repeats" -t "$t" 2>/dev/null |
