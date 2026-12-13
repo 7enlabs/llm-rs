@@ -361,6 +361,61 @@ fn the_gate_keeps_the_output_identical() {
     );
 }
 
+/// The adaptive window changes how the draft is sized, never what the target emits.
+///
+/// The policy runs the same rounds on the same target passes; only `k` moves. If the output changes, the window
+/// reached into the verification path instead of the draft.
+#[test]
+fn the_adaptive_window_keeps_the_output_identical() {
+    let dir = scratch("spec-adaptive-eq");
+    let gguf = write_gguf(&dir, 4, 17);
+    let greedy = run(&gguf, "5 9", 12, &[]);
+    let (_, err) = run_raw(&gguf, "5 9", 12, &["--speculate", "4", "--spec-floor", "0"]);
+    let (adaptive, err_adaptive) = run_raw(
+        &gguf,
+        "5 9",
+        12,
+        &["--speculate", "4", "--spec-adaptive", "--spec-floor", "0"],
+    );
+    // `run` returns the last line without its newline, `run_raw` keeps it: compare the text, not the terminator
+    assert_eq!(
+        adaptive.trim_end(),
+        greedy,
+        "adaptive output changed: {adaptive:?}"
+    );
+    assert!(
+        err_adaptive.contains("draft window:"),
+        "the policy reported nothing on stderr: {err_adaptive:?}"
+    );
+    assert!(
+        !err.contains("draft window:"),
+        "a fixed window reported a policy it does not have: {err:?}"
+    );
+}
+
+/// `--spec-adaptive` reads `--speculate` as its ceiling, so on its own it has nothing to measure and must say so
+/// rather than draft one token and call that adaptive.
+#[test]
+fn adaptive_without_a_ceiling_is_rejected() {
+    let dir = scratch("spec-adaptive-ceiling");
+    let gguf = write_gguf(&dir, 4, 19);
+    let out = std::process::Command::new(gen_bin())
+        .arg(&gguf)
+        .arg("5 9")
+        .arg("4")
+        .arg("0")
+        .arg("")
+        .arg("--spec-adaptive")
+        .output()
+        .expect("run llm-gen");
+    assert_eq!(out.status.code(), Some(2), "not rejected: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--spec-adaptive needs"),
+        "wrong message: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A model file that is not a gguf must fail loudly rather than produce text.
 #[test]
 fn a_bad_model_is_an_error_not_output() {
