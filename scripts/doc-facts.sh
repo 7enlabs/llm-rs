@@ -13,8 +13,22 @@ out=${1:-FACTS.md}
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 
-lib_tests=$(cargo test --release --workspace --lib -- --list 2>/dev/null | grep -c ': test$')
-bin_tests=$(cargo test --release --workspace --bins -- --list 2>/dev/null | grep -c ': test$')
+# A count taken from a failed build reads as 0 and gets committed as a fact. Both the
+# build and the parse have to succeed, and a listing with no tests is always a mistake.
+count_tests() {
+  local out n
+  out=$(cargo test --release --workspace "$@" -- --list 2>/dev/null) \
+    || { echo "error: cargo test $* failed, so the count would be a guess" >&2; exit 1; }
+  n=$(printf '%s\n' "$out" | grep -c ': test$' || true)
+  if [ "$n" -eq 0 ]; then
+    echo "error: cargo test $* listed no tests" >&2
+    exit 1
+  fi
+  printf '%s' "$n"
+}
+
+lib_tests=$(count_tests --lib) || exit 1
+bin_tests=$(count_tests --bins) || exit 1
 packages=$(grep -c '^\[\[package\]\]' Cargo.lock)
 bins=$(ls crates/*/src/bin/*.rs 2>/dev/null | sed 's#crates/[^/]*/src/bin/##; s#\.rs$##' | sort | tr '\n' ' ')
 envs=$(grep -rhoE 'LLM_RS_[A-Z0-9_]+' crates/llm-core/src/config.rs | sort -u)
