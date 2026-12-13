@@ -1,6 +1,6 @@
 //! Train the dense training stack on a real checkpoint, and report numbers a gate can use.
 //!
-//! usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens "1,2,3"] [--eval]
+//! usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens "1,2,3"] [--eval]
 //!
 //! What this does: loads the first `--layers` layers of a gguf into `train::Model`, runs `train::run` on one short
 //! sequence, and prints the loss series, the gradient norms, and how many parameters moved. With `--eval` it also
@@ -27,6 +27,16 @@ fn die(msg: &str) -> ! {
     std::process::exit(2);
 }
 
+/// The value after a numeric flag, or `None` when the argument is missing or unparsable. Every flag has the same
+/// shape (step the index, parse), and spelling that out per flag pushed `parse_args` past the scanner's length
+/// limit. What a missing value means stays at the call site: `--epochs` keeps its default so a typo cannot turn
+/// the loop into zero steps, while `--limit` and `--seed` stop the run because a silent default there would train
+/// on a range nobody asked for.
+fn number<T: std::str::FromStr>(argv: &[String], i: &mut usize) -> Option<T> {
+    *i += 1;
+    argv.get(*i).and_then(|v| v.parse().ok())
+}
+
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
     let mut best_v = f32::NEG_INFINITY;
@@ -43,14 +53,14 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--tokens ***] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--eval]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens ***] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--eval]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--tokens *** [--eval]");
+        die("usage: llm-train <model.gguf> [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--tokens *** [--eval]");
     }
     let path = &argv[1];
 
@@ -139,8 +149,6 @@ fn run_dense(parsed: &Args, path: &str) {
     let lora = parsed.lora;
     let save = parsed.save.as_deref();
     let load = parsed.load.as_deref();
-    let quant_q4k = parsed.quant_q4k;
-    let merge = parsed.merge.as_deref();
     let seed = parsed.seed;
     let shard = parsed.shard.as_deref();
     let limit = parsed.limit;
@@ -167,9 +175,11 @@ fn run_dense(parsed: &Args, path: &str) {
         model.n_params()
     );
     println!(
-        "run: epochs={} lr={} seq={} tokens",
+        "run: epochs={} lr={} warmup={} floor={} seq={} tokens",
         cfg.epochs,
         cfg.lr,
+        cfg.warmup,
+        cfg.lr_floor,
         input.len()
     );
 
@@ -204,6 +214,13 @@ fn run_dense(parsed: &Args, path: &str) {
     // Only when there are steps to take: the copy is one more full model (3 GB at 751 M parameters), and a run
     // that trains nothing (--epochs 0, the path used to convert a file) has nothing to compare against.
     let before_params = (cfg.epochs > 0).then(|| model.flatten());
+    // The held-out shard is the one number that separates learning from memorising: a loss that falls on the
+    // training sequence alone can be that sequence being absorbed. Measured on both sides of one run, because
+    // two separate runs are two different models and their numbers are not a before and an after.
+    let eval_window = 64usize;
+    let eval_before = eval_ids
+        .as_deref()
+        .and_then(|ids| eval_ppl(&model, ids, eval_window));
     let report = run(&mut model, &[(input, target, mask)], cfg);
     let moved = match &before_params {
         Some(before) => {
@@ -219,12 +236,38 @@ fn run_dense(parsed: &Args, path: &str) {
 
     print_report(&report, moved, base_params);
 
-    if let Some(adapter) = merge {
+    if let Some(before) = eval_before {
+        let after = eval_ids
+            .as_deref()
+            .and_then(|ids| eval_ppl(&model, ids, eval_window));
+        match after {
+            Some(after) => println!(
+                "eval: ppl {before:.4} -> {after:.4} ({:+.4}, window {eval_window})",
+                after - before
+            ),
+            None => println!("eval: ppl {before:.4} before, too short for a window after"),
+        }
+    }
+
+    finish_run(&mut model, parsed, path);
+}
+
+/// Everything after the steps: fold an adapter, write the file, re-eval what was written, and say what the run
+/// was. Split from `run_dense` because it is a second job with its own failure modes (an adapter that does not
+/// fit, a merged model nobody asked to save), and because one function that both trains and writes is the kind
+/// the scanner flags.
+fn finish_run(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    parsed: &Args,
+    path: &str,
+) {
+    let save = parsed.save.as_deref();
+    if let Some(adapter) = parsed.merge.as_deref() {
         let lora = match llm_core::lora::Lora::load(adapter) {
             Ok(l) => l,
             Err(e) => die(&format!("load adapter {adapter}: {e}")),
         };
-        let (folded, unmatched) = llm_core::train::merge_lora(&mut model, &lora);
+        let (folded, unmatched) = llm_core::train::merge_lora(model, &lora);
         println!("merged: {folded} updates from {adapter}");
         if !unmatched.is_empty() {
             // Named, not counted: an adapter that does not fit this checkpoint is the common failure, and which
@@ -240,10 +283,10 @@ fn run_dense(parsed: &Args, path: &str) {
         }
     }
     if let Some(out) = &save {
-        save_model(&model, path, out, quant_q4k);
+        save_model(model, path, out, parsed.quant_q4k);
     }
 
-    if eval {
+    if parsed.eval {
         // Eval the file that was just written when there is one, since that is the model this run produced. Falling
         // back to the source is what made the two numbers describe different models before `--save` existed.
         let target = save.unwrap_or(path);
@@ -259,7 +302,7 @@ fn run_dense(parsed: &Args, path: &str) {
 
     // Only when this run actually updated the whole model. A `--merge` run with no steps folded an adapter into a
     // frozen base, and telling the reader every parameter was trained there is simply false.
-    if cfg.epochs > 0 {
+    if parsed.cfg.epochs > 0 {
         println!("note: every parameter was trained; this is not LoRA, so it is not fine-tuning in the #99 sense");
     }
 }
@@ -759,17 +802,12 @@ fn parse_args(argv: &[String]) -> Args {
                 i += 1;
                 a.layers = argv.get(i).and_then(|v| v.parse().ok());
             }
-            "--epochs" => {
-                i += 1;
-                a.cfg.epochs = argv
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(a.cfg.epochs);
-            }
-            "--lr" => {
-                i += 1;
-                a.cfg.lr = argv.get(i).and_then(|v| v.parse().ok()).unwrap_or(a.cfg.lr);
-            }
+            "--epochs" => a.cfg.epochs = number(argv, &mut i).unwrap_or(a.cfg.epochs),
+            "--lr" => a.cfg.lr = number(argv, &mut i).unwrap_or(a.cfg.lr),
+            // `TrainConfig` has carried a warmup and a decay floor since `train::optim::lr_at` landed, but the CLI
+            // could never set either, so every run was a flat rate with no ramp. These two flags are the whole gap.
+            "--warmup" => a.cfg.warmup = number(argv, &mut i).unwrap_or(a.cfg.warmup),
+            "--lr-floor" => a.cfg.lr_floor = number(argv, &mut i).unwrap_or(a.cfg.lr_floor),
             "--tokens" => {
                 i += 1;
                 a.tokens = argv.get(i).map(|v| {
@@ -793,25 +831,14 @@ fn parse_args(argv: &[String]) -> Args {
                 }
             }
             "--eval-limit" => {
-                i += 1;
-                a.eval_limit = argv
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| die("--eval-limit needs a number"));
+                a.eval_limit =
+                    number(argv, &mut i).unwrap_or_else(|| die("--eval-limit needs a number"));
             }
             "--limit" => {
-                i += 1;
-                a.limit = argv
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| die("--limit needs a number"));
+                a.limit = number(argv, &mut i).unwrap_or_else(|| die("--limit needs a number"))
             }
             "--seed" => {
-                i += 1;
-                a.seed = argv
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| die("--seed needs a number"));
+                a.seed = number(argv, &mut i).unwrap_or_else(|| die("--seed needs a number"))
             }
             "--lora" => {
                 i += 1;
