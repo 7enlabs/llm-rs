@@ -26,6 +26,9 @@ pub struct RunReport {
     /// The gradient norm before clipping at every step, so a run that only survives because clipping is loud can
     /// be seen rather than inferred.
     pub grad_norm: Vec<f32>,
+    /// The learning rate the update at each step actually used, after the warmup and the decay were applied. A loss
+    /// that climbs is either the rate or the data, and without this series the reader cannot tell which.
+    pub lr: Vec<f32>,
     /// How many steps ran. Less than asked when the data ran out.
     pub steps: usize,
 }
@@ -123,6 +126,7 @@ where
 
     let mut loss = Vec::with_capacity(total_steps);
     let mut grad_norm = Vec::with_capacity(total_steps);
+    let mut lr_used = Vec::with_capacity(total_steps);
     let mut steps = 0usize;
 
     for _ in 0..cfg.epochs {
@@ -161,6 +165,7 @@ where
                 cfg.lr,
                 cfg.lr_floor,
             );
+            lr_used.push(opt.lr);
             let mut params = model.flatten();
             opt.step(&mut params, &flat);
             model.unflatten(&params);
@@ -174,6 +179,7 @@ where
     let report = RunReport {
         loss,
         grad_norm,
+        lr: lr_used,
         steps,
     };
     (report, adam)
@@ -319,6 +325,57 @@ mod tests {
             r.grad_norm[0] > 1e-6,
             "reported norm {} is at the clip, so it was measured after it",
             r.grad_norm[0]
+        );
+    }
+
+    /// The rate every update used is in the report and follows the schedule the config asked for: the warmup at
+    /// the start, the peak at its end, then the cosine down. Without this a climbing loss is a guess between a
+    /// bad rate and bad data.
+    #[test]
+    fn the_report_carries_the_rate_each_step_used() {
+        let mut m = stack(8, 8, 1);
+        let cfg = TrainConfig {
+            epochs: 4,
+            lr: 1.0,
+            warmup: 2,
+            lr_floor: 0.1,
+            ..TrainConfig::default()
+        };
+        let b = batch();
+        let r = run(&mut m, &[b], &cfg);
+        assert_eq!(r.steps, 4);
+        assert_eq!(r.lr.len(), 4, "one rate per step");
+        assert!(
+            (r.lr[0] - 0.5).abs() < 1e-6,
+            "first warmup step: {}",
+            r.lr[0]
+        );
+        assert!(
+            (r.lr[1] - 1.0).abs() < 1e-6,
+            "end of warmup must be the peak: {}",
+            r.lr[1]
+        );
+        assert!(
+            (r.lr[2] - 1.0).abs() < 1e-6,
+            "decay must start at the peak: {}",
+            r.lr[2]
+        );
+        assert!(
+            r.lr[1] > r.lr[0],
+            "the warmup must ramp up: {:?}",
+            &r.lr[..2]
+        );
+        for w in r.lr[cfg.warmup as usize..].windows(2) {
+            assert!(w[1] <= w[0] + 1e-7, "lr rose after the warmup: {w:?}");
+        }
+        // `lr_at` reaches the floor at step == total, which a run of `total` steps never takes: the last update
+        // sits on the cosine, and the test says so rather than pretending the floor was reached.
+        let mid = 0.1 + 0.9 * 0.5;
+        assert!(
+            (r.lr[3] - mid).abs() < 1e-6,
+            "last update must be on the cosine at {}: {}",
+            mid,
+            r.lr[3]
         );
     }
 }
