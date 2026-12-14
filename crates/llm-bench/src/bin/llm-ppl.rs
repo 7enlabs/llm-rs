@@ -104,8 +104,7 @@ fn main() {
     }
     let take = ids.len().min(max_tokens);
     let ids = &ids[..take];
-    let input: Vec<usize> = ids[..ids.len() - 1].to_vec();
-    let target: Vec<usize> = ids[1..].to_vec();
+    let (input, target) = input_and_targets(ids);
 
     println!(
         "model: d={} vocab={} layers={} params={}",
@@ -127,6 +126,17 @@ fn main() {
 
 /// Mean negative log likelihood of `target` under `logits`, or `None` when it is not finite.
 ///
+/// The logit at position `i` predicts the token at `i + 1`, so the input is the sample without its last token and
+/// the target is the sample without its first. Both slices are cut here, in one place, because the whole point of
+/// the shift is easy to lose at a call site.
+fn input_and_targets(ids: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    assert!(
+        ids.len() >= 2,
+        "a sample of one token has no next token to predict"
+    );
+    (ids[..ids.len() - 1].to_vec(), ids[1..].to_vec())
+}
+
 /// `masked_loss` scores `logits[i]` against `targets[i]`, which is the training convention: the target is already
 /// shifted, so the caller passes `ids[1..]`. Passing `ids` unchanged makes every position predict itself, the loss
 /// comes out above `ln(vocab)` and the perplexity reads as millions. That is what this function exists to keep in
@@ -180,6 +190,20 @@ mod tests {
     }
 
     /// A perfect prediction gives perplexity 1, a uniform one gives the vocabulary size.
+    /// The two slices the loss runs on: every logit is scored against the token after it, never against itself.
+    #[test]
+    fn the_targets_start_one_token_after_the_inputs() {
+        let ids = [5usize, 6, 7, 8];
+        let (input, target) = input_and_targets(&ids);
+        assert_eq!(input, vec![5, 6, 7]);
+        assert_eq!(target, vec![6, 7, 8]);
+        assert_eq!(input.len(), target.len());
+        assert_ne!(
+            target[0], input[0],
+            "the first target must not be the first input"
+        );
+    }
+
     #[test]
     fn perplexity_bounds_hold() {
         let vocab = 64usize;

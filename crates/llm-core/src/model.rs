@@ -4642,6 +4642,44 @@ mod tests {
         }
     }
 
+    /// A QK norm that is present has to move the answer, or the two paths can agree while both skip it.
+    ///
+    /// The test above compares `forward_layers` with `forward`, so a change that drops the norm from both leaves it
+    /// green: agreement proves the two paths match, not that either one applies the norm. Two tokens because one
+    /// key makes the softmax a constant, and a non-uniform weight because a uniform scale cancels inside the norm.
+    #[test]
+    fn a_qk_norm_in_the_engine_moves_the_logits() {
+        let hd = tiny_llama().cfg.head_dim;
+        let w: Vec<f32> = (0..hd).map(|i| 0.2 + i as f32 * 0.31).collect();
+        let logits = |m: &Model| {
+            let kvw = m.cfg.n_head_kv * m.cfg.head_dim;
+            let mut kv = Kv::half(m.cfg.n_layer, 8, kvw, kvw);
+            let _ = m.forward(3, 0, &mut kv);
+            m.forward(5, 1, &mut kv)
+        };
+        let base = logits(&tiny_llama());
+        for (name, q, k) in [
+            ("q_norm", Some(w.clone()), None),
+            ("k_norm", None, Some(w.clone())),
+        ] {
+            let mut m = tiny_llama();
+            for l in m.layers.iter_mut() {
+                l.q_norm = q.clone();
+                l.k_norm = k.clone();
+            }
+            let got = logits(&m);
+            let moved = base
+                .iter()
+                .zip(&got)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                moved > 1e-3,
+                "{name} moved the engine's logits by only {moved}, so it is not applied"
+            );
+        }
+    }
+
     #[test]
     fn partial_rope_rotates_only_the_head_prefix() {
         let before = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
