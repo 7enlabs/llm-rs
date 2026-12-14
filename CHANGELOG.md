@@ -17,6 +17,11 @@ in measured speed, not every commit.
 - A round-trip test saves the fixture and holds the engine's logits to the ones it read from the original file.
 - Two tests in `train/attn.rs` pin that the block applies `attn_q_norm` / `attn_k_norm` and that it rotates with the
   layout its architecture declares, and that both agree with the engine's `rope_style`.
+- `a_qk_norm_in_the_engine_moves_the_logits` closes a hole in the older QK-norm test: that one compared `forward`
+  with `forward_layers`, so a change that dropped the norm from both stayed green. It removes each norm separately
+  and requires the logits to move.
+- `llm-ppl` cuts its input and target slices in one function, `input_and_targets`, with a test on the pair, so the
+  shift lives in a place a test can see rather than in two lines inside `main`.
 - A parity test reads one Qwen3-shaped checkpoint down both paths, the inference engine and the training
   stack, and holds each against an f64 reference written out in the test. On the fixture the training
   stack matches the reference to 0.0000 and the engine stays within 0.1549 logits of 10.53, which is its
