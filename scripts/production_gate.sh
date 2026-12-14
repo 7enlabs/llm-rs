@@ -197,7 +197,7 @@ t4s=""
 c_before=$(calibrate)
 ceiling=${c_before:-$ceiling}
 for _ in 1 2 3 4 5; do
-  one=$(LLM_RS_THREADS=4 "$gen" "$model" "$prompt" 1 0 2>/dev/null |
+  one=$(LLM_RS_THREADS=4 "$gen" "$model" "$prompt" 1 0 2>&1 |
     grep -oE 'prefill [0-9.]+ s' | head -1 | grep -oE '[0-9.]+')
   [ -z "$one" ] && continue
   if [ -z "$t4s" ] || python3 -c "import sys; raise SystemExit(0 if $one < $t4s else 1)"; then
@@ -282,11 +282,16 @@ rm -rf "$lg"
 
 # T5: peak memory against the model size
 # The budget is what the engine itself declares: packed model plus KV cache for the context in use.
-budget=$(LLM_RS_MEM=1 "$gen" "$model" "hi" 1 0 2>/dev/null | grep '^mem ' | head -1)
+budget=$(LLM_RS_MEM=1 "$gen" "$model" "hi" 1 0 2>&1 | grep '^mem ' | head -1)
 model_mb=$(printf '%s' "$budget" | grep -oE 'model=[0-9.]+' | cut -d= -f2)
 kv_mb=$(printf '%s' "$budget" | grep -oE 'kv=[0-9.]+' | cut -d= -f2)
-[ -n "$model_mb" ] || model_mb=$(python3 -c "import os; print(f'{os.path.getsize(\"$model\")/1048576:.1f}')")
-[ -n "$kv_mb" ] || kv_mb=0
+# No fallback to the size of the model file. That fallback printed 1.30x once, because #288 moved
+# the engine's mem line to stderr and the KV term silently became zero: the gate then divided the
+# real RSS by the model file alone and failed a run whose true ratio was 0.57. A budget the engine
+# did not print is unknown, and unknown is not a number this gate may invent.
+if [ -z "$model_mb" ] || [ -z "$kv_mb" ]; then
+  fail "T5 peak RSS over model plus KV" "no mem line from the engine, budget unknown"
+else
 rss_kb=$(python3 - "$gen" "$model" <<'EOF'
 import resource, subprocess, sys
 subprocess.run([sys.argv[1], sys.argv[2], "hi", "16", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -302,6 +307,7 @@ if [ -n "$rss_kb" ]; then
   fi
 else
   fail "T5 peak RSS over model plus KV" "no reading"
+fi
 fi
 
 # T7: the repository's own correctness tests
