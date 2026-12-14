@@ -398,3 +398,36 @@ fn two_tokens_keep_the_two_paths_inside_the_q8_envelope() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The writer is half of the same contract: a checkpoint that trains, merges and saves must come back through the
+/// engine saying the same thing. The writer once emitted `d x d` for `attn_q`, which is wrong for any head wider
+/// than `d / n_head`, and it once dropped the QK-norm vectors; both showed up only after a save, on a file the
+/// engine refused or read differently. This test saves the fixture and compares logits across the round trip.
+#[test]
+fn a_saved_checkpoint_reads_back_with_the_same_logits() {
+    let d = scratch("round-trip");
+    let f = fixture(&d);
+    let src = f.path.to_str().expect("utf-8 path");
+    let out = d.join("saved.gguf");
+    let model = llm_core::train::load_for_training(src, None).expect("load the fixture");
+    llm_core::train::save_for_training(&model, src, out.to_str().expect("utf-8 path"))
+        .expect("save the fixture back out");
+
+    let ids = [TOKEN, 11];
+    let before = engine_logits(&f.path, &ids);
+    let after = engine_logits(&out, &ids);
+    let diff = max_abs_diff(&before, &after);
+    let scale = before.iter().fold(0.0f32, |a, v| a.max(v.abs())) as f64;
+    let t_before = train_logits(&f.path, &ids);
+    let t_after = train_logits(&out, &ids);
+    eprintln!(
+        "round trip: engine {diff:.6} / train {:.6} on logits of {scale:.3}",
+        max_abs_diff(&t_before, &t_after)
+    );
+
+    assert!(
+        (diff as f64) < scale * 1e-4,
+        "saving the fixture moved the engine's logits by {diff} on logits of {scale:.3}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
