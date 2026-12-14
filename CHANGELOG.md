@@ -4,6 +4,15 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
+## Unreleased
+
+### Speed
+- Worker threads are no longer pinned to fixed cores by default. On the shared 16-thread box with
+  four workers and `q4k.gguf`, prefill reads 201.5-227.7 tok/s unpinned against 161.2-223.4 pinned,
+  and decode 70.7-73.4 against 56.4-72.9, where four of ten pinned runs read 21% low. The workers
+  held their cores while the caller stayed free, so the caller landed on a worker's core and took a
+  slice of it at every token. `LLM_RS_PIN=1` brings the pinned layout back.
+
 ## 0.2.1 - 2026-12-12
 
 ### Release
