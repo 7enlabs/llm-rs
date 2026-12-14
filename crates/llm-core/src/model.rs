@@ -6232,14 +6232,12 @@ mod mv_t_tests {
         assert!(worst < 1e-6, "0.5 + 0.5 must land on 1.0, off by {worst}");
     }
 
-    /// A one-layer llama file written by hand, so the gguf side can be read on a real file: the pure rule
-    /// below is tested without one, and a rule the loader never calls would pass those tests and still
-    /// rotate every gguf at the plain angles.
+    /// A one-layer llama file written by hand: the rule above can be tested without a file, and a rule the
+    /// loader never calls would pass those tests and still rotate every gguf at the plain angles.
     fn write_gguf_llama(path: &str, scaling: Option<(&str, f64)>) {
-        // 256 is the smallest hidden size this engine's Q4_K path accepts, so the fixture pays for it in
-        // bytes rather than fighting the loader with a shape it refuses.
-        const N_EMBD: usize = 256;
-        const VOCAB: usize = 256;
+        // 256 is the smallest hidden size this engine's Q4_K path accepts, so the fixture pays for it in bytes
+        // rather than fighting the loader with a shape it refuses.
+        const N: usize = 256;
         fn vals(seed: u32, n: usize) -> Vec<f32> {
             let mut st = seed;
             (0..n)
@@ -6249,100 +6247,43 @@ mod mv_t_tests {
                 })
                 .collect()
         }
-        let embd = vals(1, N_EMBD * VOCAB);
-        let head = vals(2, N_EMBD * VOCAB);
-        let norm = vec![1.0f32; N_EMBD];
-        let wq = vals(3, N_EMBD * N_EMBD);
-        let wk = vals(4, N_EMBD * N_EMBD);
-        let wv = vals(5, N_EMBD * N_EMBD);
-        let wo = vals(6, N_EMBD * N_EMBD);
-        let gate = vals(7, N_EMBD * N_EMBD);
-        let up = vals(8, N_EMBD * N_EMBD);
-        let down = vals(9, N_EMBD * N_EMBD);
-
-        let t = |name: &'static str, dims: &'static [u64], data: &'static [f32]| {
-            crate::gguf_write::Tensor {
+        let embd = vals(1, N * N);
+        let out = vals(2, N * N);
+        let norm = vec![1.0f32; N];
+        let blocks = [
+            "blk.0.attn_norm.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_norm.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ];
+        let rows: Vec<Vec<f32>> = (3..3 + blocks.len() as u32).map(|s| vals(s, N * N)).collect();
+        let mut ts = vec![
+            ("token_embd.weight", &[256, 256][..], embd.as_slice()),
+            ("output.weight", &[256, 256][..], out.as_slice()),
+            ("output_norm.weight", &[256][..], norm.as_slice()),
+        ];
+        for (i, name) in blocks.iter().enumerate() {
+            if name.contains("norm") {
+                ts.push((name, &[256][..], norm.as_slice()));
+            } else {
+                ts.push((name, &[256, 256][..], rows[i].as_slice()));
+            }
+        }
+        let tensors: Vec<_> = ts
+            .iter()
+            .map(|(name, dims, data)| crate::gguf_write::Tensor {
                 name,
                 dims,
                 data,
                 quantised: None,
-            }
-        };
-        let _ = &t;
-        let tensors = [
-            crate::gguf_write::Tensor {
-                name: "token_embd.weight",
-                dims: &[256, 256],
-                data: &embd,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "output.weight",
-                dims: &[256, 256],
-                data: &head,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "output_norm.weight",
-                dims: &[256],
-                data: &norm,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.attn_norm.weight",
-                dims: &[256],
-                data: &norm,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.attn_q.weight",
-                dims: &[256, 256],
-                data: &wq,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.attn_k.weight",
-                dims: &[256, 256],
-                data: &wk,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.attn_v.weight",
-                dims: &[256, 256],
-                data: &wv,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.attn_output.weight",
-                dims: &[256, 256],
-                data: &wo,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.ffn_norm.weight",
-                dims: &[256],
-                data: &norm,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.ffn_gate.weight",
-                dims: &[256, 256],
-                data: &gate,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.ffn_up.weight",
-                dims: &[256, 256],
-                data: &up,
-                quantised: None,
-            },
-            crate::gguf_write::Tensor {
-                name: "blk.0.ffn_down.weight",
-                dims: &[256, 256],
-                data: &down,
-                quantised: None,
-            },
-        ];
+            })
+            .collect();
+
         let mut meta: Vec<(&str, Value)> = vec![
             ("general.architecture", Value::Str("llama".to_string())),
             ("llama.embedding_length", Value::U(256)),
