@@ -933,22 +933,28 @@ mod block_tests {
         let (d, n_head, t) = (8usize, 2usize, 2usize);
         let hd = d / n_head;
         let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 320 + i as u64, -1.5, 1.5)).collect();
-        let plain = block(d, n_head);
-        let mut normed = block(d, n_head);
-        normed.q_norm = Some(vals(hd, 330, -0.9, 0.9));
-        normed.k_norm = Some(vals(hd, 340, -0.9, 0.9));
-        let a = plain.forward(&xs, 1e-6).out;
-        let b = normed.forward(&xs, 1e-6).out;
-        let moved = b
-            .iter()
-            .flatten()
-            .zip(a.iter().flatten())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            moved > 1e-3,
-            "q_norm and k_norm moved the block output by only {moved}, so the vectors are not being applied"
-        );
+        let a = block(d, n_head).forward(&xs, 1e-6).out;
+        // Each vector on its own: with both set, dropping one still leaves the other moving the output, and the
+        // test would stay green on exactly the loader bug it is here to catch.
+        for (name, q, k) in [
+            ("q_norm", Some(vals(hd, 330, -0.9, 0.9)), None),
+            ("k_norm", None, Some(vals(hd, 340, -0.9, 0.9))),
+        ] {
+            let mut m = block(d, n_head);
+            m.q_norm = q;
+            m.k_norm = k;
+            let b = m.forward(&xs, 1e-6).out;
+            let moved = b
+                .iter()
+                .flatten()
+                .zip(a.iter().flatten())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                moved > 1e-3,
+                "{name} moved the block output by only {moved}, so the vector is not applied"
+            );
+        }
     }
 
     /// The training rotation and the engine rotation must pair the same values, for every architecture either side

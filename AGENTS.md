@@ -8,6 +8,11 @@ does not repeat what the code already says.
 `scripts/check-all.sh` runs every gate in order and stops at the first failure;
 `scripts/pre-push.sh` runs the fast subset. A patch that skips these is not read.
 
+A test that guards a fixed bug has to be able to fail. `scripts/check-guards.sh`
+puts each known bug back, runs the one test that should catch it, and calls the
+guard blind if it stays green. Run it after changing a regression test or the
+code it covers, and add a case when you fix a bug.
+
 ## Where behavior is defined
 
 | Question | File |
