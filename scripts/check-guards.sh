@@ -2,7 +2,7 @@
 # Every bug in the 09/12 note has a test. This script proves each test can actually fail: it puts the bug back,
 # runs the one test that is supposed to catch it, and reports the guard as blind if the test stays green.
 #
-#   scripts/check-guards.sh          # all eleven cases
+#   scripts/check-guards.sh          # all fourteen cases
 #   scripts/check-guards.sh rope     # only cases whose name contains "rope"
 #
 # A green test next to a live bug is the failure mode this catches. Two guards in this repo were exactly that:
@@ -151,6 +151,24 @@ gate hf_rope_refusal crates/llm-core/src/hf_model.rs \
     'Some(s) if s.kind == "linear" => {' \
     'Some(s) if true => {' 1 \
     -p llm-core --lib an_unapplied_rope_scale_is_refused_by_name
+
+# 12. `linear` was read and thrown away: the rule returns the factor instead of the position it divides by.
+gate gguf_rope_rule crates/llm-core/src/model.rs \
+    'Ok(1.0 / factor as f32)' \
+    'Ok(1.0)' 1 \
+    -p llm-core --lib a_gguf_linear_scale_divides_the_position
+
+# 13. The gguf loader kept the field at 1.0, so the block in the file reached nothing.
+gate gguf_rope_loader crates/llm-core/src/model.rs \
+    'let rope_pos_scale = rope_pos_scale_for(&g.kv, &arch)?;' \
+    'let rope_pos_scale = 1.0;' 1 \
+    -p llm-core --lib a_gguf_linear_scale_reaches_the_angles
+
+# 14. The rotation truncated the fractional position a linear factor produces, which is the same as no factor.
+gate gguf_rope_forward crates/llm-core/src/model.rs \
+    'let theta = pos / base.powf((2 * i) as f32 / dim as f32);' \
+    'let theta = pos.trunc() / base.powf((2 * i) as f32 / dim as f32);' 1 \
+    -p llm-core --lib a_half_position_rotates_to_between_its_neighbours
 
 echo
 if [ ${#blind[@]} -gt 0 ] || [ ${#broken[@]} -gt 0 ]; then
