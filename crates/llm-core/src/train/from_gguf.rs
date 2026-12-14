@@ -348,9 +348,13 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
             vec![d as u64, kvw as u64],
             layer.attn.wv.as_slice(),
         ));
+        // Dims are `[cols, rows]`, and `wo` is `d` rows of `qw` columns. Writing `[d, qw]` here read as `qw`
+        // rows of `d` columns, a transposed matrix that the engine multiplies happily and the training loader
+        // never notices, because it takes the row width from the architecture instead of the header. On
+        // Qwen3-0.6B `qw` is 2048 and `d` is 1024, so a saved checkpoint was unreadable to the engine.
         named.push((
             b("attn_output.weight"),
-            vec![d as u64, qw as u64],
+            vec![qw as u64, d as u64],
             layer.attn.wo.as_slice(),
         ));
         // the training layer holds one expert, which is the dense FFN

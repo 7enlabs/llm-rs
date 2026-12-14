@@ -6,7 +6,17 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Fixes
+- Saving a trained checkpoint wrote `attn_output.weight` as `[d, q_dim]` when GGUF dims are `[cols, rows]`. On any
+  file whose head is wider than `d / n_head` the engine then multiplied a transposed matrix: logits on the fixture
+  moved by 10.619373 of a 8.730 scale after a save that the training loader read back correctly, so nothing in
+  training noticed. Saving is now byte-faithful, checked by saving a fixture and comparing the engine's logits
+  before and after the round trip.
+
 ### Tests
+- A round-trip test saves the fixture and holds the engine's logits to the ones it read from the original file.
+- Two tests in `train/attn.rs` pin that the block applies `attn_q_norm` / `attn_k_norm` and that it rotates with the
+  layout its architecture declares, and that both agree with the engine's `rope_style`.
 - A parity test reads one Qwen3-shaped checkpoint down both paths, the inference engine and the training
   stack, and holds each against an f64 reference written out in the test. On the fixture the training
   stack matches the reference to 0.0000 and the engine stays within 0.1549 logits of 10.53, which is its
