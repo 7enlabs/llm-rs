@@ -6261,7 +6261,9 @@ mod mv_t_tests {
             "blk.0.ffn_up.weight",
             "blk.0.ffn_down.weight",
         ];
-        let rows: Vec<Vec<f32>> = (3..3 + blocks.len() as u32).map(|s| vals(s, N * N)).collect();
+        let rows: Vec<Vec<f32>> = (3..3 + blocks.len() as u32)
+            .map(|s| vals(s, N * N))
+            .collect();
         let mut ts = vec![
             ("token_embd.weight", &[256, 256][..], embd.as_slice()),
             ("output.weight", &[256, 256][..], out.as_slice()),
