@@ -49,10 +49,15 @@ pub struct Config {
     pub expert_stream: bool,
     /// `LLM_RS_NO_REPACK`: keep the plain per-row Q8_0 layout, for A/B runs.
     pub repack: bool,
-    /// `LLM_RS_NO_PIN`: leave worker threads where the scheduler put them, for A/B runs.
+    /// `LLM_RS_PIN`: pin each worker to its own core. Off by default.
     ///
-    /// On a shared box the same binary ranged from 285 to 325 tok/s of prefill depending on what
-    /// else was running. Pinning each worker to its own core removes most of that spread.
+    /// It was on by default because it narrowed a 285-325 tok/s prefill spread on a shared box.
+    /// Measured again on that box with four workers and `q4k.gguf`, pinning is a loss in both
+    /// directions: prefill 161.2-223.4 tok/s pinned against 201.5-227.7 unpinned, and decode
+    /// 56.4-72.9 against 70.7-73.4, with four of ten pinned runs 21% low. The workers hold
+    /// fixed cores while the caller stays free, so the caller lands on a worker's core and takes a
+    /// slice of it at every token. `LLM_RS_NO_PIN` still turns it off, for scripts written before
+    /// the default moved.
     pub pin: bool,
     /// Q4_K with integer scales and one activation scale per 256 values.
     pub q4k_v2: bool,
@@ -138,7 +143,7 @@ fn read() -> Config {
             .map(|s| &*Box::leak(s.into_boxed_str())),
         expert_stream: std::env::var("LLM_RS_EXPERT_STREAM").ok().as_deref() != Some("0"),
         repack: std::env::var("LLM_RS_NO_REPACK").is_err(),
-        pin: std::env::var("LLM_RS_NO_PIN").is_err(),
+        pin: std::env::var("LLM_RS_PIN").is_ok() && std::env::var("LLM_RS_NO_PIN").is_err(),
         // v2 reads 25% fewer bytes (i16 scales instead of f32) and measured faster in
         // every paired round, so it is the default; `LLM_RS_Q4K_V1` brings the old one back.
         q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),
