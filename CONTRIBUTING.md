@@ -50,6 +50,13 @@ lose by more than the noise floor.
 When a change is measured and does not pay, say so and remove it. A reverted experiment that was
 measured is worth more than a feature that was not.
 
+## When `macos` ends cancelled without running a step
+
+Cancelled after about fifteen minutes with no step started and `runner_name` empty means no machine
+was assigned: the code never ran, so the red says nothing about the branch. `gh run view <run-id>
+--json jobs` shows the empty step list, and `gh run rerun <run-id> --failed` reruns that job alone.
+A job that started steps and then failed is a real failure; its log names the step.
+
 ## Conduct
 
 Participation is covered by `CODE_OF_CONDUCT.md`. It also covers the measurement rule above: a number
