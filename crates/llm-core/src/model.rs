@@ -883,6 +883,10 @@ pub struct Model {
     /// Present only for a deepseek2 file: its attention is compressed and its FFN is a mixture,
     /// so it runs its own forward instead of the Llama block.
     pub ds2: Option<crate::ds2::Ds2>,
+    /// Position multiplier for the rope table. 1.0 for a file with no scaling. A `rope_scaling` block of
+    /// kind `linear` sets it to `1 / factor`; every other kind is refused at load, because applying a
+    /// factor without also matching the reference angle blend is worse than refusing.
+    pub rope_pos_scale: f32,
 }
 
 #[inline]
@@ -1640,9 +1644,19 @@ pub fn silu(x: f32) -> f32 {
 /// so it is built once and reused by all 24 heads, with the same arguments and therefore the same
 /// bits.
 pub fn rope_table(pos: usize, dim: usize, base: f32) -> Vec<(f32, f32)> {
+    rope_table_at(pos as f32, dim, base)
+}
+
+/// The same table at a fractional position.
+///
+/// Linear `rope_scaling` is exactly this: frequencies untouched, position divided by the factor, so a
+/// checkpoint trained at 4096 positions and extended to 8192 by `factor: 2` rotates position 8192 the way
+/// the plain table rotates 4096. Keeping it in one function means the scaled path cannot drift from the
+/// plain one: at factor 1 both compute the same expression.
+pub fn rope_table_at(pos: f32, dim: usize, base: f32) -> Vec<(f32, f32)> {
     let half = dim / 2;
     (0..half)
-        .map(|i| ((pos as f32) / base.powf((2 * i) as f32 / dim as f32)).sin_cos())
+        .map(|i| (pos / base.powf((2 * i) as f32 / dim as f32)).sin_cos())
         .collect()
 }
 
@@ -2316,6 +2330,7 @@ impl Model {
                 phi2: None,
                 gemma: None,
                 ds2: Some(d),
+                rope_pos_scale: 1.0,
             });
         }
         let ds2 = None;
@@ -2743,6 +2758,10 @@ impl Model {
             }
         }
 
+        // A gguf can also carry `rope.scaling`, and this loader does not apply it yet: a scaled file
+        // loads and rotates at the plain angles. The HuggingFace path refuses kinds it cannot apply, so
+        // the remaining work is the gguf side, tracked in the issue for scaled rope.
+        let rope_pos_scale = 1.0;
         Ok(Model {
             cfg,
             tok_embd,
@@ -2752,6 +2771,7 @@ impl Model {
             phi2,
             gemma,
             ds2,
+            rope_pos_scale,
         })
     }
 
@@ -4138,6 +4158,7 @@ mod tests {
             phi2: None,
             gemma: None,
             ds2: None,
+            rope_pos_scale: 1.0,
         }
     }
 

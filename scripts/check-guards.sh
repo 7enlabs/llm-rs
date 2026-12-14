@@ -2,7 +2,7 @@
 # Every bug in the 09/12 note has a test. This script proves each test can actually fail: it puts the bug back,
 # runs the one test that is supposed to catch it, and reports the guard as blind if the test stays green.
 #
-#   scripts/check-guards.sh          # all nine cases
+#   scripts/check-guards.sh          # all eleven cases
 #   scripts/check-guards.sh rope     # only cases whose name contains "rope"
 #
 # A green test next to a live bug is the failure mode this catches. Two guards in this repo were exactly that:
@@ -139,6 +139,18 @@ gate layered_head_buf crates/llm-core/src/model.rs \
     'let mut head_buf = vec![0f32; c.head_dim];' \
     'let mut head_buf = Vec::new();' 2 \
     -p llm-core --lib forward_layers_agrees
+
+# 10. The HuggingFace path rotated at the plain angles while the config said `linear`.
+gate hf_rope_linear crates/llm-core/src/hf_model.rs \
+    'pos as f32 * m.rope_pos_scale' \
+    'pos as f32' 1 \
+    -p llm-core --lib a_linear_scale_moves_the_logits_to_half_the_position
+
+# 11. The loader applied a factor to a scaling kind it cannot apply instead of refusing it.
+gate hf_rope_refusal crates/llm-core/src/hf_model.rs \
+    'Some(s) if s.kind == "linear" => {' \
+    'Some(s) if true => {' 1 \
+    -p llm-core --lib an_unapplied_rope_scale_is_refused_by_name
 
 echo
 if [ ${#blind[@]} -gt 0 ] || [ ${#broken[@]} -gt 0 ]; then

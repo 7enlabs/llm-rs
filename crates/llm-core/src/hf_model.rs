@@ -171,6 +171,34 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         });
     }
 
+    // A `linear` block is the one kind this path can apply exactly: the frequencies do not change, the
+    // position divides by the factor, and the loader uses the engine's own table function so the scaled
+    // path and the plain path cannot drift. Any other kind is refused here, at load, rather than applied
+    // by an approximation and reported as success.
+    let rope_pos_scale = match hf.rope.scaling.as_ref() {
+        None => 1.0,
+        Some(s) if s.kind == "linear" => {
+            let f = s.factor.unwrap_or(0.0);
+            if !(f > 0.0 && f.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind linear without a positive factor",
+                ));
+            }
+            1.0 / f
+        }
+        Some(s) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "rope_scaling kind {:?} is not applied by this loader: only linear is, and the \
+                     others need the reference angle blend rather than a factor",
+                    s.kind
+                ),
+            ))
+        }
+    };
+
     Ok(Model {
         cfg,
         tok_embd,
@@ -180,6 +208,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         phi2: None,
         gemma: None,
         ds2: None,
+        rope_pos_scale,
     })
 }
 
@@ -221,7 +250,8 @@ pub fn forward_exact(
         // rope, through the engine's own routine: a hand written copy here would be a second
         // implementation of the thing being checked, and the first version of it rotated the wrong
         // halves and still matched at position 0, where the rotation is the identity.
-        let table = crate::model::rope_table(pos, head_dim, c.rope_base);
+        let table =
+            crate::model::rope_table_at(pos as f32 * m.rope_pos_scale, head_dim, c.rope_base);
         // Norm, then rotate, which is the order transformers uses: the norm is applied to the projection
         // output and the rotation follows.
         //
@@ -503,6 +533,24 @@ mod tests {
         }
     }
 
+    /// The `tiny` fixture is almost constant: every row differs from the next by 0.01, so rotating a
+    /// head barely moves it and a rope gate built on it cannot see a factor being dropped. This one
+    /// spreads the same shapes over [-0.5, 0.5] with a hash, which keeps it deterministic and makes a
+    /// rotation visible in a logit.
+    fn spread(seed: f32) -> Loaded {
+        let mut l = tiny(seed);
+        for v in l.tensors.values_mut() {
+            for (i, x) in v.iter_mut().enumerate() {
+                let h = (i as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add((seed * 1000.0) as u32)
+                    .rotate_left(7);
+                *x = ((h >> 9) & 0xffff) as f32 / 65535.0 - 0.5;
+            }
+        }
+        l
+    }
+
     /// Every matrix lands at the shape the config implies, and the Qwen3 norms are picked up.
     #[test]
     fn a_tiny_qwen3_builds_with_the_config_shapes() {
@@ -581,6 +629,100 @@ mod tests {
             .insert("model.layers.0.mlp.down_proj.weight".into(), vec![0.0; 32]);
         let e = err_of(build(&hf, &l2)).to_string();
         assert!(e.contains("down_proj"), "{e}");
+    }
+
+    /// Linear scaling is a position division and nothing else, so the two tables must agree to the bit
+    /// with the position written two ways.
+    #[test]
+    fn a_linear_scale_divides_the_position() {
+        let plain = crate::model::rope_table(3, 8, 10_000.0);
+        assert_eq!(plain, crate::model::rope_table_at(3.0, 8, 10_000.0));
+        // factor 2: position 6 becomes 3
+        let scaled = crate::model::rope_table_at(6.0 * 0.5, 8, 10_000.0);
+        for (a, b) in plain.iter().zip(scaled.iter()) {
+            assert_eq!(a, b, "linear factor 2 at position 6 must equal plain at 3");
+        }
+    }
+
+    /// The factor has to reach the rotation, not just the parsed config.
+    ///
+    /// One token is not enough to see it: a head rotated as a whole at one position has the same `q·k`
+    /// as it had at any other, so comparing single tokens passes with the factor ignored. Two tokens
+    /// with a one-slot gap against two with a two-slot gap does see it, because the relative angle
+    /// between the query and the key is the whole term that moves.
+    #[test]
+    fn a_linear_scale_moves_the_logits_to_half_the_position() {
+        // The `tiny` fixture barely moves under a rotation, so it cannot see a dropped factor; the
+        // `spread` one is what a rope gate has to stand on. This test was rewritten because the first
+        // version passed with the factor thrown away.
+        let l = spread(0.3);
+        let scaled_text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            r#""tie_word_embeddings":false,"rope_scaling":{"type":"linear","factor":2.0}"#,
+        );
+        let scaled = build(&ModelConfig::parse(&scaled_text).expect("config"), &l).expect("build");
+        assert_eq!(scaled.rope_pos_scale, 0.5);
+        let plain = build(&ModelConfig::parse(QWEN3).expect("config"), &l).expect("build");
+        assert_eq!(plain.rope_pos_scale, 1.0);
+
+        // plain: keys at 2, query at 3, a gap of one. scaled: keys at 4, query at 6, the same gap
+        // once the factor halves the position.
+        let mut kp = vec![Vec::new(); plain.cfg.n_layer];
+        let mut vp = vec![Vec::new(); plain.cfg.n_layer];
+        forward_exact(&plain, 5, 2, &mut kp, &mut vp);
+        let want = forward_exact(&plain, 7, 3, &mut kp, &mut vp);
+
+        let mut ks = vec![Vec::new(); scaled.cfg.n_layer];
+        let mut vs = vec![Vec::new(); scaled.cfg.n_layer];
+        forward_exact(&scaled, 5, 4, &mut ks, &mut vs);
+        let got = forward_exact(&scaled, 7, 6, &mut ks, &mut vs);
+
+        let worst = want
+            .iter()
+            .zip(&got)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst < 1e-6,
+            "scaled at 4,6 differs from plain at 2,3 by {worst}"
+        );
+    }
+
+    /// A kind this path cannot apply is refused at load with the kind in the message. Loading it anyway
+    /// would rotate at plain angles for the whole of a 128k context and never say so.
+    #[test]
+    fn an_unapplied_rope_scale_is_refused_by_name() {
+        for kind in ["yarn", "llama3", "dynamic"] {
+            let text = QWEN3.replace(
+                r#""tie_word_embeddings":false"#,
+                &format!(
+                    r#""tie_word_embeddings":false,"rope_scaling":{{"type":"{kind}","factor":8.0}}"#
+                ),
+            );
+            let e = err_of(build(
+                &ModelConfig::parse(&text).expect("config"),
+                &tiny(0.1),
+            ));
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{kind}");
+            assert!(
+                e.to_string().contains(kind),
+                "the message must name {kind}: {e}"
+            );
+        }
+    }
+
+    /// A linear block without a usable factor is an error, not a silent 1.0.
+    #[test]
+    fn a_linear_scale_without_a_factor_is_an_error() {
+        let text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            r#""tie_word_embeddings":false,"rope_scaling":{"type":"linear"}"#,
+        );
+        let e = err_of(build(
+            &ModelConfig::parse(&text).expect("config"),
+            &tiny(0.1),
+        ));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 
     /// A tied checkpoint builds with no head, which is what the forward pass reads as "use the embedding".
