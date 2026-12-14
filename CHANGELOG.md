@@ -6,6 +6,15 @@ in measured speed, not every commit.
 
 ## Unreleased
 
+### Tests
+- A parity test reads one Qwen3-shaped checkpoint down both paths, the inference engine and the training
+  stack, and holds each against an f64 reference written out in the test. On the fixture the training
+  stack matches the reference to 0.0000 and the engine stays within 0.1549 logits of 10.53, which is its
+  Q8 activation floor rather than a drift: 1.5% of the scale, where the pre-fix loader missed by 3.95.
+  Reinstate `head_dim = d / n_head` and the test fails in under a second.
+  A second case with two tokens brings rope, the QK-norm vectors and a two-key softmax into the answer,
+  and holds the two paths inside the same envelope: 0.1122 on logits of 8.73.
+
 ### Speed
 - Worker threads are no longer pinned to fixed cores by default. On the shared 16-thread box with
   four workers and `q4k.gguf`, prefill reads 201.5-227.7 tok/s unpinned against 161.2-223.4 pinned,
