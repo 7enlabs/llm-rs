@@ -885,9 +885,70 @@ pub struct Model {
     /// so it runs its own forward instead of the Llama block.
     pub ds2: Option<crate::ds2::Ds2>,
     /// Position multiplier for the rope table. 1.0 for a file with no scaling. A `rope_scaling` block of
-    /// kind `linear` sets it to `1 / factor`; every other kind is refused at load, because applying a
-    /// factor without also matching the reference angle blend is worse than refusing.
+    /// kind `linear` sets it to `1 / factor`; `yarn` sets [`Model::rope_yarn`] instead and leaves this at
+    /// 1.0; every other kind is refused at load, because applying a factor without also matching the
+    /// reference angle blend is worse than refusing.
     pub rope_pos_scale: f32,
+    /// Present when the file declares `rope_scaling` of kind `yarn`. YaRN is not a position multiplier:
+    /// each pair of the dimension keeps a different frequency, with a linear ramp between the two
+    /// correction dims, so it needs its own table rather than a scaled position.
+    pub rope_yarn: Option<Yarn>,
+}
+
+/// YaRN parameters from a `config.json`: the frequency blend across the dimension plus the magnitude
+/// applied to the rotation.
+///
+/// This follows the reference formula (`modeling_rope_utils._compute_yarn_parameters` in transformers),
+/// which is what a safetensors checkpoint was trained with. Low dims keep their original frequency,
+/// high dims are divided by the factor, and `beta_fast`/`beta_slow` place the two ends of the ramp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yarn {
+    pub factor: f32,
+    /// Context the model was trained on; the ramp is computed against it, not against the new window.
+    pub orig_ctx: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    /// Multiplier on cos and sin: `0.1 * ln(factor) + 1`, or derived from `mscale` when the file has it.
+    pub attn_factor: f32,
+}
+
+impl Yarn {
+    /// The inverse frequency per pair, in table order.
+    pub fn inv_freq(&self, dim: usize, base: f32) -> Vec<f32> {
+        let half = dim / 2;
+        // Where a rotation count lands on the dimension: the reference clamps the low end at 0 and the
+        // high end at `dim - 1`, not at `half - 1`, even though the ramp is only `half` long.
+        let corr = |rotations: f32| {
+            (dim as f32 * (self.orig_ctx / (rotations * 2.0 * std::f32::consts::PI)).ln())
+                / (2.0 * base.ln())
+        };
+        let low = corr(self.beta_fast).floor().max(0.0);
+        let mut high = corr(self.beta_slow).ceil().min(dim as f32 - 1.0);
+        if low == high {
+            // The reference stops a singularity this way rather than dividing by zero.
+            high += 0.001;
+        }
+        (0..half)
+            .map(|i| {
+                let ramp = ((i as f32 - low) / (high - low)).clamp(0.0, 1.0);
+                let extrapolation = 1.0 - ramp;
+                let freq = base.powf((2 * i) as f32 / dim as f32);
+                (1.0 / (self.factor * freq)) * (1.0 - extrapolation) + (1.0 / freq) * extrapolation
+            })
+            .collect()
+    }
+
+    /// A rope table at one position, same shape as [`rope_table_at`]: `(sin, cos)` per pair, both
+    /// multiplied by the attention factor.
+    pub fn table_at(&self, pos: f32, dim: usize, base: f32) -> Vec<(f32, f32)> {
+        self.inv_freq(dim, base)
+            .into_iter()
+            .map(|f| {
+                let (sin, cos) = (pos * f).sin_cos();
+                (sin * self.attn_factor, cos * self.attn_factor)
+            })
+            .collect()
+    }
 }
 
 #[inline]
@@ -2402,6 +2463,7 @@ impl Model {
                 gemma: None,
                 ds2: Some(d),
                 rope_pos_scale: 1.0,
+                rope_yarn: None,
             });
         }
         let ds2 = None;
@@ -2842,6 +2904,7 @@ impl Model {
             gemma,
             ds2,
             rope_pos_scale,
+            rope_yarn: None,
         })
     }
 
@@ -4249,6 +4312,7 @@ mod tests {
             gemma: None,
             ds2: None,
             rope_pos_scale: 1.0,
+            rope_yarn: None,
         }
     }
 

@@ -71,6 +71,7 @@ fn tiny_model() -> crate::model::Model {
         gemma: None,
         ds2: None,
         rope_pos_scale: 1.0,
+        rope_yarn: None,
     }
 }
 
@@ -870,6 +871,7 @@ fn a_model_without_layers_refuses_to_be_a_slice_draft() {
         gemma: None,
         ds2: None,
         rope_pos_scale: 1.0,
+        rope_yarn: None,
     };
     assert!(
         SliceDraft::new(&empty, 1).is_none(),
