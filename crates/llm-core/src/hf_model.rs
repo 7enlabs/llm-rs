@@ -175,8 +175,14 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
     // position divides by the factor, and the loader uses the engine's own table function so the scaled
     // path and the plain path cannot drift. Any other kind is refused here, at load, rather than applied
     // by an approximation and reported as success.
-    let rope_pos_scale = match hf.rope.scaling.as_ref() {
-        None => 1.0,
+    // Two kinds are applied exactly. `linear` is a position division and nothing else. `yarn` is
+    // the reference frequency blend plus a magnitude on cos and sin, so it carries its own table.
+    // Any other kind is refused here, at load, rather than applied by an approximation and reported
+    // as success.
+    let mut rope_pos_scale = 1.0;
+    let mut rope_yarn = None;
+    match hf.rope.scaling.as_ref() {
+        None => {}
         Some(s) if s.kind == "linear" => {
             let f = s.factor.unwrap_or(0.0);
             if !(f > 0.0 && f.is_finite()) {
@@ -185,19 +191,59 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
                     "rope_scaling kind linear without a positive factor",
                 ));
             }
-            1.0 / f
+            rope_pos_scale = 1.0 / f;
+        }
+        Some(s) if s.kind == "yarn" => {
+            let factor = s.factor.unwrap_or(0.0);
+            if !(factor > 0.0 && factor.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind yarn without a positive factor",
+                ));
+            }
+            // The ramp is measured against the window the model was trained on. Without it every
+            // dimension would be treated as high, which is the plain interpolation YaRN exists to avoid.
+            let orig = s.original_max_position_embeddings.unwrap_or(0);
+            if orig == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind yarn without original_max_position_embeddings",
+                ));
+            }
+            // Scale the rotation magnitude: from `mscale`/`mscale_all_dim` when the file carries both,
+            // otherwise the paper's `0.1 * ln(factor) + 1`, which is what the reference falls back to.
+            let mscale = |scale: f32, m: f32| {
+                if scale <= 1.0 {
+                    1.0
+                } else {
+                    0.1 * m * scale.ln() + 1.0
+                }
+            };
+            let attn_factor = match (s.mscale, s.mscale_all_dim) {
+                (Some(m), Some(all)) if m > 0.0 && all > 0.0 => {
+                    mscale(factor, m) / mscale(factor, all)
+                }
+                _ => mscale(factor, 1.0),
+            };
+            rope_yarn = Some(crate::model::Yarn {
+                factor,
+                orig_ctx: orig as f32,
+                beta_fast: s.beta_fast.unwrap_or(32.0),
+                beta_slow: s.beta_slow.unwrap_or(1.0),
+                attn_factor,
+            });
         }
         Some(s) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "rope_scaling kind {:?} is not applied by this loader: only linear is, and the \
-                     others need the reference angle blend rather than a factor",
-                    s.kind
-                ),
+                "rope_scaling kind {:?} is not applied by this loader: only linear and yarn are, \
+                     and the others need a blend this path does not compute",
+                s.kind
+            ),
             ))
         }
-    };
+    }
 
     Ok(Model {
         cfg,
@@ -209,6 +255,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         gemma: None,
         ds2: None,
         rope_pos_scale,
+        rope_yarn,
     })
 }
 
@@ -250,8 +297,12 @@ pub fn forward_exact(
         // rope, through the engine's own routine: a hand written copy here would be a second
         // implementation of the thing being checked, and the first version of it rotated the wrong
         // halves and still matched at position 0, where the rotation is the identity.
-        let table =
-            crate::model::rope_table_at(pos as f32 * m.rope_pos_scale, head_dim, c.rope_base);
+        let table = match &m.rope_yarn {
+            Some(yarn) => yarn.table_at(pos as f32, head_dim, c.rope_base),
+            None => {
+                crate::model::rope_table_at(pos as f32 * m.rope_pos_scale, head_dim, c.rope_base)
+            }
+        };
         // Norm, then rotate, which is the order transformers uses: the norm is applied to the projection
         // output and the rotation follows.
         //
@@ -688,11 +739,104 @@ mod tests {
         );
     }
 
+    /// The reference frequency blend, checked against numbers computed from transformers'
+    /// `modeling_rope_utils._compute_yarn_parameters` (same formula, numpy), for `dim` 8, base 1e6,
+    /// factor 2 over a 4096 window, beta 32/1. Each tuple is `(sin, cos)` after the attention factor.
+    ///
+    /// The ramp is what makes this a real check: the first pair keeps its plain frequency, the last
+    /// pair is divided by the factor, and the middle sits between. A test that only looked at pair 0
+    /// would pass on a plain table.
+    #[test]
+    fn a_yarn_scale_matches_the_reference_frequency_blend() {
+        let text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            r#""tie_word_embeddings":false,"rope_scaling":{"type":"yarn","factor":2.0,"original_max_position_embeddings":4096}"#,
+        );
+        let m = build(&ModelConfig::parse(&text).expect("config"), &tiny(0.1)).expect("build");
+        let yarn = m.rope_yarn.expect("a yarn block has to reach the model");
+        assert_eq!(m.rope_pos_scale, 1.0, "yarn is not a position division");
+        assert!(
+            (yarn.attn_factor - 1.069_314_7).abs() < 1e-6,
+            "{}",
+            yarn.attn_factor
+        );
+
+        // Reference numbers are kept as f64 and compared as f64: written as f32 literals they carry
+        // more digits than the type holds, and the lint that catches that is right to complain.
+        let cases: [(f32, [(f64, f64); 3]); 3] = [
+            (
+                1.0,
+                [
+                    (0.8997973089, 0.5777532079),
+                    (0.0253586484, 1.0690139867),
+                    (0.0000169072, 1.0693147181),
+                ],
+            ),
+            (
+                7.0,
+                [
+                    (0.7025254399, 0.8061587770),
+                    (0.1767127851, 1.0546120408),
+                    (0.0001183513, 1.0693147120),
+                ],
+            ),
+            (
+                100.0,
+                [
+                    (-0.5414642328, 0.9220902618),
+                    (0.7442989153, -0.7677584847),
+                    (0.0016907340, 1.0693133812),
+                ],
+            ),
+        ];
+        for (pos, want) in cases {
+            let table = yarn.table_at(pos, 8, 1_000_000.0);
+            for (i, (sin, cos)) in [0usize, 1, 3].iter().zip(want.iter()) {
+                let got = table[*i];
+                assert!(
+                    (got.0 as f64 - sin).abs() < 2e-6 && (got.1 as f64 - cos).abs() < 2e-6,
+                    "pos {pos} pair {i}: got {got:?}, want ({sin}, {cos})"
+                );
+            }
+        }
+    }
+
+    /// The branch has to reach the forward pass, not just the loader: a yarn model at the same positions
+    /// has to produce different logits from the plain one. Without this the table could be built and
+    /// never read.
+    #[test]
+    fn a_yarn_scale_reaches_the_forward_pass() {
+        let l = spread(0.3);
+        let text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            r#""tie_word_embeddings":false,"rope_scaling":{"type":"yarn","factor":4.0,"original_max_position_embeddings":4096}"#,
+        );
+        let yarn = build(&ModelConfig::parse(&text).expect("config"), &l).expect("build");
+        let plain = build(&ModelConfig::parse(QWEN3).expect("config"), &l).expect("build");
+        let mut ky = vec![Vec::new(); yarn.cfg.n_layer];
+        let mut vy = vec![Vec::new(); yarn.cfg.n_layer];
+        forward_exact(&yarn, 3, 7, &mut ky, &mut vy);
+        let a = forward_exact(&yarn, 4, 7, &mut ky, &mut vy);
+        let mut kp = vec![Vec::new(); plain.cfg.n_layer];
+        let mut vp = vec![Vec::new(); plain.cfg.n_layer];
+        forward_exact(&plain, 3, 7, &mut kp, &mut vp);
+        let b = forward_exact(&plain, 4, 7, &mut kp, &mut vp);
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst > 1e-4,
+            "yarn changed nothing in the forward pass, worst {worst}"
+        );
+    }
+
     /// A kind this path cannot apply is refused at load with the kind in the message. Loading it anyway
     /// would rotate at plain angles for the whole of a 128k context and never say so.
     #[test]
     fn an_unapplied_rope_scale_is_refused_by_name() {
-        for kind in ["yarn", "llama3", "dynamic"] {
+        for kind in ["llama3", "dynamic"] {
             let text = QWEN3.replace(
                 r#""tie_word_embeddings":false"#,
                 &format!(
@@ -723,6 +867,28 @@ mod tests {
             &tiny(0.1),
         ));
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// YaRN needs both numbers to mean anything: the factor that divides the high frequencies and the
+    /// window the ramp is measured against. A file with one and not the other is an error, not a guess.
+    #[test]
+    fn a_yarn_scale_without_its_numbers_is_an_error() {
+        for block in [
+            r#""rope_scaling":{"type":"yarn","original_max_position_embeddings":4096}"#,
+            r#""rope_scaling":{"type":"yarn","factor":2.0}"#,
+            r#""rope_scaling":{"type":"yarn","factor":0.0,"original_max_position_embeddings":4096}"#,
+        ] {
+            let text = QWEN3.replace(
+                r#""tie_word_embeddings":false"#,
+                &format!(r#""tie_word_embeddings":false,{block}"#),
+            );
+            let e = err_of(build(
+                &ModelConfig::parse(&text).expect("config"),
+                &tiny(0.1),
+            ));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{block}");
+            assert!(e.to_string().contains("yarn"), "{e}");
+        }
     }
 
     /// A tied checkpoint builds with no head, which is what the forward pass reads as "use the embedding".

@@ -82,6 +82,10 @@ pub struct RopeScaling {
     pub original_max_position_embeddings: Option<usize>,
     pub beta_fast: Option<f32>,
     pub beta_slow: Option<f32>,
+    /// `mscale` and `mscale_all_dim`, which a DeepSeek-family config carries beside `factor`. When both
+    /// are present the reference derives the attention factor from them instead of from `factor` alone.
+    pub mscale: Option<f32>,
+    pub mscale_all_dim: Option<f32>,
 }
 
 impl Rope {
@@ -306,6 +310,8 @@ fn rope_scaling(v: &Json) -> Option<RopeScaling> {
         original_max_position_embeddings: i("original_max_position_embeddings"),
         beta_fast: f("beta_fast"),
         beta_slow: f("beta_slow"),
+        mscale: f("mscale"),
+        mscale_all_dim: f("mscale_all_dim"),
     })
 }
 
