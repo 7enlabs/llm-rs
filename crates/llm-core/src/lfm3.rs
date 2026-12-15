@@ -525,6 +525,23 @@ impl Lfm3 {
         rmsnorm(&last, &self.out_norm, self.cfg.eps)
     }
 
+    /// Every position's hidden state after the last layer, before the final norm. [`Self::forward`]
+    /// returns only the last one; a pooled embedding needs all of them, and this costs one pass
+    /// instead of one pass per position.
+    pub fn forward_embeds_hidden(&self, embeds: &[Vec<f32>], st: &mut State) -> Vec<Vec<f32>> {
+        let mut out = Vec::with_capacity(embeds.len());
+        for x0 in embeds {
+            let mut x = x0.clone();
+            let pos = st.len;
+            for li in 0..self.cfg.n_layer {
+                x = self.layer_forward(li, x, st, pos);
+            }
+            st.len += 1;
+            out.push(x);
+        }
+        out
+    }
+
     /// Logits from a normalized final hidden state.
     pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
         Self::mv(&self.tok_embd, hidden)

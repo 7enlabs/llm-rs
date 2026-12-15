@@ -49,7 +49,7 @@ generated into [FACTS.md](FACTS.md), and the meaning is the doc comment on each
 
 A number is quoted only with the machine and the spread that produced it.
 
-Machine for the three rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
+Machine for the rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
 
 - `llm-bench --synthetic <rows> <cols> <repeats> [threads]` streams a Q4_K matrix
   bigger than L3, so DRAM bandwidth is what it reports: **19.9 GB/s** on one
@@ -58,6 +58,12 @@ Machine for the three rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
 - Qwen3-0.6B Q4_K_M, greedy, 64 tokens: **64.2** tok/s on one thread, 152.0 on
   two, 176.6 on three, 170.0 on four (three runs, widest spread 15%). Scaling
   stops at three because four cores together already sit at the DRAM rate.
+- `llm-infonce` trains the caption projector on 1000 COCO embedding/caption pairs,
+  750 train rows, 300 epochs, seeds 7, 8, 9: retrieval@1 **39.2%** (range 37.6 to 40.4)
+  and @5 **75.6%** (74.8 to 77.2). `scripts/infonce_projector.py` on the same seeds:
+  39.6% (37.2 to 41.2) and 75.6% (74.4 to 77.6), so the port sits inside the seed
+  spread. Random-projection control 0.0 to 0.4% @1, chance 0.4%. Rust 109 s
+  (108 to 110), Python 6 s (5 to 6): the port is about 18x slower, it keeps zero deps.
 - `int8_ceiling` with column blocking (`variant 1`) against the row-major walk:
   792 GFLOP/s and 784 GFLOP/s at 192x25600x2560, no gain. The kernel is ALU
   bound at 818 GFLOP/s one core, so a blocked GEMM buys nothing here.

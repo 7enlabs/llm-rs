@@ -2,10 +2,10 @@
 
 | Fact | Value |
 |---|---|
-| Library tests | 473 |
+| Library tests | 485 |
 | Binary tests | 17 |
 | Packages in Cargo.lock | 2 |
-| Binaries | blockcost dispatch frag gemm4 gemm_ceiling gemm_real int8_ceiling kernel_probe kinds llm-bpe llm-cache llm-div llm-draft llm-eval llm-gen llm-inject llm-lfm3 llm-lfm3-vl llm-logits-diff llm-mmap llm-pool-cost llm-ppl llm-prefill llm-probe llm-proj-train llm-rank llm-scan llm-scratch llm-serve llm-shard llm-tensors llm-text-emb llm-train llm-vit llm-vlm-eval llm-vlm-prompt llm-vocab logits_probe q4kstream stream_probe train_probe vnni512 wprobe |
+| Binaries | blockcost dispatch frag gemm4 gemm_ceiling gemm_real int8_ceiling kernel_probe kinds llm-bpe llm-cache llm-div llm-draft llm-embed llm-eval llm-gen llm-infonce llm-inject llm-lfm3 llm-lfm3-vl llm-logits-diff llm-mmap llm-pool-cost llm-ppl llm-prefill llm-probe llm-proj-train llm-rank llm-scan llm-scratch llm-serve llm-shard llm-tensors llm-text-emb llm-train llm-vit llm-vlm-eval llm-vlm-prompt llm-vocab logits_probe q4kstream stream_probe train_probe vnni512 wprobe |
 
 ## Environment variables, as config.rs reads them
 
