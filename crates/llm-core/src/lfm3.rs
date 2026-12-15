@@ -19,11 +19,11 @@ enum Kind {
         out_proj: Mat,
     },
     Attn {
-        wq: Mat,
-        wk: Mat,
-        wv: Mat,
-        wo: Mat,
-        gate: Mat,
+        wq: Box<Mat>,
+        wk: Box<Mat>,
+        wv: Box<Mat>,
+        wo: Box<Mat>,
+        gate: Box<Mat>,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
         n_head_kv: usize,
@@ -71,6 +71,12 @@ impl State {
             conv_hist: Vec::new(),
             len: 0,
         }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -214,17 +220,41 @@ impl Lfm3 {
                 let nkv = kv_heads[i];
                 let kv_dim = nkv * head_dim;
                 Kind::Attn {
-                    wq: mat_from_tensor(&g, path, &b("attn_q.weight"), n_head * head_dim, n_embd)?,
-                    wk: mat_from_tensor(&g, path, &b("attn_k.weight"), kv_dim, n_embd)?,
-                    wv: mat_from_tensor(&g, path, &b("attn_v.weight"), kv_dim, n_embd)?,
-                    wo: mat_from_tensor(
+                    wq: Box::new(mat_from_tensor(
+                        &g,
+                        path,
+                        &b("attn_q.weight"),
+                        n_head * head_dim,
+                        n_embd,
+                    )?),
+                    wk: Box::new(mat_from_tensor(
+                        &g,
+                        path,
+                        &b("attn_k.weight"),
+                        kv_dim,
+                        n_embd,
+                    )?),
+                    wv: Box::new(mat_from_tensor(
+                        &g,
+                        path,
+                        &b("attn_v.weight"),
+                        kv_dim,
+                        n_embd,
+                    )?),
+                    wo: Box::new(mat_from_tensor(
                         &g,
                         path,
                         &b("attn_output.weight"),
                         n_embd,
                         n_head * head_dim,
-                    )?,
-                    gate: mat_from_tensor(&g, path, &b("attn_gate.weight"), n_head, n_embd)?,
+                    )?),
+                    gate: Box::new(mat_from_tensor(
+                        &g,
+                        path,
+                        &b("attn_gate.weight"),
+                        n_head,
+                        n_embd,
+                    )?),
                     q_norm: read_f32s(&g, path, &b("attn_q_norm.weight"), head_dim)?,
                     k_norm: read_f32s(&g, path, &b("attn_k_norm.weight"), head_dim)?,
                     n_head_kv: nkv,

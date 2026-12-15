@@ -13,8 +13,12 @@ fn main() -> std::io::Result<()> {
         eprintln!("usage: llm-lfm3-vl <mmproj.gguf> <grid_h> <grid_w> <pixels.f32> <out_prefix>");
         std::process::exit(2);
     }
-    let h: usize = a[2].parse().unwrap();
-    let w: usize = a[3].parse().unwrap();
+    let h: usize = a[2].parse().map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("grid_h: {e}"))
+    })?;
+    let w: usize = a[3].parse().map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("grid_w: {e}"))
+    })?;
     let px: Vec<f32> = std::fs::read(&a[4])?
         .as_chunks::<4>()
         .0

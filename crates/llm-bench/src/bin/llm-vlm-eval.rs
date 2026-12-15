@@ -16,8 +16,12 @@ fn main() -> std::io::Result<()> {
         );
         std::process::exit(2);
     }
-    let h: usize = a[6].parse().unwrap();
-    let w: usize = a[7].parse().unwrap();
+    let h: usize = a[6].parse().map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("grid_h: {e}"))
+    })?;
+    let w: usize = a[7].parse().map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("grid_w: {e}"))
+    })?;
     let ids: Vec<u32> = std::fs::read(&a[4])?
         .as_chunks::<4>()
         .0
