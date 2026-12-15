@@ -1,0 +1,28 @@
+# PR Agent config.
+#
+# Model list checked against https://openrouter.ai/api/v1/models on 2026-11-29. All four ids are in
+# the free set (prompt and completion price both 0), so a run cannot spend money.
+#
+# Order matters more than it looks. The first run of this workflow used the gemma model first and
+# OpenRouter answered 429: "google/gemma-4-26b-a4b-it:free is temporarily rate-limited upstream ...
+# upstream_provider_shared_pool". The review still arrived, from the second model in the list, and
+# `output_run_details` is what made that visible. A shared free pool is a resource this repository
+# does not control, so the largest model with the best availability goes first and the small ones
+# stay as fallbacks rather than the other way round.
+[config]
+model = "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+fallback_models = [
+  "openrouter/baidu/ernie-5.5-flash-preview:free",
+  "openrouter/nvidia/nemotron-3.5-super-vl:free",
+  "openrouter/google/gemma-4-31b-it:free",
+]
+# Equal to PR Agent's own max_model_tokens default. The models above take 1,000,000 to 262,144
+# tokens of context, so this cap is far below what they can hold: it bounds a runaway prompt, it
+# does not fit the model.
+custom_model_max_tokens = 32000
+# Never approve a pull request from a model's opinion.
+enable_auto_approval = false
+# Which model actually answered, so a thin review can be traced to the model behind it. Without the
+# line above this file, the 429 fallback would have been invisible.
+output_run_details = true
+

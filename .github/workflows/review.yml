@@ -1,0 +1,77 @@
+# PR Agent workflow (Route A: free-model PR review), copied from 7enlabs/zencore where it runs.
+#
+# Why this is copied rather than written from the docs: every difference below is a failure that
+# was already paid for there, and the comment records which one.
+# - triggers only on opened / reopened / ready_for_review (no synchronize), so one PR gets exactly
+#   one auto review comment instead of a new one on every push
+# - bot senders skipped
+# - runtime image pinned by digest, never a rolling tag
+# - auto-approval is OFF in .pr_agent.toml
+# - all models are :free with multi-provider fallback, so the run fails closed rather than spending
+# - the repo must be checked out first: pr-agent determines the base repo from git, and without a
+#   checkout it has no repo to review
+# - the image entrypoint is `python pr_agent/cli.py` (relative) with image WORKDIR /app, but the
+#   runner forces --workdir /github/workspace, so the relative path never resolves:
+#   `python: can't open file '/github/workspace/pr_agent/cli.py'` (seen on zencore runs
+#   45185222255 and 45308766004, with and without a checkout). The step overrides the entrypoint
+#   to the absolute venv interpreter and passes the script by absolute path, so the code runs
+#   from /app while the repo stays at /github/workspace.
+name: review
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  review:
+    if: ${{ github.event.sender.type != 'Bot' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: pr-agent-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    name: review (pr-agent, free model)
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # The review needs a provider key and this repository does not carry one yet. Without this
+      # guard the job goes red on every pull request for a reason no contributor can fix, and a
+      # check that is always red teaches people to ignore red. The step reports which key is
+      # missing instead, and the job stays green until the secret lands.
+      - name: Look for the provider key
+        id: key
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -n "$OPENROUTER_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=review skipped::No OPENROUTER_API_KEY in this repository, so the review step did not run. Add it under Settings > Secrets and variables > Actions to turn this on."
+          fi
+      - name: PR Agent action step
+        if: steps.key.outputs.present == 'true'
+        uses: docker://pragent/pr-agent@sha256:8978ae8f025883159ccc6f5bec51e6553347c77d14dbc5ca4bf3bb4a8726eb43
+        with:
+          # Run the official GitHub Action runner, not cli.py directly: cli.py does not map
+          # GITHUB_TOKEN to github.user_token, so the review fails with "GitHub token is required
+          # when using user deployment". The runner reads the event, sets the token from
+          # GITHUB_TOKEN, and derives the PR URL and the review command from the event.
+          entrypoint: /app/.venv/bin/python
+          args: /app/pr_agent/servers/github_action_runner.py
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          github_action_config.pr_actions: '["opened", "reopened", "ready_for_review"]'
+          # Only the review tool runs: describe would rewrite the PR body and code suggestions
+          # would add more comments. One PR, one review comment.
+          github_action_config.auto_describe: "false"
+          github_action_config.auto_improve: "false"
+
