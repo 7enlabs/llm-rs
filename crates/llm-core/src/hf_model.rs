@@ -181,6 +181,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
     // as success.
     let mut rope_pos_scale = 1.0;
     let mut rope_yarn = None;
+    let mut rope_llama3 = None;
     match hf.rope.scaling.as_ref() {
         None => {}
         Some(s) if s.kind == "linear" => {
@@ -233,12 +234,42 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
                 attn_factor,
             });
         }
+        Some(s) if s.kind == "llama3" => {
+            let factor = s.factor.unwrap_or(0.0);
+            let low = s.low_freq_factor.unwrap_or(0.0);
+            let high = s.high_freq_factor.unwrap_or(0.0);
+            let orig = s.original_max_position_embeddings.unwrap_or(0);
+            if !(factor > 1.0 && factor.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind llama3 without a finite factor above 1",
+                ));
+            }
+            if !(low > 0.0 && high > low && high.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind llama3 needs 0 < low_freq_factor < high_freq_factor",
+                ));
+            }
+            if orig == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind llama3 without original_max_position_embeddings",
+                ));
+            }
+            rope_llama3 = Some(crate::model::Llama3 {
+                factor,
+                orig_ctx: orig as f32,
+                low_freq_factor: low,
+                high_freq_factor: high,
+            });
+        }
         Some(s) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                "rope_scaling kind {:?} is not applied by this loader: only linear and yarn are, \
-                     and the others need a blend this path does not compute",
+                "rope_scaling kind {:?} is not applied by this loader: only linear, yarn and llama3 \
+                     are, and the others need a blend this path does not compute",
                 s.kind
             ),
             ))
@@ -256,6 +287,12 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         ds2: None,
         rope_pos_scale,
         rope_yarn,
+        rope_llama3,
+        resid_scale: if hf.residual_scaling {
+            1.0 / (hf.n_layer as f32).sqrt()
+        } else {
+            1.0
+        },
     })
 }
 
@@ -297,12 +334,7 @@ pub fn forward_exact(
         // rope, through the engine's own routine: a hand written copy here would be a second
         // implementation of the thing being checked, and the first version of it rotated the wrong
         // halves and still matched at position 0, where the rotation is the identity.
-        let table = match &m.rope_yarn {
-            Some(yarn) => yarn.table_at(pos as f32, head_dim, c.rope_base),
-            None => {
-                crate::model::rope_table_at(pos as f32 * m.rope_pos_scale, head_dim, c.rope_base)
-            }
-        };
+        let table = m.rope_table(pos as f32, head_dim, c.rope_base);
         // Norm, then rotate, which is the order transformers uses: the norm is applied to the projection
         // output and the rotation follows.
         //
@@ -382,8 +414,9 @@ pub fn forward_exact(
             }
         }
         let attn = mul(&layer.wo, &ctx);
+        let rs = m.resid_scale;
         for j in 0..c.n_embd {
-            x[j] += attn[j];
+            x[j] += rs * attn[j];
         }
         let h2 = crate::model::rmsnorm(&x, &layer.ffn_norm, c.eps);
         let g = mul(&layer.gate, &h2);
@@ -391,7 +424,7 @@ pub fn forward_exact(
         let act: Vec<f32> = g.iter().zip(&u).map(|(g, u)| silu(*g) * u).collect();
         let down = mul(&layer.down, &act);
         for j in 0..c.n_embd {
-            x[j] += down[j];
+            x[j] += rs * down[j];
         }
     }
     let xf = crate::model::rmsnorm(&x, &m.out_norm, c.eps);
@@ -819,7 +852,7 @@ mod tests {
         let a = forward_exact(&yarn, 4, 7, &mut ky, &mut vy);
         let mut kp = vec![Vec::new(); plain.cfg.n_layer];
         let mut vp = vec![Vec::new(); plain.cfg.n_layer];
-        forward_exact(&plain, 3, 7, &mut kp, &mut vp);
+        forward_exact(&plain, 3, 3, &mut kp, &mut vp);
         let b = forward_exact(&plain, 4, 7, &mut kp, &mut vp);
         let worst = a
             .iter()
@@ -836,7 +869,7 @@ mod tests {
     /// would rotate at plain angles for the whole of a 128k context and never say so.
     #[test]
     fn an_unapplied_rope_scale_is_refused_by_name() {
-        for kind in ["llama3", "dynamic"] {
+        for kind in ["dynamic"] {
             let text = QWEN3.replace(
                 r#""tie_word_embeddings":false"#,
                 &format!(
@@ -1042,4 +1075,6 @@ mod tests {
         let odd = with(r#""sliding_window":2,"layer_types":["full_attention","something_new"]"#);
         assert_eq!(odd.windowed, vec![false, false]);
     }
+
+    include!("hf_model_extra_tests.rs");
 }

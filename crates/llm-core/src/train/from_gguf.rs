@@ -86,6 +86,12 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
     let d = u(&g, &p("embedding_length"))?;
     let n_layer_file = u(&g, &p("block_count"))?;
     let n_layer = max_layers.map_or(n_layer_file, |m| m.min(n_layer_file));
+    let resid_scaled = matches!(g.kv.get(&p("residual_scaling")), Some(Value::Bool(true)));
+    let resid_scale = if resid_scaled {
+        1.0 / (n_layer_file as f32).sqrt()
+    } else {
+        1.0
+    };
     // A truncated stack is not the model in the file: the last kept block feeds `lm_head` directly, while it
     // was trained to feed the next block. Losses from it look like a broken model, which is exactly how a
     // truncated run was mistaken for a defect. Say so on stderr rather than shipping a number nobody can use.
@@ -206,6 +212,7 @@ pub fn load(path: &str, max_layers: Option<usize>) -> Result<Model<Layer>, Strin
             top_k: 1,
             expert_scale: 1.0,
             shexp: None,
+            resid_scale,
         });
     }
 
@@ -271,6 +278,21 @@ pub fn save_with(m: &Model<Layer>, source: &str, out: &str, quant: Quant) -> Res
         &p("block_count"),
         Value::U(m.layers.len() as u64),
     );
+    // The file's flag has to describe the layers being written, not the ones it was loaded from: a truncated
+    // model keeps its original scale, which no block_count can express, so refuse instead of writing a file
+    // that reloads to different logits.
+    let rkey = p("residual_scaling");
+    let s = m.layers.first().map_or(1.0, |l| l.resid_scale);
+    if (s - 1.0).abs() < 1e-6 {
+        metadata.retain(|(k, _)| k != &rkey);
+    } else if (s - 1.0 / (m.layers.len() as f32).sqrt()).abs() < 1e-6 {
+        set(&mut metadata, &rkey, Value::Bool(true));
+    } else {
+        return Err(format!(
+            "cannot write {rkey}: the layers carry scale {s}, which is neither 1 nor 1/sqrt({})",
+            m.layers.len()
+        ));
+    }
     set(&mut metadata, &p("embedding_length"), Value::U(m.d as u64));
     if let Some(first) = m.layers.first() {
         set(

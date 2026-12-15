@@ -509,6 +509,7 @@ mod tests {
                 top_k: 1,
                 expert_scale: 1.0,
                 shexp: None,
+                resid_scale: 1.0,
             }],
             norm_f: vec![1.0; d],
             head: rnd(vocab * d),

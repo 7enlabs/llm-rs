@@ -284,6 +284,7 @@ mod stack_tests {
                     top_k: 2,
                     expert_scale: 1.0,
                     shexp: None,
+                    resid_scale: 1.0,
                 })
                 .collect(),
             norm_f: vals(d, 600, 1.0, 1.5),
