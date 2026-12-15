@@ -1370,3 +1370,44 @@ fn save_partial_writes_the_truncated_file_and_says_so() {
         "the save must say how much it wrote:\n{e}"
     );
 }
+
+/// `--report off-support` prints the three numbers, names the threshold, and takes no step (issue #325).
+#[test]
+fn off_support_report_prints_the_three_numbers_and_trains_nothing() {
+    let dir = scratch("offsupport");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 23, 1);
+    let (out, err, ok) = run(&[
+        gguf.to_str().unwrap(),
+        "--layers",
+        "1",
+        "--report",
+        "off-support",
+    ]);
+    assert!(
+        ok,
+        "the off-support report failed\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("off-support:"))
+        .unwrap_or_else(|| panic!("no off-support line in:\n{out}"));
+    for key in [
+        "n=",
+        "mean_log_ratio=",
+        "p95_log_ratio=",
+        "low_share=",
+        "ess=",
+        "p_trainer < ",
+    ] {
+        assert!(line.contains(key), "off-support line misses {key}: {line}");
+    }
+    assert!(
+        line.contains("n=32"),
+        "the line must state how many tokens were compared: {line}"
+    );
+    assert!(
+        !out.contains("steps:"),
+        "a report ran training steps:\n{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

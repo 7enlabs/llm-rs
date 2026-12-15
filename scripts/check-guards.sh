@@ -200,6 +200,12 @@ gate hf_resid_forward crates/llm-core/src/hf_model.rs \
     'let rs = 1.0;' 1 \
     -p llm-core --lib residual_scale_changes_the_huggingface_forward
 
+# 20. The off-support mean read zero whatever the trainer thought of the sampled token.
+gate offsupport_mean crates/llm-core/src/train/off_support.rs \
+    'let mean = diffs.iter().sum::<f32>() / n as f32;' \
+    'let mean = 0.0f32;' 1 \
+    -p llm-core --lib a_trainer_that_lost_a_token_shows_up_in_every_number
+
 echo
 if [ ${#blind[@]} -gt 0 ] || [ ${#broken[@]} -gt 0 ]; then
     printf 'guards that need work: %s\n' "${blind[*]:-}${broken[*]:+ }${broken[*]:-}" >&2

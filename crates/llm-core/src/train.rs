@@ -598,6 +598,7 @@ pub use lora_freeze::{
     step_lora_grads, Adapter, LoraConfig, Target,
 };
 pub mod ckpt;
+pub mod off_support;
 mod runner;
 pub mod scratch;
 pub use from_gguf::{
