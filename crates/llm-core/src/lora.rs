@@ -239,20 +239,29 @@ fn load_gguf(path: &str) -> Result<Lora, String> {
         let raw = g
             .read_tensor(path, &t.name)
             .map_err(|e| format!("{path}: {}: {e}", t.name))?;
-        // ggml type 0 is f32. A quantised adapter would need the dequantiser this module does not carry, and
-        // reading it as raw floats would produce a matrix of plausible numbers that is entirely wrong.
-        if t.type_id != 0 {
-            return Err(format!(
-                "{path}: {} is ggml type {} ({}), this build reads f32 adapters only",
-                t.name, t.type_id, t.kind
-            ));
-        }
-        let vals: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
+        // ggml type 0 is f32, type 1 is f16 (what `convert_lora_to_gguf.py --outtype f16` writes). A quantised
+        // adapter would need the dequantiser this module does not carry, and reading it as raw floats would
+        // produce a matrix of plausible numbers that is entirely wrong.
+        let vals: Vec<f32> = match t.type_id {
+            0 => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            1 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| crate::dequant::f16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            _ => {
+                return Err(format!(
+                    "{path}: {} is ggml type {} ({}), this build reads f32 and f16 adapters only",
+                    t.name, t.type_id, t.kind
+                ));
+            }
+        };
         // gguf lists dimensions fastest first, so `lora_a` is [d_in, rank] and `lora_b` is [rank, d_out]
         let (d0, d1) = match t.dims.as_slice() {
             [x, y] => (*x as usize, *y as usize),
@@ -575,6 +584,17 @@ mod tests {
         d_in: usize,
         rank: usize,
     ) -> Vec<u8> {
+        adapter_gguf_dtype(alpha, a, b, d_in, rank, 0)
+    }
+
+    fn adapter_gguf_dtype(
+        alpha: AlphaKind,
+        a: &[f32],
+        b: &[f32],
+        d_in: usize,
+        rank: usize,
+        dtype: u32,
+    ) -> Vec<u8> {
         let mut kv = Vec::new();
         let push_str = |kv: &mut Vec<u8>, k: &str, v: &str| {
             kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -618,10 +638,21 @@ mod tests {
             infos.extend_from_slice(&2u32.to_le_bytes());
             infos.extend_from_slice(&dims[0].to_le_bytes());
             infos.extend_from_slice(&dims[1].to_le_bytes());
-            infos.extend_from_slice(&0u32.to_le_bytes()); // f32
+            infos.extend_from_slice(&dtype.to_le_bytes());
             infos.extend_from_slice(&(data.len() as u64).to_le_bytes());
             for v in vals {
-                data.extend_from_slice(&v.to_le_bytes());
+                if dtype == 1 {
+                    let h = if *v == 1.0 {
+                        0x3c00u16
+                    } else if *v == 0.5 {
+                        0x3800
+                    } else {
+                        0
+                    };
+                    data.extend_from_slice(&h.to_le_bytes());
+                } else {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
             }
         }
 
@@ -637,6 +668,21 @@ mod tests {
         }
         out.extend_from_slice(&data);
         out
+    }
+
+    /// `convert_lora_to_gguf.py --outtype f16` writes ggml type 1; reading it as f32 produced an index panic
+    /// or garbage, so the reader decodes f16 values through the shared half decoder.
+    #[test]
+    fn an_f16_adapter_reads_its_values() {
+        let a = [1.0f32, 0.5, 0.5, 0.0];
+        let b = [1.0f32; 6];
+        let bytes = adapter_gguf_dtype(AlphaKind::F32(8.0), &a, &b, 2, 2, 1);
+        let path = scratch("gguf_f16.lora");
+        fs::write(&path, &bytes).unwrap();
+        let l = Lora::load(&path).expect("reads an f16 llama.cpp adapter");
+        assert_eq!(l.updates.len(), 1);
+        assert_eq!(l.updates[0].a, a);
+        assert_eq!(l.updates[0].b, b);
     }
 
     #[test]
