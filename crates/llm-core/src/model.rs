@@ -900,6 +900,9 @@ pub struct Model {
     /// Multiplier on every attention and FFN branch before it is added to the residual stream.
     /// 1.0 unless the file declares `residual_scaling`: models trained with that set use `1/sqrt(n_layer)`.
     pub resid_scale: f32,
+    /// Dense-block adapter from `LLM_RS_LORA`. DeepSeek2 carries its own copy in `ds2`, so this is
+    /// `None` there; phi2 and gemma are refused at load rather than silently ignoring it.
+    pub lora: Option<crate::lora::Lora>,
 }
 
 /// Llama 3.1 rope scaling parameters (`_compute_llama3_parameters` in transformers).
@@ -2577,6 +2580,7 @@ impl Model {
                 rope_yarn: None,
                 rope_llama3: None,
                 resid_scale: 1.0,
+                lora: None,
             });
         }
         let ds2 = None;
@@ -3016,6 +3020,20 @@ impl Model {
         } else {
             1.0
         };
+        let lora = match crate::config::get().lora {
+            None => None,
+            Some(path) => Some(
+                crate::lora::Lora::load(path)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            ),
+        };
+        if lora.is_some() && (phi2.is_some() || gemma.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "LLM_RS_LORA is wired for llama/qwen dense blocks; phi2 and gemma are refused rather than \
+                 loaded with an adapter that would never be applied",
+            ));
+        }
         Ok(Model {
             cfg,
             tok_embd,
@@ -3029,6 +3047,7 @@ impl Model {
             rope_yarn: rope.yarn,
             rope_llama3: None,
             resid_scale,
+            lora,
         })
     }
 
@@ -3144,6 +3163,11 @@ impl Model {
                 ),
             };
 
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_q", &h, &mut q);
+                l.apply(li, "attn_k", &h, &mut k);
+                l.apply(li, "attn_v", &h, &mut v);
+            }
             add_bias(&mut q, &layer.qbias);
             add_bias(&mut k, &layer.kbias);
             add_bias(&mut v, &layer.vbias);
@@ -3196,7 +3220,10 @@ impl Model {
                 phase::add(&phase::ATTN, attn_t0.elapsed().as_nanos());
             }
 
-            let ao = mm(&layer.wo, &quantize(&attn), pool);
+            let mut ao = mm(&layer.wo, &quantize(&attn), pool);
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_output", &attn, &mut ao);
+            }
             let rs = self.resid_scale;
             for i in 0..c.n_embd {
                 x[i] += rs * ao[i];
@@ -3204,7 +3231,7 @@ impl Model {
 
             let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
             let ha2 = quantize(&h2);
-            let (gate, up) = match pool {
+            let (mut gate, mut up) = match pool {
                 Some(p) => {
                     let g1 = std::time::Instant::now();
                     let mut outs = p.gemv_group(&[&layer.gate, &layer.up], &ha2);
@@ -3218,8 +3245,15 @@ impl Model {
                 }
                 None => (mm(&layer.gate, &ha2, pool), mm(&layer.up, &ha2, pool)),
             };
+            if let Some(l) = &self.lora {
+                l.apply(li, "ffn_gate", &h2, &mut gate);
+                l.apply(li, "ffn_up", &h2, &mut up);
+            }
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
-            let down = mm(&layer.down, &quantize(&act), pool);
+            let mut down = mm(&layer.down, &quantize(&act), pool);
+            if let Some(l) = &self.lora {
+                l.apply(li, "ffn_down", &act, &mut down);
+            }
             for i in 0..c.n_embd {
                 x[i] += rs * down[i];
             }
@@ -3318,6 +3352,11 @@ impl Model {
             let mut q = layer.wq.gemv(&ha);
             let mut k = layer.wk.gemv(&ha);
             let mut v = layer.wv.gemv(&ha);
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_q", &h, &mut q);
+                l.apply(li, "attn_k", &h, &mut k);
+                l.apply(li, "attn_v", &h, &mut v);
+            }
             add_bias(&mut q, &layer.qbias);
             add_bias(&mut k, &layer.kbias);
             add_bias(&mut v, &layer.vbias);
@@ -3365,7 +3404,10 @@ impl Model {
                 kv.accumulate(li, kvh, hd, 0, pos, &scores[..pos + 1], out);
             }
 
-            let attn_out = layer.wo.gemv(&quantize(&attn));
+            let mut attn_out = layer.wo.gemv(&quantize(&attn));
+            if let Some(l) = &self.lora {
+                l.apply(li, "attn_output", &attn, &mut attn_out);
+            }
             let rs = self.resid_scale;
             for i in 0..c.n_embd {
                 x[i] += rs * attn_out[i];
@@ -3373,9 +3415,16 @@ impl Model {
 
             let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
             let ha2 = quantize(&h2);
-            let (gate, up) = (layer.gate.gemv(&ha2), layer.up.gemv(&ha2));
+            let (mut gate, mut up) = (layer.gate.gemv(&ha2), layer.up.gemv(&ha2));
+            if let Some(l) = &self.lora {
+                l.apply(li, "ffn_gate", &h2, &mut gate);
+                l.apply(li, "ffn_up", &h2, &mut up);
+            }
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
-            let down = layer.down.gemv(&quantize(&act));
+            let mut down = layer.down.gemv(&quantize(&act));
+            if let Some(l) = &self.lora {
+                l.apply(li, "ffn_down", &act, &mut down);
+            }
             for i in 0..c.n_embd {
                 x[i] += rs * down[i];
             }
@@ -4139,7 +4188,7 @@ impl Model {
     ) -> Result<Vec<Vec<f32>>, String> {
         Self::check_prompt_fits(tokens.len(), kv.len(), kv.ctx())?;
         // The piped prefill returns one row, so a caller that asked for every row takes the plain path.
-        if crate::config::get().pipe && !want_rows {
+        if crate::config::get().pipe && self.lora.is_none() && !want_rows {
             if let Some(p) = pool {
                 let unit = (batch.max(4)) & !3;
                 if tokens.len().is_multiple_of(unit) {
@@ -4182,10 +4231,11 @@ impl Model {
                 // allocation of the result. Measured separately so "outside the kernels" is a
                 // number with a name, not a remainder.
                 let t_nq = std::time::Instant::now();
-                let acts: Vec<ActQ8> = x
+                let hs: Vec<Vec<f32>> = x
                     .iter()
-                    .map(|xi| quantize(&rmsnorm(xi, &layer.attn_norm, c.eps)))
+                    .map(|xi| rmsnorm(xi, &layer.attn_norm, c.eps))
                     .collect();
+                let acts: Vec<ActQ8> = hs.iter().map(|h| quantize(h)).collect();
                 phase::add(&phase::NORM_QUANT, t_nq.elapsed().as_nanos());
                 let mut shared = self
                     .mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, pool)
@@ -4193,6 +4243,13 @@ impl Model {
                 let mut qs = shared.next().unwrap_or_default();
                 let mut ks = shared.next().unwrap_or_default();
                 let mut vs = shared.next().unwrap_or_default();
+                if let Some(l) = &self.lora {
+                    for b in 0..n {
+                        l.apply(li, "attn_q", &hs[b], &mut qs[b]);
+                        l.apply(li, "attn_k", &hs[b], &mut ks[b]);
+                        l.apply(li, "attn_v", &hs[b], &mut vs[b]);
+                    }
+                }
                 add_bias_rows(&mut qs, &layer.qbias);
                 add_bias_rows(&mut ks, &layer.kbias);
                 add_bias_rows(&mut vs, &layer.vbias);
@@ -4294,7 +4351,12 @@ impl Model {
                 if let Some(t) = t_aq {
                     phase::add(&phase::ATTNQ, t.elapsed().as_nanos());
                 }
-                let aos = self.mm_batch(&layer.wo, &attn_acts, pool);
+                let mut aos = self.mm_batch(&layer.wo, &attn_acts, pool);
+                if let Some(l) = &self.lora {
+                    for b in 0..n {
+                        l.apply(li, "attn_output", &attns[b], &mut aos[b]);
+                    }
+                }
                 let t_rs = phase::enabled().then(std::time::Instant::now);
                 let rs = self.resid_scale;
                 for b in 0..n {
@@ -4307,27 +4369,47 @@ impl Model {
                 }
 
                 let t_nq2 = std::time::Instant::now();
-                let acts2: Vec<ActQ8> = x
+                let hs2: Vec<Vec<f32>> = x
                     .iter()
-                    .map(|xi| quantize(&rmsnorm(xi, &layer.ffn_norm, c.eps)))
+                    .map(|xi| rmsnorm(xi, &layer.ffn_norm, c.eps))
                     .collect();
+                let acts2: Vec<ActQ8> = hs2.iter().map(|h| quantize(h)).collect();
                 phase::add(&phase::NORM_QUANT, t_nq2.elapsed().as_nanos());
                 let mut shared2 = self
                     .mm_batch_shared(&[&layer.gate, &layer.up], &acts2, pool)
                     .into_iter();
-                let gates = shared2.next().unwrap_or_default();
-                let ups = shared2.next().unwrap_or_default();
+                let mut gates = shared2.next().unwrap_or_default();
+                let mut ups = shared2.next().unwrap_or_default();
+                if let Some(l) = &self.lora {
+                    for b in 0..n {
+                        l.apply(li, "ffn_gate", &hs2[b], &mut gates[b]);
+                        l.apply(li, "ffn_up", &hs2[b], &mut ups[b]);
+                    }
+                }
                 let t_sl = phase::enabled().then(std::time::Instant::now);
                 let mut mlp_acts: Vec<ActQ8> = Vec::with_capacity(n);
+                let mut mlp_vecs: Vec<Vec<f32>> = if self.lora.is_some() {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                };
                 let mut act_buf = vec![0f32; gates[0].len()];
                 for b in 0..n {
                     silu_mul_in_place(&gates[b], &ups[b], &mut act_buf);
+                    if self.lora.is_some() {
+                        mlp_vecs.push(act_buf.clone());
+                    }
                     mlp_acts.push(quantize(&act_buf));
                 }
                 if let Some(t) = t_sl {
                     phase::add(&phase::SILU, t.elapsed().as_nanos());
                 }
-                let downs = self.mm_batch(&layer.down, &mlp_acts, pool);
+                let mut downs = self.mm_batch(&layer.down, &mlp_acts, pool);
+                if let Some(l) = &self.lora {
+                    for b in 0..n {
+                        l.apply(li, "ffn_down", &mlp_vecs[b], &mut downs[b]);
+                    }
+                }
                 let t_rs2 = phase::enabled().then(std::time::Instant::now);
                 for b in 0..n {
                     for i in 0..c.n_embd {
@@ -4426,6 +4508,7 @@ mod tests {
             rope_yarn: None,
             rope_llama3: None,
             resid_scale: 1.0,
+            lora: None,
         }
     }
 
@@ -5789,8 +5872,10 @@ impl Model {
         batch: usize,
     ) -> Result<Vec<f32>, String> {
         #[cfg(target_arch = "x86_64")]
-        if let (Some(w), Kv::Half(c)) = (i8, &mut *kv) {
-            return self.prefill_i8(w, tokens, c, batch);
+        if self.lora.is_none() {
+            if let (Some(w), Kv::Half(c)) = (i8, &mut *kv) {
+                return self.prefill_i8(w, tokens, c, batch);
+            }
         }
         self.prefill(tokens, kv, pool, batch)
     }
@@ -6598,5 +6683,80 @@ mod mv_t_tests {
         let _ = std::fs::remove_file(&plain);
         let _ = std::fs::remove_file(&silent);
         let _ = std::fs::remove_file(&scaled);
+    }
+
+    /// `LLM_RS_LORA` is loaded into dense models, so every forward path has to see the same update:
+    /// decode, embedding seam, and batch prefill. A missing `.lora` on one path would leave the
+    /// batch and single-token answers different and make adapter evals lie about which path ran.
+    #[test]
+    fn dense_lora_is_applied_on_decode_embed_and_prefill() {
+        use crate::lora::{Lora, Update};
+        let n = 256usize;
+        let base = crate::model::tests::tiny_llama_sized(n, 4, 64, n);
+        let mut with = crate::model::tests::tiny_llama_sized(n, 4, 64, n);
+        let updates = [
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_output",
+            "ffn_gate",
+            "ffn_up",
+            "ffn_down",
+        ]
+        .iter()
+        .map(|tag| Update {
+            name: format!("blk.0.{tag}"),
+            rank: 1,
+            d_in: n,
+            d_out: n,
+            scale: 1.0,
+            a: vec![0.01; n],
+            b: vec![0.02; n],
+        })
+        .collect();
+        with.lora = Some(Lora { updates });
+        let kvw = |c: &crate::model::Config| c.n_head_kv * c.head_dim;
+        let kv_for = |m: &Model| {
+            let c = &m.cfg;
+            Kv::half(c.n_layer, 16, kvw(c), kvw(c))
+        };
+
+        let mut kb = kv_for(&base);
+        let mut kw = kv_for(&with);
+        let b = base.forward(3, 0, &mut kb);
+        let w = with.forward(3, 0, &mut kw);
+        let moved = b
+            .iter()
+            .zip(&w)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(moved > 1e-3, "LoRA did not move decode logits: {moved}");
+
+        let mut ke = kv_for(&with);
+        let seam = with.forward_embedding(with.embed(3), 0, &mut ke);
+        assert_eq!(
+            w, seam,
+            "the embedding seam must match the token path with LoRA"
+        );
+
+        let tokens = [3u32, 5, 7];
+        let mut kp = kv_for(&with);
+        let batch = with
+            .prefill(&tokens, &mut kp, None, 1)
+            .expect("tiny prefill");
+        let mut ks = kv_for(&with);
+        let _ = with.forward(3, 0, &mut ks);
+        let _ = with.forward(5, 1, &mut ks);
+        let serial = with.forward(7, 2, &mut ks);
+        assert_eq!(batch.len(), serial.len());
+        let diff = batch
+            .iter()
+            .zip(&serial)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "LoRA prefill differs from serial decode by {diff}"
+        );
     }
 }
