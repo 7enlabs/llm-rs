@@ -293,6 +293,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         } else {
             1.0
         },
+        lora: None,
     })
 }
 
