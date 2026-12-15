@@ -14,6 +14,7 @@ pub mod config;
 pub mod dequant;
 pub mod drafter;
 pub mod ds2;
+pub mod embedding;
 pub mod expert_cache;
 pub mod formats;
 pub mod fp8;
