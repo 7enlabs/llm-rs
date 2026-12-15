@@ -14,10 +14,11 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-const USAGE: &str = "llm-vit --model FILE [--image RGB.f32] [--width N] [--height N] [--threads N] [--out FILE] [--dump-weights DIR]";
+const USAGE: &str = "llm-vit --model FILE [--image RGB.f32] [--width N] [--height N] [--threads N] [--out FILE] [--dump-weights DIR] [--bench]";
 
 const IMG: usize = 512;
 const PATCH: usize = 16;
+#[cfg(test)]
 const GRID: usize = IMG / PATCH; // 32
 const D_MODEL: usize = 768;
 const N_HEAD: usize = 12;
@@ -25,6 +26,7 @@ const HEAD_DIM: usize = D_MODEL / N_HEAD; // 64
 const FF: usize = 3072;
 const LAYERS: usize = 12;
 const SHUFFLE: usize = 4; // 4x4 patches -> 1 token
+#[cfg(test)]
 const MERGED: usize = GRID / SHUFFLE; // 8
 const MERGED_DIM: usize = D_MODEL * SHUFFLE * SHUFFLE; // 12288
 const OUT_DIM: usize = 576;
@@ -183,16 +185,18 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], tokens: usize, threads: usize) -> 
 }
 
 /// The 4x4 pixel shuffle: token (oy*4+iy, ox*4+ix) supplies lanes (iy*4+ix)*768 + d.
-fn pixel_shuffle(h: &[f32]) -> Vec<f32> {
-    let mut out = vec![0f32; MERGED * MERGED * MERGED_DIM];
-    for oy in 0..MERGED {
-        for ox in 0..MERGED {
-            let dst = (oy * MERGED + ox) * MERGED_DIM;
+/// `grid` is the patch grid side (32 for 512 px), so the merged side is `grid / SHUFFLE`.
+fn pixel_shuffle(h: &[f32], grid: usize) -> Vec<f32> {
+    let merged = grid / SHUFFLE;
+    let mut out = vec![0f32; merged * merged * MERGED_DIM];
+    for oy in 0..merged {
+        for ox in 0..merged {
+            let dst = (oy * merged + ox) * MERGED_DIM;
             for iy in 0..SHUFFLE {
                 for ix in 0..SHUFFLE {
                     let ty = oy * SHUFFLE + iy;
                     let tx = ox * SHUFFLE + ix;
-                    let src = (ty * GRID + tx) * D_MODEL;
+                    let src = (ty * grid + tx) * D_MODEL;
                     let lane = (iy * SHUFFLE + ix) * D_MODEL;
                     out[dst + lane..dst + lane + D_MODEL].copy_from_slice(&h[src..src + D_MODEL]);
                 }
@@ -222,13 +226,13 @@ fn load_image(path: &str, width: usize, height: usize) -> Vec<f32> {
     img
 }
 
-fn synthetic_image() -> Vec<f32> {
-    let mut img = vec![0f32; IMG * IMG * 3];
-    for y in 0..IMG {
-        for x in 0..IMG {
+fn synthetic_image(side: usize) -> Vec<f32> {
+    let mut img = vec![0f32; side * side * 3];
+    for y in 0..side {
+        for x in 0..side {
             for c in 0..3 {
                 let v = ((x * 13 + y * 7 + c * 29) % 256) as f64 / 255.0;
-                img[(y * IMG + x) * 3 + c] = ((v - MEAN[c]) / STD[c]) as f32;
+                img[(y * side + x) * 3 + c] = ((v - MEAN[c]) / STD[c]) as f32;
             }
         }
     }
@@ -236,9 +240,17 @@ fn synthetic_image() -> Vec<f32> {
 }
 
 /// conv 16x16 stride 16, channels-first weights laid out as [kx, ky, c, out].
-fn patch_embed(img: &[f32], w: &[f32], b: &[f32], threads: usize) -> Vec<f32> {
-    let mut out = vec![0f32; GRID * GRID * D_MODEL];
-    let chunk = (GRID * GRID).div_ceil(threads).max(1);
+fn patch_embed(
+    img: &[f32],
+    w: &[f32],
+    b: &[f32],
+    grid: usize,
+    side: usize,
+    threads: usize,
+) -> Vec<f32> {
+    let tokens = grid * grid;
+    let mut out = vec![0f32; tokens * D_MODEL];
+    let chunk = tokens.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         for (ti, slot) in out.chunks_mut(chunk * D_MODEL).enumerate() {
             let p0 = ti * chunk;
@@ -246,8 +258,8 @@ fn patch_embed(img: &[f32], w: &[f32], b: &[f32], threads: usize) -> Vec<f32> {
             s.spawn(move || {
                 for p in 0..n {
                     let idx = p0 + p;
-                    let py = idx / GRID;
-                    let px = idx % GRID;
+                    let py = idx / grid;
+                    let px = idx % grid;
                     for o in 0..D_MODEL {
                         let mut acc = 0f32;
                         for ky in 0..PATCH {
@@ -255,7 +267,7 @@ fn patch_embed(img: &[f32], w: &[f32], b: &[f32], threads: usize) -> Vec<f32> {
                                 for c in 0..3 {
                                     let wv = w[kx + PATCH * (ky + PATCH * (c + 3 * o))];
                                     acc += img
-                                        [((py * PATCH + ky) * IMG + (px * PATCH + kx)) * 3 + c]
+                                        [((py * PATCH + ky) * side + (px * PATCH + kx)) * 3 + c]
                                         * wv;
                                 }
                             }
@@ -269,80 +281,55 @@ fn patch_embed(img: &[f32], w: &[f32], b: &[f32], threads: usize) -> Vec<f32> {
     out
 }
 
-fn transformer_layer(g: &Gguf, path: &str, layer: usize, threads: usize, h: &mut [f32]) {
+fn transformer_layer(
+    g: &Gguf,
+    path: &str,
+    layer: usize,
+    threads: usize,
+    tokens: usize,
+    h: &mut [f32],
+) {
     let p = |s: &str| format!("v.blk.{layer}.{s}");
     let ln1w = load(g, path, &p("ln1.weight"));
     let ln1b = load(g, path, &p("ln1.bias"));
     let ln2w = load(g, path, &p("ln2.weight"));
     let ln2b = load(g, path, &p("ln2.bias"));
 
-    let normed = layer_norm(h, GRID * GRID, D_MODEL, &ln1w, &ln1b);
+    let normed = layer_norm(h, tokens, D_MODEL, &ln1w, &ln1b);
     let wq = load(g, path, &p("attn_q.weight"));
     let bq = load(g, path, &p("attn_q.bias"));
     let wk = load(g, path, &p("attn_k.weight"));
     let bk = load(g, path, &p("attn_k.bias"));
     let wv = load(g, path, &p("attn_v.weight"));
     let bv = load(g, path, &p("attn_v.bias"));
-    let q = linear(
-        &normed,
-        GRID * GRID,
-        D_MODEL,
-        &wq,
-        Some(&bq),
-        D_MODEL,
-        threads,
-    );
-    let k = linear(
-        &normed,
-        GRID * GRID,
-        D_MODEL,
-        &wk,
-        Some(&bk),
-        D_MODEL,
-        threads,
-    );
-    let v = linear(
-        &normed,
-        GRID * GRID,
-        D_MODEL,
-        &wv,
-        Some(&bv),
-        D_MODEL,
-        threads,
-    );
+    let q = linear(&normed, tokens, D_MODEL, &wq, Some(&bq), D_MODEL, threads);
+    let k = linear(&normed, tokens, D_MODEL, &wk, Some(&bk), D_MODEL, threads);
+    let v = linear(&normed, tokens, D_MODEL, &wv, Some(&bv), D_MODEL, threads);
     drop((wq, bq, wk, bk, wv, bv, normed));
 
-    let attn = attention(&q, &k, &v, GRID * GRID, threads);
+    let attn = attention(&q, &k, &v, tokens, threads);
     drop((q, k, v));
     let wo = load(g, path, &p("attn_out.weight"));
     let bo = load(g, path, &p("attn_out.bias"));
-    let proj = linear(
-        &attn,
-        GRID * GRID,
-        D_MODEL,
-        &wo,
-        Some(&bo),
-        D_MODEL,
-        threads,
-    );
+    let proj = linear(&attn, tokens, D_MODEL, &wo, Some(&bo), D_MODEL, threads);
     drop((wo, bo, attn));
     for i in 0..h.len() {
         h[i] += proj[i];
     }
 
-    let normed = layer_norm(h, GRID * GRID, D_MODEL, &ln2w, &ln2b);
+    let normed = layer_norm(h, tokens, D_MODEL, &ln2w, &ln2b);
     // The file names the MLP halves backwards: its `ffn_down.bias` has 3072 values (the widened
     // half) and `ffn_up.bias` has 768, so the widening layer is the tensor called ffn_down.
     let wu = load(g, path, &p("ffn_down.weight"));
     let bu = load(g, path, &p("ffn_down.bias"));
-    let mut up = linear(&normed, GRID * GRID, D_MODEL, &wu, Some(&bu), FF, threads);
+    let mut up = linear(&normed, tokens, D_MODEL, &wu, Some(&bu), FF, threads);
     drop((wu, bu, normed));
     for x in up.iter_mut() {
         *x = gelu(*x);
     }
     let wd = load(g, path, &p("ffn_up.weight"));
     let bd = load(g, path, &p("ffn_up.bias"));
-    let down = linear(&up, GRID * GRID, FF, &wd, Some(&bd), D_MODEL, threads);
+    let down = linear(&up, tokens, FF, &wd, Some(&bd), D_MODEL, threads);
     drop((wd, bd, up));
     for i in 0..h.len() {
         h[i] += down[i];
@@ -354,6 +341,7 @@ fn main() {
     let mut out_path: Option<String> = None;
     let mut dump_dir: Option<String> = None;
     let mut image_path: Option<String> = None;
+    let mut bench = false;
     let mut width = IMG;
     let mut height = IMG;
     let mut threads = std::thread::available_parallelism()
@@ -366,6 +354,7 @@ fn main() {
         match a.as_str() {
             "--model" => model = Some(args.next().unwrap_or_else(|| die("--model needs a path"))),
             "--out" => out_path = Some(args.next().unwrap_or_else(|| die("--out needs a path"))),
+            "--bench" => bench = true,
             "--dump-weights" => {
                 dump_dir = Some(
                     args.next()
@@ -394,61 +383,70 @@ fn main() {
         return;
     }
 
-    let w_patch = load(&g, &path, "v.patch_embd.weight");
-    // F32 tensor arrives as [kx, ky, c, out] already flattened; nothing to reorder.
-    let b_patch = load(&g, &path, "v.patch_embd.bias");
-    let pos = load(&g, &path, "v.position_embd.weight");
+    if bench {
+        for side in [256usize, 384, 512] {
+            let img = synthetic_image(side);
+            for th in [1usize, 4] {
+                let mut times = Vec::new();
+                for rep in 0..3 {
+                    let r = run_once(&g, &path, side, th, &img);
+                    times.push(r.elapsed_ms);
+                    println!(
+                        "bench size={side} threads={th} rep={rep} time_ms={:.1} tokens={} merged={} gflop={:.1}",
+                        r.elapsed_ms,
+                        r.tokens,
+                        r.merged,
+                        r.flops / 1e9
+                    );
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let med = times[times.len() / 2];
+                let spread = (times[times.len() - 1] - times[0]) / med * 100.0;
+                println!(
+                    "bench size={side} threads={th} median_ms={med:.1} spread_pct={spread:.1}"
+                );
+            }
+        }
+        return;
+    }
 
-    let t0 = Instant::now();
+    if width != height {
+        die("--width and --height must be equal (the patch grid is square)");
+    }
+    let side = width;
+    if !side.is_multiple_of(PATCH * SHUFFLE) || side / PATCH > IMG / PATCH {
+        die(&format!(
+            "size must be a multiple of {} and at most {IMG} px (got {side})",
+            PATCH * SHUFFLE
+        ));
+    }
     let img = match image_path.as_deref() {
         Some(p) => load_image(p, width, height),
-        None => synthetic_image(),
+        None => synthetic_image(side),
     };
-    let mut h = patch_embed(&img, &w_patch, &b_patch, threads);
-
-    // position embedding is [d, n] with d fastest: index = d + 768 * token
-    for t in 0..GRID * GRID {
-        for d in 0..D_MODEL {
-            h[t * D_MODEL + d] += pos[d + D_MODEL * t];
-        }
-    }
-
-    for layer in 0..LAYERS {
-        transformer_layer(&g, &path, layer, threads, &mut h);
-    }
-
-    let post_w = load(&g, &path, "v.post_ln.weight");
-    let post_b = load(&g, &path, "v.post_ln.bias");
-    let h = layer_norm(&h, GRID * GRID, D_MODEL, &post_w, &post_b);
-
-    let shuffled = pixel_shuffle(&h);
-    drop(h);
-    let fc = load(&g, &path, "mm.model.fc.weight");
-    let out = linear(
-        &shuffled,
-        MERGED * MERGED,
-        MERGED_DIM,
-        &fc,
-        None,
-        OUT_DIM,
-        threads,
-    );
-    let elapsed = t0.elapsed();
-
-    let flops = analytic_flops();
-    let gflops = flops / elapsed.as_secs_f64() / 1e9;
+    let r = run_once(&g, &path, side, threads, &img);
+    let out = r.out;
+    let elapsed_ms = r.elapsed_ms;
+    let flops = r.flops;
+    let gflops = flops / (elapsed_ms / 1e3) / 1e9;
 
     let sum: f64 = out.iter().map(|&v| v as f64).sum();
     let mean = sum / out.len() as f64;
     let var = out.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / out.len() as f64;
     let head: Vec<String> = out.iter().take(5).map(|v| format!("{v:.6}")).collect();
 
-    println!("tokens {GRID}x{GRID} -> merged {MERGED}x{MERGED}, hidden {D_MODEL}, blocks {LAYERS}");
-    println!("output shape [{} x {}]", MERGED * MERGED, OUT_DIM);
+    println!(
+        "tokens {}x{} -> merged {}x{}, hidden {D_MODEL}, blocks {LAYERS}",
+        side / PATCH,
+        side / PATCH,
+        r.merged,
+        r.merged
+    );
+    println!("output shape [{} x {}]", r.merged * r.merged, OUT_DIM);
     println!("checksum {sum:.6}");
     println!("mean {mean:.6} std {:.6}", var.sqrt());
     println!("first5 {}", head.join(" "));
-    println!("time_ms {:.1}", elapsed.as_secs_f64() * 1e3);
+    println!("time_ms {elapsed_ms:.1}");
     println!(
         "gflops {gflops:.1} (analytic cost {:.1} GFLOP)",
         flops / 1e9
@@ -464,9 +462,65 @@ fn main() {
     }
 }
 
-/// Shape arithmetic, the same numbers the issue quotes: patch embed + 12 blocks + connector.
-fn analytic_flops() -> f64 {
-    let t = (GRID * GRID) as f64;
+/// One forward of the tower at `side` px on `threads` threads.
+struct VitOut {
+    out: Vec<f32>,
+    elapsed_ms: f64,
+    flops: f64,
+    tokens: usize,
+    merged: usize,
+}
+
+fn run_once(g: &Gguf, path: &str, side: usize, threads: usize, img: &[f32]) -> VitOut {
+    let grid = side / PATCH;
+    let tokens = grid * grid;
+    let merged = grid / SHUFFLE;
+    let w_patch = load(g, path, "v.patch_embd.weight");
+    // F32 tensor arrives as [kx, ky, c, out] already flattened; nothing to reorder.
+    let b_patch = load(g, path, "v.patch_embd.bias");
+    let pos = load(g, path, "v.position_embd.weight");
+    let t0 = Instant::now();
+    let mut h = patch_embed(img, &w_patch, &b_patch, grid, side, threads);
+    // position embedding is [d, n] with d fastest: index = d + 768 * token. A smaller grid reads
+    // the top-left subgrid of the 32x32 table it was trained with (cost only, no accuracy claim).
+    for t in 0..tokens {
+        let ty = t / grid;
+        let tx = t % grid;
+        let src = ty * (IMG / PATCH) + tx;
+        for d in 0..D_MODEL {
+            h[t * D_MODEL + d] += pos[d + D_MODEL * src];
+        }
+    }
+    for layer in 0..LAYERS {
+        transformer_layer(g, path, layer, threads, tokens, &mut h);
+    }
+    let post_w = load(g, path, "v.post_ln.weight");
+    let post_b = load(g, path, "v.post_ln.bias");
+    let h = layer_norm(&h, tokens, D_MODEL, &post_w, &post_b);
+    let shuffled = pixel_shuffle(&h, grid);
+    drop(h);
+    let fc = load(g, path, "mm.model.fc.weight");
+    let out = linear(
+        &shuffled,
+        merged * merged,
+        MERGED_DIM,
+        &fc,
+        None,
+        OUT_DIM,
+        threads,
+    );
+    VitOut {
+        out,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        flops: analytic_flops(grid),
+        tokens,
+        merged,
+    }
+}
+
+/// Shape arithmetic: patch embed + 12 blocks + connector, for a `grid` x `grid` patch layout.
+fn analytic_flops(grid: usize) -> f64 {
+    let t = (grid * grid) as f64;
     let d = D_MODEL as f64;
     let ff = FF as f64;
     let patch = t * d * (PATCH * PATCH * 3) as f64 * 2.0;
@@ -474,7 +528,8 @@ fn analytic_flops() -> f64 {
     let ffn = 2.0 * 2.0 * t * d * ff;
     let attn = 2.0 * 2.0 * t * t * d;
     let block = qkv_out + ffn + attn;
-    let connector = (MERGED * MERGED) as f64 * (MERGED_DIM * OUT_DIM) as f64 * 2.0;
+    let merged = grid / SHUFFLE;
+    let connector = (merged * merged) as f64 * (MERGED_DIM * OUT_DIM) as f64 * 2.0;
     patch + LAYERS as f64 * block + connector
 }
 
@@ -557,7 +612,7 @@ mod tests {
                 }
             }
         }
-        let out = pixel_shuffle(&h);
+        let out = pixel_shuffle(&h, GRID);
         let oy = 1;
         let ox = 2;
         let base = (oy * MERGED + ox) * MERGED_DIM;
