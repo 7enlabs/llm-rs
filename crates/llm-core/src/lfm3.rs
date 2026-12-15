@@ -8,6 +8,7 @@
 use std::io;
 
 use crate::gguf::{Gguf, Value};
+use crate::lora::Lora;
 use crate::model::{mat_from_tensor, rmsnorm, silu, Mat};
 use crate::quant::quantize;
 
@@ -78,6 +79,7 @@ pub struct Lfm3 {
     tok_embd: Mat,
     out_norm: Vec<f32>,
     layers: Vec<Layer>,
+    lora: Option<Lora>,
 }
 
 fn get_u(g: &Gguf, k: &str) -> io::Result<usize> {
@@ -245,11 +247,29 @@ impl Lfm3 {
             tok_embd,
             out_norm,
             layers,
+            lora: None,
         })
     }
 
     pub fn vocab(&self) -> usize {
         self.tok_embd.rows()
+    }
+
+    /// Attach a LoRA adapter applied to the projections it names, base weights stay shared.
+    pub fn set_lora(&mut self, lora: Lora) {
+        self.lora = Some(lora);
+    }
+
+    pub fn token_embedding(&self, id: usize) -> Vec<f32> {
+        self.tok_embd.row(id)
+    }
+
+    fn mv_l(&self, li: usize, tag: &str, m: &Mat, x: &[f32]) -> Vec<f32> {
+        let mut y = Self::mv(m, x);
+        if let Some(l) = &self.lora {
+            l.apply(li, tag, x, &mut y);
+        }
+        y
     }
 
     fn mv(m: &Mat, x: &[f32]) -> Vec<f32> {
@@ -280,7 +300,7 @@ impl Lfm3 {
             } => (conv, in_proj, out_proj),
             _ => unreachable!(),
         };
-        let bcx = Self::mv(in_proj, &norm);
+        let bcx = self.mv_l(li, "shortconv.in_proj", in_proj, &norm);
         let h = c.n_embd;
         let mut gated = vec![0f32; h];
         for d in 0..h {
@@ -308,7 +328,7 @@ impl Lfm3 {
         for d in 0..h {
             y[d] = conv_out[d] * bcx[h + d];
         }
-        let out = Self::mv(out_proj, &y);
+        let out = self.mv_l(li, "shortconv.out_proj", out_proj, &y);
         rmsnorm(&out, &l.post_attn, c.eps)
     }
 
@@ -336,9 +356,9 @@ impl Lfm3 {
             } => (wq, wk, wv, wo, gate, q_norm, k_norm, *n_head_kv, *sliding),
             _ => unreachable!(),
         };
-        let mut q = Self::mv(wq, &norm);
-        let mut k = Self::mv(wk, &norm);
-        let v = Self::mv(wv, &norm);
+        let mut q = self.mv_l(li, "attn_q", wq, &norm);
+        let mut k = self.mv_l(li, "attn_k", wk, &norm);
+        let v = self.mv_l(li, "attn_v", wv, &norm);
         let hd = c.head_dim;
         for h in 0..c.n_head {
             let s = h * hd;
@@ -420,13 +440,13 @@ impl Lfm3 {
             x[d] += out[d];
         }
         let h = rmsnorm(&x, &l.ffn_norm, c.eps);
-        let gate = Self::mv(&l.gate, &h);
-        let up = Self::mv(&l.up, &h);
+        let gate = self.mv_l(li, "ffn_gate", &l.gate, &h);
+        let up = self.mv_l(li, "ffn_up", &l.up, &h);
         let mut mid = vec![0f32; c.n_ffn];
         for i in 0..c.n_ffn {
             mid[i] = silu(gate[i]) * up[i];
         }
-        let ffn = Self::mv(&l.down, &mid);
+        let ffn = self.mv_l(li, "ffn_down", &l.down, &mid);
         let ffn = rmsnorm(&ffn, &l.post_ffn, c.eps);
         for d in 0..c.n_embd {
             x[d] += ffn[d];
@@ -440,11 +460,25 @@ impl Lfm3 {
         &self,
         ids: &[u32],
         st: &mut State,
+        dump: Option<&mut Vec<Vec<f32>>>,
+    ) -> Vec<f32> {
+        let embeds: Vec<Vec<f32>> = ids
+            .iter()
+            .map(|&id| self.tok_embd.row(id as usize))
+            .collect();
+        self.forward_embeds(&embeds, st, dump)
+    }
+
+    /// Same as [`Self::forward`] but with caller-provided embeddings, for image token injection.
+    pub fn forward_embeds(
+        &self,
+        embeds: &[Vec<f32>],
+        st: &mut State,
         mut dump: Option<&mut Vec<Vec<f32>>>,
     ) -> Vec<f32> {
         let mut last = Vec::new();
-        for &id in ids {
-            let mut x = self.tok_embd.row(id as usize);
+        for x0 in embeds {
+            let mut x = x0.clone();
             if let Some(d) = dump.as_deref_mut() {
                 d.push(x.clone());
             }

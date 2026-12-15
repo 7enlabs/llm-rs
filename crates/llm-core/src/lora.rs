@@ -215,7 +215,10 @@ fn load_gguf(path: &str) -> Result<Lora, String> {
     // `adapter.lora_alpha` is f32 in the gguf type table. The map holds it as its raw `Value`; float and
     // integer are separate variants, and reading the integer one when the file holds a float is the mistake
     // this comment exists to prevent.
-    let alpha = match g.kv.get("adapter.lora_alpha") {
+    let alpha_val =
+        g.kv.get("adapter.lora_alpha")
+            .or_else(|| g.kv.get("adapter.lora.alpha"));
+    let alpha = match alpha_val {
         Some(crate::gguf::Value::F(a)) => *a,
         Some(crate::gguf::Value::U(a)) => *a as f64,
         Some(crate::gguf::Value::I(a)) => *a as f64,
@@ -790,6 +793,29 @@ mod tests {
         // alpha 1, rank 2, so the scale is 0.5. The integer reading would give about 5.3e8.
         assert!(
             (l.updates[0].scale - 0.5).abs() < 1e-6,
+            "scale was {}",
+            l.updates[0].scale
+        );
+    }
+
+    /// llama.cpp writes alpha under `adapter.lora.alpha`; the older key is `adapter.lora_alpha`. Missing the
+    /// second name silently falls back to alpha 1.0, so every update is scaled by the wrong factor.
+    #[test]
+    fn lora_alpha_is_read_from_the_dotted_key() {
+        let mut bytes = adapter_gguf(8.0, &[1.0, 1.0, 1.0, 1.0], &[1.0; 6], 2, 2);
+        let needle = b"adapter.lora_alpha";
+        let dotted = b"adapter.lora.alpha";
+        let at = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("key present");
+        bytes[at..at + needle.len()].copy_from_slice(dotted);
+        let path = scratch("alpha_dotted.lora");
+        fs::write(&path, &bytes).unwrap();
+        let l = Lora::load(&path).expect("load");
+        // alpha 8, rank 2 -> scale 4.0; the missing-key fallback would give 0.5.
+        assert!(
+            (l.updates[0].scale - 4.0).abs() < 1e-6,
             "scale was {}",
             l.updates[0].scale
         );
