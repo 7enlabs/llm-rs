@@ -1,6 +1,6 @@
 //! Run the fixed prompt set through the engine and report which answers survived.
 //!
-//! usage: llm-eval <model.gguf> [n_predict]
+//! usage: llm-eval <model.gguf> [n_predict] | llm-eval --audit-checker
 //!
 //! Greedy decoding, a fresh cache per question, and the scorer from `llm_core::quality`. The point is
 //! to have a number that moves when the weights change and does not move when the box is busy, so it
@@ -8,7 +8,7 @@
 
 use llm_core::model::{Kv, Model};
 use llm_core::pool::Pool;
-use llm_core::quality::{judge, passes, Verdict, CASES};
+use llm_core::quality::{audit_decoys, judge, passes, AuditRow, Verdict, CASES};
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
@@ -199,7 +199,43 @@ fn print_report(results: &[CaseResult]) -> bool {
     if !failed.is_empty() {
         println!("failed: {}", failed.join(" | "));
     }
+    print_checker_audit(&audit_decoys());
     failed.is_empty()
+}
+
+/// Prints how many decoys the scorer gets wrong. The number rides on every run so a score carries
+/// how much the scorer itself can be trusted.
+fn print_checker_audit(rows: &[AuditRow]) {
+    let reject = rows.iter().filter(|r| !r.accept).count();
+    let fp = rows.iter().filter(|r| r.false_positive()).count();
+    let rate = if reject == 0 {
+        0.0
+    } else {
+        fp as f64 * 100.0 / reject as f64
+    };
+    println!("checker: {fp}/{reject} must-reject decoys accepted (false positive rate {rate:.1}%)");
+}
+
+/// `--audit-checker`: scores the scorer. Prints every decoy and exits 1 if any verdict is wrong.
+fn run_checker_audit() -> i32 {
+    let rows = audit_decoys();
+    println!("-- checker audit (case, answer, expected verdict, got)");
+    for r in &rows {
+        let mark = if r.wrong() { "FAIL" } else { "ok  " };
+        let want = if r.accept { "accept" } else { "reject" };
+        let got = if r.got { "accept" } else { "reject" };
+        let shown = format!("{:?}", r.answer);
+        println!(
+            "{mark} {:<20} {:<46} expect={want} got={got}",
+            r.case, shown
+        );
+    }
+    print_checker_audit(&rows);
+    if rows.iter().any(|r| r.wrong()) {
+        1
+    } else {
+        0
+    }
 }
 
 fn main() {
@@ -209,10 +245,13 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-eval",
-            "llm-eval <model.gguf> [n_predict]",
-            "runs the answer cases in quality.rs and scores them",
+            "llm-eval <model.gguf> [n_predict] | llm-eval --audit-checker",
+            "runs the answer cases in quality.rs and scores them; --audit-checker scores the scorer",
         );
         return;
+    }
+    if std::env::args().skip(1).any(|a| a == "--audit-checker") {
+        std::process::exit(run_checker_audit());
     }
     let (path, n_predict) = parse_args();
 
