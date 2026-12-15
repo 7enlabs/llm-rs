@@ -2,7 +2,7 @@
 # Every bug in the 09/12 note has a test. This script proves each test can actually fail: it puts the bug back,
 # runs the one test that is supposed to catch it, and reports the guard as blind if the test stays green.
 #
-#   scripts/check-guards.sh          # all fourteen cases
+#   scripts/check-guards.sh          # all cases
 #   scripts/check-guards.sh rope     # only cases whose name contains "rope"
 #
 # A green test next to a live bug is the failure mode this catches. Two guards in this repo were exactly that:
@@ -142,8 +142,8 @@ gate layered_head_buf crates/llm-core/src/model.rs \
 
 # 10. The HuggingFace path rotated at the plain angles while the config said `linear`.
 gate hf_rope_linear crates/llm-core/src/hf_model.rs \
-    'pos as f32 * m.rope_pos_scale' \
-    'pos as f32' 1 \
+    'rope_pos_scale = 1.0 / f;' \
+    'rope_pos_scale = 1.0;' 1 \
     -p llm-core --lib a_linear_scale_moves_the_logits_to_half_the_position
 
 # 11. The loader applied a factor to a scaling kind it cannot apply instead of refusing it.
@@ -154,14 +154,14 @@ gate hf_rope_refusal crates/llm-core/src/hf_model.rs \
 
 # 12. `linear` was read and thrown away: the rule returns the factor instead of the position it divides by.
 gate gguf_rope_rule crates/llm-core/src/model.rs \
-    'Ok(1.0 / factor as f32)' \
-    'Ok(1.0)' 1 \
+    'Ok(GgufRope { pos_scale: 1.0 / factor as f32, yarn: None })' \
+    'Ok(GgufRope { pos_scale: 1.0, yarn: None })' 1 \
     -p llm-core --lib a_gguf_linear_scale_divides_the_position
 
 # 13. The gguf loader kept the field at 1.0, so the block in the file reached nothing.
 gate gguf_rope_loader crates/llm-core/src/model.rs \
-    'let rope_pos_scale = rope_pos_scale_for(&g.kv, &arch)?;' \
-    'let rope_pos_scale = 1.0;' 1 \
+    'let rope = rope_scaling_for(&g.kv, &arch)?;' \
+    'let rope = GgufRope { pos_scale: 1.0, yarn: None };' 1 \
     -p llm-core --lib a_gguf_linear_scale_reaches_the_angles
 
 # 14. The rotation truncated the fractional position a linear factor produces, which is the same as no factor.
@@ -169,6 +169,36 @@ gate gguf_rope_forward crates/llm-core/src/model.rs \
     'let theta = pos / base.powf((2 * i) as f32 / dim as f32);' \
     'let theta = pos.trunc() / base.powf((2 * i) as f32 / dim as f32);' 1 \
     -p llm-core --lib a_half_position_rotates_to_between_its_neighbours
+
+# 15. Yarn on a gguf lost its original context length, so the reference frequency blend was wrong.
+gate gguf_yarn_loader crates/llm-core/src/model.rs \
+    'orig_ctx: orig as f32,' \
+    'orig_ctx: 0.0,' 1 \
+    -p llm-core --lib a_gguf_yarn_scale_builds_the_reference_table
+
+# 16. The HuggingFace loader stopped applying llama3 scaling to the forward pass.
+gate hf_llama3_loader crates/llm-core/src/hf_model.rs \
+    'Some(s) if s.kind == "llama3" => {' \
+    'Some(s) if s.kind == "llama3-disabled" => {' 1 \
+    -p llm-core --lib a_llama3_scale_matches_the_reference_wavelength_blend
+
+# 17. The gguf loader left residual scaling at 1.0, so the declared flag did nothing.
+gate gguf_resid_loader crates/llm-core/src/model.rs \
+    '1.0 / (cfg.n_layer as f32).sqrt()' \
+    '1.0' 1 \
+    -p llm-bench --test parity_engine_train residual_scaling_is_applied_the_same_way_by_both_loaders
+
+# 18. The batched prefill path dropped residual scaling while the single-token path kept it.
+gate prefill_resid_scale crates/llm-core/src/model.rs \
+    'x[b][i] += rs * aos[b][i];' \
+    'x[b][i] += aos[b][i];' 1 \
+    -p llm-bench --test parity_engine_train residual_scaling_is_applied_the_same_way_by_both_loaders
+
+# 19. The HuggingFace forward kept carrying the field but stopped multiplying the attention branch.
+gate hf_resid_forward crates/llm-core/src/hf_model.rs \
+    'let rs = m.resid_scale;' \
+    'let rs = 1.0;' 1 \
+    -p llm-core --lib residual_scale_changes_the_huggingface_forward
 
 echo
 if [ ${#blind[@]} -gt 0 ] || [ ${#broken[@]} -gt 0 ]; then

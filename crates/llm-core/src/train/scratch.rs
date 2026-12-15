@@ -107,6 +107,7 @@ fn layer(rng: &mut Rng, cfg: &ScratchCfg) -> Layer {
         top_k: 1,
         expert_scale: 1.0,
         shexp: None,
+        resid_scale: 1.0 / (cfg.n_layers as f32).sqrt(),
     }
 }
 

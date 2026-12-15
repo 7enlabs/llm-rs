@@ -56,6 +56,10 @@ struct Fixture {
 }
 
 fn fixture(dir: &Path) -> Fixture {
+    fixture_with(dir, LAYERS, false)
+}
+
+fn fixture_with(dir: &Path, layers: usize, residual_scaling: bool) -> Fixture {
     assert_ne!(
         HEAD_DIM,
         D / N_HEAD,
@@ -88,7 +92,7 @@ fn fixture(dir: &Path) -> Fixture {
         noise(VOCAB * D, 2, 0.8),
     );
 
-    for i in 0..LAYERS {
+    for i in 0..layers {
         let p = |n: &str| format!("blk.{i}.{n}");
         let s = 100 + i as u32 * 31;
         push(p("attn_norm.weight"), vec![D as u64], vec![1.0; D]);
@@ -145,7 +149,7 @@ fn fixture(dir: &Path) -> Fixture {
     let meta = vec![
         ("general.architecture", Value::Str("qwen3".into())),
         ("general.name", Value::Str("parity-fixture".into())),
-        ("qwen3.block_count", Value::U(LAYERS as u64)),
+        ("qwen3.block_count", Value::U(layers as u64)),
         ("qwen3.embedding_length", Value::U(D as u64)),
         ("qwen3.feed_forward_length", Value::U(FFN as u64)),
         ("qwen3.attention.head_count", Value::U(N_HEAD as u64)),
@@ -160,6 +164,10 @@ fn fixture(dir: &Path) -> Fixture {
         ("qwen3.context_length", Value::U(64)),
         ("tokenizer.ggml.tokens", Value::Arr(tokens)),
     ];
+    let mut meta = meta;
+    if residual_scaling {
+        meta.push(("qwen3.residual_scaling", Value::Bool(true)));
+    }
 
     let refs: Vec<Tensor> = tensors
         .iter()
@@ -170,7 +178,11 @@ fn fixture(dir: &Path) -> Fixture {
             quantised: None,
         })
         .collect();
-    let path = dir.join("parity-qwen3.gguf");
+    let path = dir.join(if residual_scaling {
+        "parity-qwen3-residual.gguf"
+    } else {
+        "parity-qwen3.gguf"
+    });
     write(
         path.to_str().expect("utf-8 path"),
         &File_ {
@@ -428,6 +440,65 @@ fn a_saved_checkpoint_reads_back_with_the_same_logits() {
     assert!(
         (diff as f64) < scale * 1e-4,
         "saving the fixture moved the engine's logits by {diff} on logits of {scale:.3}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A file that declares `residual_scaling` scales each branch by `1/sqrt(layers)` before the residual add.
+/// Both the engine loader and the training loader must read that flag and scale by the same factor; a path
+/// that leaves its scale at 1.0 drifts far outside the Q8 envelope once there is more than one layer.
+#[test]
+fn residual_scaling_is_applied_the_same_way_by_both_loaders() {
+    let d = scratch("residual");
+    let layers = 4usize;
+    let f = fixture_with(&d, layers, true);
+    let engine = engine_logits(&f.path, &[TOKEN, 11]);
+    let train = train_logits(&f.path, &[TOKEN, 11]);
+    let expected = 1.0 / (layers as f32).sqrt();
+
+    let em = llm_core::model::Model::load(f.path.to_str().expect("utf-8 path"), true)
+        .expect("engine loads");
+    assert!(
+        (em.resid_scale - expected).abs() < 1e-6,
+        "engine scale {} != {expected}",
+        em.resid_scale
+    );
+    let net = llm_core::train::load_for_training(f.path.to_str().expect("utf-8 path"), None)
+        .expect("train loads");
+    for (i, layer) in net.layers.iter().enumerate() {
+        assert!(
+            (layer.resid_scale - expected).abs() < 1e-6,
+            "layer {i} scale {} != {expected}",
+            layer.resid_scale
+        );
+    }
+
+    let diff = max_abs_diff(&engine, &train);
+    let scale = engine.iter().fold(0.0f32, |a, v| a.max(v.abs())) as f64;
+    assert_eq!(
+        argmax(&engine),
+        argmax(&train),
+        "the two paths pick different next tokens"
+    );
+    assert!(
+        (diff as f64) < scale * ENGINE_TOL,
+        "engine and training stack disagree by {diff} on logits of {scale:.3}, outside the Q8 envelope"
+    );
+
+    // Saving has to keep the flag: a checkpoint trained with the scale must still load with it.
+    let out = d.join("residual-saved.gguf");
+    llm_core::train::save_for_training(
+        &net,
+        f.path.to_str().expect("utf-8 path"),
+        out.to_str().expect("utf-8 path"),
+    )
+    .expect("save");
+    let reloaded = llm_core::model::Model::load(out.to_str().expect("utf-8 path"), true)
+        .expect("engine reloads");
+    assert!(
+        (reloaded.resid_scale - expected).abs() < 1e-6,
+        "saved file reloaded with scale {} instead of {expected}",
+        reloaded.resid_scale
     );
     let _ = std::fs::remove_dir_all(&d);
 }

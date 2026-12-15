@@ -38,6 +38,8 @@ pub struct Layer {
     /// any, is added unscaled on top.
     pub expert_scale: f32,
     pub shexp: Option<Expert>,
+    /// Scales each residual branch, matching models trained with `1/sqrt(n_layer)`.
+    pub resid_scale: f32,
 }
 
 pub struct LayerCache {
@@ -75,7 +77,14 @@ impl Layer {
             .collect();
         let attn = self.attn.forward(&hn1, self.eps);
         let x1: Vec<Vec<f32>> = (0..t)
-            .map(|i| xs[i].iter().zip(&attn.out[i]).map(|(a, b)| a + b).collect())
+            .map(|i| {
+                let s = self.resid_scale;
+                xs[i]
+                    .iter()
+                    .zip(&attn.out[i])
+                    .map(|(a, b)| a + s * b)
+                    .collect()
+            })
             .collect();
         let hn2: Vec<Vec<f32>> = x1
             .iter()
@@ -103,7 +112,8 @@ impl Layer {
                     (0..self.d).map(|c| mixed[c] + sd[c]).collect()
                 }
             };
-            out.push((0..self.d).map(|c| x1[i][c] + mixed[c]).collect());
+            let s = self.resid_scale;
+            out.push((0..self.d).map(|c| x1[i][c] + s * mixed[c]).collect());
             selected.push(picked);
             expert_out.push(outs);
         }
@@ -121,7 +131,12 @@ impl Layer {
 
     pub fn backward(&self, cache: &LayerCache, dout: &[Vec<f32>]) -> LayerGrads {
         let t = dout.len();
+        let s = self.resid_scale;
         let mut d_x1: Vec<Vec<f32>> = dout.to_vec();
+        let din: Vec<Vec<f32>> = dout
+            .iter()
+            .map(|r| r.iter().map(|v| s * v).collect())
+            .collect();
         let mut d_router = vec![vec![0f32; self.d]; self.router.len()];
         let mut d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = self
             .experts
@@ -146,7 +161,7 @@ impl Layer {
                 &cache.hn2[i],
                 &cache.selected[i],
                 &cache.expert_out[i],
-                &dout[i],
+                &din[i],
                 self.d,
                 self.d_hid,
                 &mut d_router,
@@ -164,7 +179,7 @@ impl Layer {
                     sh,
                     self.d,
                     self.d_hid,
-                    &dout[i],
+                    &din[i],
                 );
                 // The shared expert is one MLP seen by every position, so its adapter gradient accumulates too.
                 if let Some(dl) = dl {
@@ -214,7 +229,11 @@ impl Layer {
         }
 
         // Attention branch: the same residual gradient also flows into the block.
-        let g = self.attn.backward(&cache.attn, &d_x1);
+        let din_attn: Vec<Vec<f32>> = d_x1
+            .iter()
+            .map(|r| r.iter().map(|v| s * v).collect())
+            .collect();
+        let g = self.attn.backward(&cache.attn, &din_attn);
         let mut d_norm1 = vec![0f32; self.d];
         let mut dxs = d_x1.clone();
         for (i, row) in dxs.iter_mut().enumerate() {
@@ -567,6 +586,7 @@ mod layer_tests {
             top_k: 2,
             expert_scale: 1.0,
             shexp: None,
+            resid_scale: 1.0,
         }
     }
 

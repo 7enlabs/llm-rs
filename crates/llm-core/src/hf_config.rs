@@ -63,6 +63,8 @@ pub struct ModelConfig {
     /// `AutoModel` or Ministral). So a file that wants alternation says so per layer, and a file that says
     /// nothing means "uniform", not "alternating by index".
     pub windowed: Vec<bool>,
+    /// `residual_scaling` from config.json: branches are scaled by `1/sqrt(n_layer)` before the residual add.
+    pub residual_scaling: bool,
 }
 
 /// The rotary embedding settings, as `config.json` spells them.
@@ -86,6 +88,9 @@ pub struct RopeScaling {
     /// are present the reference derives the attention factor from them instead of from `factor` alone.
     pub mscale: Option<f32>,
     pub mscale_all_dim: Option<f32>,
+    /// `llama3` scaling: wavelength thresholds as factors of the original window.
+    pub low_freq_factor: Option<f32>,
+    pub high_freq_factor: Option<f32>,
 }
 
 impl Rope {
@@ -229,6 +234,10 @@ impl ModelConfig {
                 .collect(),
             None => Vec::new(),
         };
+        let residual_scaling = v
+            .get("residual_scaling")
+            .and_then(|x| x.as_bool())
+            .unwrap_or_default();
         Ok(ModelConfig {
             arch,
             model_type,
@@ -246,6 +255,7 @@ impl ModelConfig {
             dtype,
             sliding_window,
             windowed,
+            residual_scaling,
         })
     }
 
@@ -312,6 +322,8 @@ fn rope_scaling(v: &Json) -> Option<RopeScaling> {
         beta_slow: f("beta_slow"),
         mscale: f("mscale"),
         mscale_all_dim: f("mscale_all_dim"),
+        low_freq_factor: f("low_freq_factor"),
+        high_freq_factor: f("high_freq_factor"),
     })
 }
 

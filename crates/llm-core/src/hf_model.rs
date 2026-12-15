@@ -181,6 +181,7 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
     // as success.
     let mut rope_pos_scale = 1.0;
     let mut rope_yarn = None;
+    let mut rope_llama3 = None;
     match hf.rope.scaling.as_ref() {
         None => {}
         Some(s) if s.kind == "linear" => {
@@ -233,12 +234,42 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
                 attn_factor,
             });
         }
+        Some(s) if s.kind == "llama3" => {
+            let factor = s.factor.unwrap_or(0.0);
+            let low = s.low_freq_factor.unwrap_or(0.0);
+            let high = s.high_freq_factor.unwrap_or(0.0);
+            let orig = s.original_max_position_embeddings.unwrap_or(0);
+            if !(factor > 1.0 && factor.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind llama3 without a finite factor above 1",
+                ));
+            }
+            if !(low > 0.0 && high > low && high.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind llama3 needs 0 < low_freq_factor < high_freq_factor",
+                ));
+            }
+            if orig == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rope_scaling kind llama3 without original_max_position_embeddings",
+                ));
+            }
+            rope_llama3 = Some(crate::model::Llama3 {
+                factor,
+                orig_ctx: orig as f32,
+                low_freq_factor: low,
+                high_freq_factor: high,
+            });
+        }
         Some(s) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                "rope_scaling kind {:?} is not applied by this loader: only linear and yarn are, \
-                     and the others need a blend this path does not compute",
+                "rope_scaling kind {:?} is not applied by this loader: only linear, yarn and llama3 \
+                     are, and the others need a blend this path does not compute",
                 s.kind
             ),
             ))
@@ -256,6 +287,12 @@ pub fn build(hf: &ModelConfig, loaded: &Loaded) -> io::Result<Model> {
         ds2: None,
         rope_pos_scale,
         rope_yarn,
+        rope_llama3,
+        resid_scale: if hf.residual_scaling {
+            1.0 / (hf.n_layer as f32).sqrt()
+        } else {
+            1.0
+        },
     })
 }
 
@@ -297,12 +334,7 @@ pub fn forward_exact(
         // rope, through the engine's own routine: a hand written copy here would be a second
         // implementation of the thing being checked, and the first version of it rotated the wrong
         // halves and still matched at position 0, where the rotation is the identity.
-        let table = match &m.rope_yarn {
-            Some(yarn) => yarn.table_at(pos as f32, head_dim, c.rope_base),
-            None => {
-                crate::model::rope_table_at(pos as f32 * m.rope_pos_scale, head_dim, c.rope_base)
-            }
-        };
+        let table = m.rope_table(pos as f32, head_dim, c.rope_base);
         // Norm, then rotate, which is the order transformers uses: the norm is applied to the projection
         // output and the rotation follows.
         //
@@ -382,8 +414,9 @@ pub fn forward_exact(
             }
         }
         let attn = mul(&layer.wo, &ctx);
+        let rs = m.resid_scale;
         for j in 0..c.n_embd {
-            x[j] += attn[j];
+            x[j] += rs * attn[j];
         }
         let h2 = crate::model::rmsnorm(&x, &layer.ffn_norm, c.eps);
         let g = mul(&layer.gate, &h2);
@@ -391,7 +424,7 @@ pub fn forward_exact(
         let act: Vec<f32> = g.iter().zip(&u).map(|(g, u)| silu(*g) * u).collect();
         let down = mul(&layer.down, &act);
         for j in 0..c.n_embd {
-            x[j] += down[j];
+            x[j] += rs * down[j];
         }
     }
     let xf = crate::model::rmsnorm(&x, &m.out_norm, c.eps);
@@ -819,7 +852,7 @@ mod tests {
         let a = forward_exact(&yarn, 4, 7, &mut ky, &mut vy);
         let mut kp = vec![Vec::new(); plain.cfg.n_layer];
         let mut vp = vec![Vec::new(); plain.cfg.n_layer];
-        forward_exact(&plain, 3, 7, &mut kp, &mut vp);
+        forward_exact(&plain, 3, 3, &mut kp, &mut vp);
         let b = forward_exact(&plain, 4, 7, &mut kp, &mut vp);
         let worst = a
             .iter()
@@ -832,11 +865,108 @@ mod tests {
         );
     }
 
+    /// `llama3` scaling matches the reference wavelength blend: high frequency pairs untouched, low
+    /// frequency divided by the factor, the middle eased on wavelength. Numbers came from
+    /// `_compute_llama3_parameters` with dim 8, base 1e6, factor 8, low 1, high 4, orig 4096.
+    #[test]
+    fn a_llama3_scale_matches_the_reference_wavelength_blend() {
+        let block = r#""rope_scaling":{"type":"llama3","factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":4096}"#;
+        let text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            &format!(r#""tie_word_embeddings":false,{block}"#),
+        );
+        let m = build(&ModelConfig::parse(&text).expect("config"), &tiny(0.1)).expect("build");
+        let l3 = m
+            .rope_llama3
+            .expect("a llama3 block has to reach the model");
+        assert_eq!(m.rope_pos_scale, 1.0, "llama3 is not a position division");
+        assert!(m.rope_yarn.is_none());
+        let want_inv = [1.0f32, 0.031_622_78, 0.000_125, 0.000_003_952_846_8];
+        let got = l3.inv_freq(8, 1_000_000.0);
+        for (i, (g, w)) in got.iter().zip(want_inv.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-6, "pair {i}: got {g}, want {w}");
+        }
+        let pos = 7.0;
+        let table = l3.table_at(pos, 8, 1_000_000.0);
+        let want = [
+            (0.656_986_6f64, 0.753_902_3f64),
+            (0.219_556_11, 0.975_599_9),
+            (0.000_875, 0.999_999_64),
+            (0.000_027_669_93, 1.0),
+        ];
+        for (i, (sin, cos)) in want.iter().enumerate() {
+            let g = table[i];
+            assert!(
+                (g.0 as f64 - sin).abs() < 2e-6 && (g.1 as f64 - cos).abs() < 2e-6,
+                "pair {i}: got {g:?}, want ({sin}, {cos})"
+            );
+        }
+    }
+
+    /// A llama3 block missing its wavelengths or window is invalid data, not a silent plain table.
+    #[test]
+    fn a_llama3_scale_without_its_numbers_is_an_error() {
+        for block in [
+            r#""rope_scaling":{"type":"llama3","low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":4096}"#,
+            r#""rope_scaling":{"type":"llama3","factor":8.0,"high_freq_factor":4.0,"original_max_position_embeddings":4096}"#,
+            r#""rope_scaling":{"type":"llama3","factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0}"#,
+            r#""rope_scaling":{"type":"llama3","factor":8.0,"low_freq_factor":4.0,"high_freq_factor":1.0,"original_max_position_embeddings":4096}"#,
+        ] {
+            let text = QWEN3.replace(
+                r#""tie_word_embeddings":false"#,
+                &format!(r#""tie_word_embeddings":false,{block}"#),
+            );
+            let e = err_of(build(
+                &ModelConfig::parse(&text).expect("config"),
+                &tiny(0.1),
+            ));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{block}");
+        }
+    }
+
+    /// The branch has to reach the forward pass: llama3 scaling at the same positions must move logits.
+    #[test]
+    fn a_llama3_scale_reaches_the_forward_pass() {
+        let mut l = spread(0.3);
+        // Both projections share one generated shape, so without this every q head equals its k
+        // partner and rotating both leaves their dot product unchanged: the test would pass by
+        // never testing rope at all.
+        if let Some(k) = l.tensors.get_mut("model.layers.0.self_attn.k_proj.weight") {
+            k.rotate_left(1);
+        }
+        let block = r#""rope_scaling":{"type":"llama3","factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":512}"#;
+        let text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            &format!(r#""tie_word_embeddings":false,{block}"#),
+        );
+        let small_base = text.replace("\"rope_theta\":1000000.0", "\"rope_theta\":10000.0");
+        let plain_text = QWEN3.replace("\"rope_theta\":1000000.0", "\"rope_theta\":10000.0");
+        let scaled = build(&ModelConfig::parse(&small_base).expect("config"), &l).expect("build");
+        let plain = build(&ModelConfig::parse(&plain_text).expect("config"), &l).expect("build");
+        let mut ks = vec![Vec::new(); scaled.cfg.n_layer];
+        let mut vs = vec![Vec::new(); scaled.cfg.n_layer];
+        forward_exact(&scaled, 3, 3, &mut ks, &mut vs);
+        let a = forward_exact(&scaled, 4, 7, &mut ks, &mut vs);
+        let mut kp = vec![Vec::new(); plain.cfg.n_layer];
+        let mut vp = vec![Vec::new(); plain.cfg.n_layer];
+        forward_exact(&plain, 3, 7, &mut kp, &mut vp);
+        let b = forward_exact(&plain, 4, 7, &mut kp, &mut vp);
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst > 1e-4,
+            "llama3 changed nothing in the forward pass, worst {worst}"
+        );
+    }
+
     /// A kind this path cannot apply is refused at load with the kind in the message. Loading it anyway
     /// would rotate at plain angles for the whole of a 128k context and never say so.
     #[test]
     fn an_unapplied_rope_scale_is_refused_by_name() {
-        for kind in ["llama3", "dynamic"] {
+        for kind in ["dynamic"] {
             let text = QWEN3.replace(
                 r#""tie_word_embeddings":false"#,
                 &format!(
@@ -1041,5 +1171,31 @@ mod tests {
         // a name that is neither window kind is treated as full attention, not assumed windowed
         let odd = with(r#""sliding_window":2,"layer_types":["full_attention","something_new"]"#);
         assert_eq!(odd.windowed, vec![false, false]);
+    }
+
+    /// The safetensors forward has to apply `resid_scale` to both branch outputs, not just carry the field.
+    #[test]
+    fn residual_scale_changes_the_huggingface_forward() {
+        let hf = ModelConfig::parse(QWEN3).expect("config");
+        let plain = build(&hf, &tiny(0.1)).expect("build");
+        let mut scaled = build(&hf, &tiny(0.1)).expect("build");
+        scaled.resid_scale = 0.5;
+        let n = plain.layers.len();
+        let (mut k1, mut v1, mut k2, mut v2) = (
+            vec![Vec::new(); n],
+            vec![Vec::new(); n],
+            vec![Vec::new(); n],
+            vec![Vec::new(); n],
+        );
+        let a = forward_exact(&plain, 1, 0, &mut k1, &mut v1);
+        let b = forward_exact(&scaled, 1, 0, &mut k2, &mut v2);
+        let worst = a
+            .iter()
+            .zip(&b)
+            .fold(0.0f32, |w, (x, y)| w.max((x - y).abs()));
+        assert!(
+            worst > 1e-6,
+            "forward ignored the residual scale (worst {worst})"
+        );
     }
 }

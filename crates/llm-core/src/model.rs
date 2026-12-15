@@ -893,6 +893,65 @@ pub struct Model {
     /// each pair of the dimension keeps a different frequency, with a linear ramp between the two
     /// correction dims, so it needs its own table rather than a scaled position.
     pub rope_yarn: Option<Yarn>,
+    /// Present when the file declares `rope_scaling` of kind `llama3`. The reference leaves high
+    /// frequency pairs untouched, divides low frequency pairs by `factor`, and blends the ones
+    /// between `high_freq_wavelen` and `low_freq_wavelen` on wavelength, not on dimension index.
+    pub rope_llama3: Option<Llama3>,
+    /// Multiplier on every attention and FFN branch before it is added to the residual stream.
+    /// 1.0 unless the file declares `residual_scaling`: models trained with that set use `1/sqrt(n_layer)`.
+    pub resid_scale: f32,
+}
+
+/// Llama 3.1 rope scaling parameters (`_compute_llama3_parameters` in transformers).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Llama3 {
+    pub factor: f32,
+    pub orig_ctx: f32,
+    pub low_freq_factor: f32,
+    pub high_freq_factor: f32,
+}
+
+impl Llama3 {
+    pub fn inv_freq(&self, dim: usize, base: f32) -> Vec<f32> {
+        let low_wavelen = self.orig_ctx / self.low_freq_factor;
+        let high_wavelen = self.orig_ctx / self.high_freq_factor;
+        (0..dim / 2)
+            .map(|i| {
+                let inv = 1.0 / base.powf((2 * i) as f32 / dim as f32);
+                let wavelen = 2.0 * std::f32::consts::PI / inv;
+                if wavelen > low_wavelen {
+                    inv / self.factor
+                } else if wavelen < high_wavelen {
+                    inv
+                } else {
+                    let smooth = (self.orig_ctx / wavelen - self.low_freq_factor)
+                        / (self.high_freq_factor - self.low_freq_factor);
+                    (1.0 - smooth) * (inv / self.factor) + smooth * inv
+                }
+            })
+            .collect()
+    }
+
+    /// Same table shape as [`rope_table_at`]. The reference leaves the magnitude at 1.0.
+    pub fn table_at(&self, pos: f32, dim: usize, base: f32) -> Vec<(f32, f32)> {
+        self.inv_freq(dim, base)
+            .into_iter()
+            .map(|f| (pos * f).sin_cos())
+            .collect()
+    }
+}
+
+impl Model {
+    /// The rope table for one position, through whichever scaling the file declared.
+    pub fn rope_table(&self, pos: f32, dim: usize, base: f32) -> Vec<(f32, f32)> {
+        if let Some(yarn) = &self.rope_yarn {
+            yarn.table_at(pos, dim, base)
+        } else if let Some(l3) = &self.rope_llama3 {
+            l3.table_at(pos, dim, base)
+        } else {
+            rope_table_at(pos * self.rope_pos_scale, dim, base)
+        }
+    }
 }
 
 /// YaRN parameters from a `config.json`: the frequency blend across the dimension plus the magnitude
@@ -2275,22 +2334,38 @@ fn value_width(v: Option<&Value>, head_dim: usize) -> Result<usize, String> {
     }
 }
 
-/// The position multiplier a gguf `rope.scaling` block asks for, read from the file's metadata.
+/// The rope scaling a gguf `rope.scaling` block asks for, read from the file's metadata.
 ///
-/// llama.cpp writes `{arch}.rope.scaling.type` and `{arch}.rope.scaling.factor`. `linear` is a factor on the
-/// position and nothing else, which is the one form this engine rotates with: `1/factor` puts position
-/// `n * factor` at the angles the plain table gives `n`. `yarn` and every other kind blend the frequencies per
-/// dimension, so a file carrying one is refused with the kind in the message. Loading it at the plain angles
-/// would answer with plausible numbers that drift past the trained window, and nothing in the output would say
-/// so.
-///
-/// The keys are namespaced by architecture (`llama.rope.scaling.type`), so the arch has to arrive here rather
-/// than being guessed: a file written for one arch under another arch's name is not this engine's problem, but
-/// reading the wrong key silently is.
-fn rope_pos_scale_for(kv: &BTreeMap<String, Value>, arch: &str) -> io::Result<f32> {
+/// llama.cpp writes `{arch}.rope.scaling.type` and `{arch}.rope.scaling.factor`. `linear` is a factor
+/// on the position; `yarn` is the reference frequency blend with its own table, using the keys
+/// llama.cpp writes beside it. Every other kind is refused with the kind in the message.
+#[derive(Debug)]
+struct GgufRope {
+    pos_scale: f32,
+    yarn: Option<Yarn>,
+}
+
+fn gguf_num(kv: &BTreeMap<String, Value>, key: &str) -> io::Result<Option<f64>> {
+    match kv.get(key) {
+        None => Ok(None),
+        Some(Value::F(f)) => Ok(Some(*f)),
+        Some(Value::U(u)) => Ok(Some(*u as f64)),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{key} must be a number, found {other:?}"),
+        )),
+    }
+}
+
+fn rope_scaling_for(kv: &BTreeMap<String, Value>, arch: &str) -> io::Result<GgufRope> {
     let key = format!("{arch}.rope.scaling.type");
     let kind = match kv.get(&key) {
-        None => return Ok(1.0),
+        None => {
+            return Ok(GgufRope {
+                pos_scale: 1.0,
+                yarn: None,
+            })
+        }
         Some(Value::Str(s)) => s.as_str(),
         Some(other) => {
             return Err(io::Error::new(
@@ -2299,40 +2374,76 @@ fn rope_pos_scale_for(kv: &BTreeMap<String, Value>, arch: &str) -> io::Result<f3
             ))
         }
     };
+    let plain = GgufRope {
+        pos_scale: 1.0,
+        yarn: None,
+    };
     match kind {
-        // llama.cpp writes "none" for a file it converted without scaling, so it means the plain table.
-        "none" => Ok(1.0),
+        "none" => Ok(plain),
         "linear" => {
             let fkey = format!("{arch}.rope.scaling.factor");
-            let factor = match kv.get(&fkey) {
-                Some(Value::F(f)) => *f,
-                Some(Value::U(u)) => *u as f64,
-                Some(other) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{fkey} must be a number, found {other:?}"),
-                    ))
-                }
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{key} is linear but {fkey} is missing"),
-                    ))
-                }
-            };
+            let factor = gguf_num(kv, &fkey)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{key} is linear but {fkey} is missing"),
+                )
+            })?;
             if !factor.is_finite() || factor <= 0.0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{fkey} is {factor}, a position multiplier needs a finite factor above zero"),
                 ));
             }
-            Ok(1.0 / factor as f32)
+            Ok(GgufRope { pos_scale: 1.0 / factor as f32, yarn: None })
+        }
+        "yarn" => {
+            let factor = gguf_num(kv, &format!("{arch}.rope.scaling.factor"))?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{key} is yarn but its factor is missing"),
+                    )
+                })?;
+            if !factor.is_finite() || factor <= 0.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{key} is yarn with factor {factor}, needs a finite factor above zero"),
+                ));
+            }
+            let orig = match gguf_num(kv, &format!("{arch}.rope.scaling.original_context_length"))? {
+                Some(v) => v,
+                None => gguf_num(kv, &format!("{arch}.context_length"))?.unwrap_or(0.0),
+            };
+            if !orig.is_finite() || orig <= 0.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{key} is yarn without an original context length"),
+                ));
+            }
+            let beta_fast = gguf_num(kv, &format!("{arch}.rope.scaling.yarn_beta_fast"))?.unwrap_or(32.0);
+            let beta_slow = gguf_num(kv, &format!("{arch}.rope.scaling.yarn_beta_slow"))?.unwrap_or(1.0);
+            let f = factor as f32;
+            let attn_factor = match gguf_num(kv, &format!("{arch}.rope.scaling.yarn_attn_factor"))? {
+                Some(v) if v > 0.0 => v as f32,
+                _ if f <= 1.0 => 1.0,
+                _ => 0.1 * f.ln() + 1.0,
+            };
+            Ok(GgufRope {
+                pos_scale: 1.0,
+                yarn: Some(Yarn {
+                    factor: f,
+                    orig_ctx: orig as f32,
+                    beta_fast: beta_fast as f32,
+                    beta_slow: beta_slow as f32,
+                    attn_factor,
+                }),
+            })
         }
         other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "{key} is {other}, which blends the rope frequencies per dimension; this engine applies a \
-                 position factor only, so the file is refused rather than loaded at the plain angles"
+                "{key} is {other}, which blends the rope frequencies per dimension; this engine applies \
+                 linear and yarn only, so the file is refused rather than loaded at the plain angles"
             ),
         )),
     }
@@ -2464,6 +2575,8 @@ impl Model {
                 ds2: Some(d),
                 rope_pos_scale: 1.0,
                 rope_yarn: None,
+                rope_llama3: None,
+                resid_scale: 1.0,
             });
         }
         let ds2 = None;
@@ -2891,9 +3004,18 @@ impl Model {
             }
         }
 
-        // A gguf can carry `rope.scaling` too, and the same two rules hold as on the HuggingFace path:
-        // `linear` divides the position, everything else is refused rather than run at the plain angles.
-        let rope_pos_scale = rope_pos_scale_for(&g.kv, &arch)?;
+        // A gguf can carry `rope.scaling` too: `linear` divides the position, `yarn` carries its own
+        // frequency blend, and everything else is refused rather than run at the plain angles.
+        let rope = rope_scaling_for(&g.kv, &arch)?;
+        let resid_scaled = matches!(
+            g.kv.get(&format!("{arch}.residual_scaling")),
+            Some(crate::gguf::Value::Bool(true))
+        );
+        let resid_scale = if resid_scaled {
+            1.0 / (cfg.n_layer as f32).sqrt()
+        } else {
+            1.0
+        };
         Ok(Model {
             cfg,
             tok_embd,
@@ -2903,8 +3025,10 @@ impl Model {
             phi2,
             gemma,
             ds2,
-            rope_pos_scale,
-            rope_yarn: None,
+            rope_pos_scale: rope.pos_scale,
+            rope_yarn: rope.yarn,
+            rope_llama3: None,
+            resid_scale,
         })
     }
 
@@ -2992,6 +3116,7 @@ impl Model {
         let mut head_buf = vec![0f32; c.head_dim];
         let mut attn = vec![0f32; q_dim];
         let mut scores = vec![0f32; kv.ctx().min(pos + 1).max(1)];
+        let rope_table = self.rope_table(pos as f32, c.head_dim, c.rope_base);
 
         for (li, layer) in self.layers.iter().enumerate() {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
@@ -3031,12 +3156,7 @@ impl Model {
                     rmsnorm_into(head, n, c.eps, &mut head_buf);
                     head.copy_from_slice(&head_buf);
                 }
-                rope_style_at(
-                    head,
-                    pos as f32 * self.rope_pos_scale,
-                    c.rope_base,
-                    c.rope_interleaved,
-                );
+                rope_with_style(head, &rope_table, c.rope_interleaved);
             }
             for hh in 0..c.n_head_kv {
                 let s = hh * c.head_dim;
@@ -3045,12 +3165,7 @@ impl Model {
                     rmsnorm_into(head, n, c.eps, &mut head_buf);
                     head.copy_from_slice(&head_buf);
                 }
-                rope_style_at(
-                    head,
-                    pos as f32 * self.rope_pos_scale,
-                    c.rope_base,
-                    c.rope_interleaved,
-                );
+                rope_with_style(head, &rope_table, c.rope_interleaved);
             }
 
             kv.store(li, pos, &k, &v);
@@ -3082,8 +3197,9 @@ impl Model {
             }
 
             let ao = mm(&layer.wo, &quantize(&attn), pool);
+            let rs = self.resid_scale;
             for i in 0..c.n_embd {
-                x[i] += ao[i];
+                x[i] += rs * ao[i];
             }
 
             let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
@@ -3105,7 +3221,7 @@ impl Model {
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
             let down = mm(&layer.down, &quantize(&act), pool);
             for i in 0..c.n_embd {
-                x[i] += down[i];
+                x[i] += rs * down[i];
             }
         }
 
@@ -3194,6 +3310,7 @@ impl Model {
         // panics on the first QK-normed head. Qwen3 carries one, and every model with `attn_q_norm` hit this
         // path through `forward_layers` while `forward` kept working, which is why it survived.
         let mut head_buf = vec![0f32; c.head_dim];
+        let rope_table = self.rope_table(pos as f32, c.head_dim, c.rope_base);
 
         for (li, layer) in self.layers.iter().enumerate().take(n) {
             let h = rmsnorm(&x, &layer.attn_norm, c.eps);
@@ -3212,12 +3329,7 @@ impl Model {
                     rmsnorm_into(head, nb, c.eps, &mut head_buf);
                     head.copy_from_slice(&head_buf);
                 }
-                rope_style_at(
-                    head,
-                    pos as f32 * self.rope_pos_scale,
-                    c.rope_base,
-                    c.rope_interleaved,
-                );
+                rope_with_style(head, &rope_table, c.rope_interleaved);
             }
             for hh in 0..c.n_head_kv {
                 let s = hh * c.head_dim;
@@ -3226,12 +3338,7 @@ impl Model {
                     rmsnorm_into(head, nb, c.eps, &mut head_buf);
                     head.copy_from_slice(&head_buf);
                 }
-                rope_style_at(
-                    head,
-                    pos as f32 * self.rope_pos_scale,
-                    c.rope_base,
-                    c.rope_interleaved,
-                );
+                rope_with_style(head, &rope_table, c.rope_interleaved);
             }
 
             kv.store(li, pos, &k, &v);
@@ -3259,8 +3366,9 @@ impl Model {
             }
 
             let attn_out = layer.wo.gemv(&quantize(&attn));
+            let rs = self.resid_scale;
             for i in 0..c.n_embd {
-                x[i] += attn_out[i];
+                x[i] += rs * attn_out[i];
             }
 
             let h2 = rmsnorm(&x, &layer.ffn_norm, c.eps);
@@ -3269,7 +3377,7 @@ impl Model {
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
             let down = layer.down.gemv(&quantize(&act));
             for i in 0..c.n_embd {
-                x[i] += down[i];
+                x[i] += rs * down[i];
             }
         }
 
@@ -3912,9 +4020,10 @@ impl Model {
             }
             1 => {
                 st.aos = out.into_iter().collect();
+                let rs = self.resid_scale;
                 for b in 0..st.n {
                     for i in 0..c.n_embd {
-                        st.x[b][i] += st.aos[b][i];
+                        st.x[b][i] += rs * st.aos[b][i];
                     }
                 }
             }
@@ -3932,9 +4041,10 @@ impl Model {
             }
             _ => {
                 st.downs = out.into_iter().collect();
+                let rs = self.resid_scale;
                 for b in 0..st.n {
                     for i in 0..c.n_embd {
-                        st.x[b][i] += st.downs[b][i];
+                        st.x[b][i] += rs * st.downs[b][i];
                     }
                 }
             }
@@ -3961,7 +4071,7 @@ impl Model {
         let stages = self.layers.len() * 4;
         let batch = (batch.max(4)) & !3;
         let rope: Vec<Vec<(f32, f32)>> = (0..tokens.len())
-            .map(|i| rope_table_at((start + i) as f32 * self.rope_pos_scale, hd, c.rope_base))
+            .map(|i| self.rope_table((start + i) as f32, hd, c.rope_base))
             .collect();
         let mut pc = PCtx {
             kv,
@@ -4054,7 +4164,7 @@ impl Model {
         let stage = crate::stage::StagePool::new(stage_threads);
         // One table per position, shared by every head of every layer.
         let rope_tables: Vec<Vec<(f32, f32)>> = (0..tokens.len())
-            .map(|i| rope_table_at((start + i) as f32 * self.rope_pos_scale, hd, c.rope_base))
+            .map(|i| self.rope_table((start + i) as f32, hd, c.rope_base))
             .collect();
         let mut rows_out: Vec<Vec<f32>> = Vec::new();
         let mut cursor = 0;
@@ -4186,9 +4296,10 @@ impl Model {
                 }
                 let aos = self.mm_batch(&layer.wo, &attn_acts, pool);
                 let t_rs = phase::enabled().then(std::time::Instant::now);
+                let rs = self.resid_scale;
                 for b in 0..n {
                     for i in 0..c.n_embd {
-                        x[b][i] += aos[b][i];
+                        x[b][i] += rs * aos[b][i];
                     }
                 }
                 if let Some(t) = t_rs {
@@ -4220,7 +4331,7 @@ impl Model {
                 let t_rs2 = phase::enabled().then(std::time::Instant::now);
                 for b in 0..n {
                     for i in 0..c.n_embd {
-                        x[b][i] += downs[b][i];
+                        x[b][i] += rs * downs[b][i];
                     }
                 }
                 if let Some(t) = t_rs2 {
@@ -4313,6 +4424,8 @@ mod tests {
             ds2: None,
             rope_pos_scale: 1.0,
             rope_yarn: None,
+            rope_llama3: None,
+            resid_scale: 1.0,
         }
     }
 
@@ -5243,13 +5356,7 @@ impl Model {
         // The rotation depends only on the position, so the table is built once per prompt
         // instead of a `powf` and a `sin_cos` per pair per head per layer: 5,2 million of them.
         let rope_tables: Vec<Vec<(f32, f32)>> = (0..n)
-            .map(|i| {
-                rope_table_at(
-                    (start + i) as f32 * self.rope_pos_scale,
-                    c.head_dim,
-                    c.rope_base,
-                )
-            })
+            .map(|i| self.rope_table((start + i) as f32, c.head_dim, c.rope_base))
             .collect();
         let mut gate = Vec::new();
         let mut up = Vec::new();
@@ -5606,9 +5713,10 @@ impl Model {
             let views: Vec<crate::q4k_v2::ActView> = wide.iter().map(|a| a.view()).collect();
             run_into(&layer.wo, w.wo.as_ref(), &views, &acts, &mut scratch);
             let tr = std::time::Instant::now();
+            let rs = self.resid_scale;
             for b in 0..n {
                 for i in 0..embd {
-                    x[b * embd + i] += scratch[b * embd + i];
+                    x[b * embd + i] += rs * scratch[b * embd + i];
                 }
             }
             t_res += tr.elapsed().as_secs_f64();
@@ -5644,7 +5752,7 @@ impl Model {
             let tr = std::time::Instant::now();
             for b in 0..n {
                 for i in 0..embd {
-                    x[b * embd + i] += gate[b * embd + i];
+                    x[b * embd + i] += rs * gate[b * embd + i];
                 }
             }
             t_res += tr.elapsed().as_secs_f64();
@@ -6208,13 +6316,16 @@ mod mv_t_tests {
     #[test]
     fn a_gguf_without_rope_scaling_is_not_scaled() {
         let kv = BTreeMap::new();
-        assert_eq!(rope_pos_scale_for(&kv, "llama").expect("no block"), 1.0);
+        assert_eq!(
+            rope_scaling_for(&kv, "llama").expect("no block").pos_scale,
+            1.0
+        );
         let mut kv = BTreeMap::new();
         kv.insert(
             "llama.rope.scaling.type".to_string(),
             Value::Str("none".to_string()),
         );
-        assert_eq!(rope_pos_scale_for(&kv, "llama").expect("none"), 1.0);
+        assert_eq!(rope_scaling_for(&kv, "llama").expect("none").pos_scale, 1.0);
     }
 
     /// `linear` divides the position by the factor, and the key is namespaced: the block under another arch
@@ -6227,8 +6338,16 @@ mod mv_t_tests {
             Value::Str("linear".to_string()),
         );
         kv.insert("qwen3.rope.scaling.factor".to_string(), Value::F(2.0));
-        assert_eq!(rope_pos_scale_for(&kv, "qwen3").expect("linear"), 0.5);
-        assert_eq!(rope_pos_scale_for(&kv, "llama").expect("other arch"), 1.0);
+        assert_eq!(
+            rope_scaling_for(&kv, "qwen3").expect("linear").pos_scale,
+            0.5
+        );
+        assert_eq!(
+            rope_scaling_for(&kv, "llama")
+                .expect("other arch")
+                .pos_scale,
+            1.0
+        );
     }
 
     /// A factor that would divide by zero, flip the sign or be NaN is an error, not a silent 1.0.
@@ -6249,23 +6368,54 @@ mod mv_t_tests {
             if let Some(f) = factor {
                 kv.insert("llama.rope.scaling.factor".to_string(), Value::F(f));
             }
-            let e = rope_pos_scale_for(&kv, "llama").expect_err("must be refused");
+            let e = rope_scaling_for(&kv, "llama").expect_err("must be refused");
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "factor {factor:?}");
         }
     }
 
-    /// `yarn` and friends blend the frequencies per dimension. Loading one at the plain angles is the failure
-    /// this refusal exists to stop, so the message names the kind.
+    /// A gguf `yarn` block reaches the `Yarn` table with the keys llama.cpp writes, and the missing
+    /// original length falls back to the file's trained context instead of zero.
+    #[test]
+    fn a_gguf_yarn_scale_builds_the_reference_table() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "llama.rope.scaling.type".to_string(),
+            Value::Str("yarn".to_string()),
+        );
+        kv.insert("llama.rope.scaling.factor".to_string(), Value::F(2.0));
+        kv.insert("llama.context_length".to_string(), Value::U(4096));
+        let r = rope_scaling_for(&kv, "llama").expect("yarn");
+        assert_eq!(r.pos_scale, 1.0, "yarn is not a position division");
+        let yarn = r.yarn.expect("yarn has to reach the model");
+        assert_eq!(yarn.orig_ctx, 4096.0);
+        assert_eq!(yarn.beta_fast, 32.0);
+        assert_eq!(yarn.beta_slow, 1.0);
+        assert!((yarn.attn_factor - (0.1 * 2f32.ln() + 1.0)).abs() < 1e-6);
+        let want = Yarn {
+            factor: 2.0,
+            orig_ctx: 4096.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attn_factor: yarn.attn_factor,
+        };
+        assert_eq!(
+            yarn.table_at(7.0, 8, 1_000_000.0),
+            want.table_at(7.0, 8, 1_000_000.0)
+        );
+    }
+
+    /// Scaling kinds this engine has no blend for. Loading one at the plain angles is the failure this
+    /// refusal exists to stop, so the message names the kind.
     #[test]
     fn a_gguf_unapplied_rope_scale_is_refused_by_name() {
-        for kind in ["yarn", "llama3", "dynamic", "mystery"] {
+        for kind in ["llama3", "dynamic", "mystery"] {
             let mut kv = BTreeMap::new();
             kv.insert(
                 "llama.rope.scaling.type".to_string(),
                 Value::Str(kind.to_string()),
             );
             kv.insert("llama.rope.scaling.factor".to_string(), Value::F(8.0));
-            let e = rope_pos_scale_for(&kv, "llama").expect_err("must be refused");
+            let e = rope_scaling_for(&kv, "llama").expect_err("must be refused");
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{kind}");
             assert!(
                 e.to_string().contains(kind),
@@ -6402,7 +6552,7 @@ mod mv_t_tests {
     /// scaling block must behave in exactly two ways: `none` and no block agree to the bit, and `linear 2`
     /// moves the logits, because half the position is a different rotation.
     ///
-    /// This is the wiring half of the proof. The arithmetic of `1/factor` is on `rope_pos_scale_for` above, and
+    /// This is the wiring half of the proof. The arithmetic of `1/factor` is on `rope_scaling_for` above, and
     /// the exact angles are on the HuggingFace gate, which can place one token at position 6 and another at 3.
     #[test]
     fn a_gguf_linear_scale_reaches_the_angles() {
