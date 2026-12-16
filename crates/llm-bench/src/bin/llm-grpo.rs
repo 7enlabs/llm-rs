@@ -274,6 +274,37 @@ fn reference_logprobs(
         .collect()
 }
 
+fn trainable_groups(groups: &[Group], filter_same_reward: bool) -> Vec<usize> {
+    if !filter_same_reward {
+        return (0..groups.len()).collect();
+    }
+    let same_reward: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            let first = g.rollouts[0].reward;
+            g.rollouts.iter().all(|r| r.reward == first)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if same_reward.len() == groups.len() {
+        die(&format!(
+            "all {} groups have identical rewards; nothing to train",
+            groups.len()
+        ));
+    }
+    if !same_reward.is_empty() {
+        println!(
+            "filter: skipped {} of {} groups with identical rewards",
+            same_reward.len(),
+            groups.len()
+        );
+    }
+    (0..groups.len())
+        .filter(|i| !same_reward.contains(i))
+        .collect()
+}
+
 fn run_train(args: &[String]) {
     let student = need(args, "--student");
     let cache_path = need(args, "--cache");
@@ -305,35 +336,7 @@ fn run_train(args: &[String]) {
     if groups.iter().any(|g| g.rollouts.is_empty()) {
         die(&format!("{cache_path}: a group has no rollouts"));
     }
-    let same_reward: Vec<usize> = groups
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| {
-            let first = g.rollouts[0].reward;
-            g.rollouts.iter().all(|r| r.reward == first)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let trainable: Vec<usize> = if filter_same_reward {
-        if same_reward.len() == groups.len() {
-            die(&format!(
-                "all {} groups have identical rewards; nothing to train",
-                groups.len()
-            ));
-        }
-        if !same_reward.is_empty() {
-            println!(
-                "filter: skipped {} of {} groups with identical rewards",
-                same_reward.len(),
-                groups.len()
-            );
-        }
-        (0..groups.len())
-            .filter(|i| !same_reward.contains(i))
-            .collect()
-    } else {
-        (0..groups.len()).collect()
-    };
+    let trainable = trainable_groups(&groups, filter_same_reward);
     let mut model =
         load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));
     let refs: Vec<Vec<Option<Vec<f32>>>> = if cfg.kl_beta > 0.0 {
