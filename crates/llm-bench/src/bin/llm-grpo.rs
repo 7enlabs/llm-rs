@@ -5,8 +5,10 @@
 //!   llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64]
 //!                  [--temperature 1.0] [--seed 7]
 //!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
-//!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature 1.0]
+//!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature T]
 //!                  [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]
+//!   train defaults --temperature to the sampling temperature stored in the cache; a different
+//!   value is refused.
 //!
 //! `p.tsv` has one `prompt<TAB>answer` per line. Reward is 1 when the decoded sampled text
 //! contains the answer verbatim, else 0. The cache stores the sampled ids, the rollout policy's
@@ -242,7 +244,7 @@ fn run_cache(args: &[String]) {
             seed,
         ));
     }
-    let bytes = grpo::encode(&groups);
+    let bytes = grpo::encode(&groups, temperature);
     std::fs::write(&out, &bytes).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
     let tokens: usize = groups
         .iter()
@@ -311,17 +313,18 @@ fn baseline_values(
     values
 }
 
-fn load_groups(cache_path: &str) -> Vec<Group> {
+fn load_groups(cache_path: &str) -> (Vec<Group>, f32) {
     let bytes =
         std::fs::read(cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
-    let groups = grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
+    let (groups, temperature) =
+        grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
     if groups.is_empty() {
         die(&format!("{cache_path}: no groups"));
     }
     if groups.iter().any(|g| g.rollouts.is_empty()) {
         die(&format!("{cache_path}: a group has no rollouts"));
     }
-    groups
+    (groups, temperature)
 }
 
 fn value_hidden_grad(
@@ -386,11 +389,22 @@ struct TrainOpts {
     quant: Quant,
 }
 
-fn parse_train_opts(args: &[String]) -> TrainOpts {
+fn parse_train_opts(args: &[String], cache_temperature: f32) -> TrainOpts {
     let clip_low: f32 = number(args, "--clip-low", 0.01);
     let clip_high: f32 = number(args, "--clip-high", 0.01);
     let kl_beta: f32 = number(args, "--kl-beta", 0.001);
-    let temperature: f32 = number(args, "--temperature", 1.0);
+    let temperature = match value(args, "--temperature") {
+        Some(_) => {
+            let t = number(args, "--temperature", 1.0);
+            if (t - cache_temperature).abs() > 1e-6 * cache_temperature.max(1.0) {
+                die(&format!(
+                    "--temperature {t} does not match the cache sampling temperature {cache_temperature}"
+                ))
+            }
+            t
+        }
+        None => cache_temperature,
+    };
     let adv_given = value(args, "--adv").is_some();
     let adv = match value(args, "--adv") {
         None => Advantage::GroupNorm,
@@ -458,6 +472,7 @@ fn run_train(args: &[String]) {
     let student = need(args, "--student");
     let cache_path = need(args, "--cache");
     let save = need(args, "--save");
+    let (groups, cache_temperature) = load_groups(&cache_path);
     let TrainOpts {
         lr,
         steps,
@@ -469,8 +484,7 @@ fn run_train(args: &[String]) {
         filter_same_reward,
         moments4,
         quant,
-    } = parse_train_opts(args);
-    let groups = load_groups(&cache_path);
+    } = parse_train_opts(args, cache_temperature);
     let trainable = trainable_groups(&groups, filter_same_reward);
     let mut model =
         load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));

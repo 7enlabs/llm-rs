@@ -41,7 +41,7 @@ fn filter_same_reward_keeps_mixed_group_and_reports_skips() {
     let cache = dir.join("mixed.bin");
     std::fs::write(
         &cache,
-        grpo::encode(&[group(&[0.0, 0.0]), group(&[0.0, 1.0])]),
+        grpo::encode(&[group(&[0.0, 0.0]), group(&[0.0, 1.0])], 1.0),
     )
     .expect("write cache");
 
@@ -94,7 +94,7 @@ fn filter_same_reward_refuses_a_cache_with_no_mixed_group() {
     let cache = dir.join("same.bin");
     std::fs::write(
         &cache,
-        grpo::encode(&[group(&[0.0, 0.0]), group(&[1.0, 1.0])]),
+        grpo::encode(&[group(&[0.0, 0.0]), group(&[1.0, 1.0])], 1.0),
     )
     .expect("write cache");
     let out = Command::new(bin())
