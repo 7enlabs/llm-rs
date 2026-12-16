@@ -209,7 +209,7 @@ pub fn passes(answer: &str, expect: &[&str]) -> bool {
             if left_ok && right_ok && !negated_at(&a, start, end) {
                 return true;
             }
-            from = start + 1;
+            from = start + a[start..].chars().next().map_or(1, char::len_utf8);
             if from >= a.len() {
                 break;
             }
@@ -740,5 +740,17 @@ mod tests {
     fn the_checker_agrees_with_every_decoy() {
         let wrong: Vec<AuditRow> = audit_decoys().into_iter().filter(|r| r.wrong()).collect();
         assert!(wrong.is_empty(), "checker disagrees with {wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::passes;
+
+    #[test]
+    fn a_multibyte_match_retry_does_not_cut_a_char() {
+        assert!(!passes("πα", &["π"]));
+        assert!(passes("π", &["π"]));
+        assert!(passes("paris", &["paris"]));
     }
 }
