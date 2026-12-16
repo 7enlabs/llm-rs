@@ -46,6 +46,28 @@ impl<G: GradsLike> ModelGrads<G> {
         out.extend_from_slice(&self.d_head);
         out
     }
+
+    /// Add the gradients into `out` in the same order as `flatten`, without allocating one flat
+    /// copy of the whole model's gradients (one layer's temporary at a time).
+    pub fn add_into(&self, out: &mut [f32]) {
+        let mut at = 0usize;
+        add_slice(out, &mut at, &self.d_embed);
+        for g in &self.d_layers {
+            let layer = g.flatten();
+            add_slice(out, &mut at, &layer);
+        }
+        add_slice(out, &mut at, &self.d_norm_f);
+        add_slice(out, &mut at, &self.d_head);
+        assert_eq!(at, out.len(), "gradient buffer has the wrong length");
+    }
+}
+
+fn add_slice(out: &mut [f32], at: &mut usize, src: &[f32]) {
+    assert!(*at + src.len() <= out.len(), "gradient buffer too small");
+    for (o, s) in out[*at..*at + src.len()].iter_mut().zip(src) {
+        *o += *s;
+    }
+    *at += src.len();
 }
 
 impl<L: LayerLike> Model<L> {
@@ -699,6 +721,35 @@ mod stack_tests {
             assert_eq!(flat.len(), gflat.len());
             opt.step(&mut flat, &gflat);
             m.unflatten(&flat);
+        }
+    }
+}
+
+#[cfg(test)]
+mod add_into_tests {
+    use super::*;
+
+    struct Mock(Vec<f32>);
+    impl GradsLike for Mock {
+        fn flatten(&self) -> Vec<f32> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn add_into_matches_flatten_plus_the_base() {
+        let g = ModelGrads {
+            d_embed: vec![1.0, 2.0],
+            d_layers: vec![Mock(vec![3.0]), Mock(vec![4.0, 5.0])],
+            d_norm_f: vec![6.0],
+            d_head: vec![7.0],
+        };
+        let flat = g.flatten();
+        let mut out = vec![10.0f32; flat.len()];
+        g.add_into(&mut out);
+        assert_eq!(out.len(), flat.len());
+        for (o, f) in out.iter().zip(&flat) {
+            assert_eq!(*o, 10.0 + *f);
         }
     }
 }
