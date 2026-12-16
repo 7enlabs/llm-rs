@@ -2129,22 +2129,7 @@ impl Kv {
                 }
             }
             Kv::Packed(c) => {
-                let groups = hd / crate::kv4::Q8_GROUP;
-                let mut codes = vec![0i8; hd];
-                let mut scales = vec![0f32; groups];
-                crate::kv4::quantize_query(q, &mut codes, &mut scales);
-                c.scores(
-                    layer,
-                    kvh,
-                    hd,
-                    from,
-                    pos,
-                    crate::kv4::Q8Query {
-                        codes: &codes,
-                        scales: &scales,
-                    },
-                    out,
-                );
+                c.scores_f32(layer, kvh, hd, from, pos, q, out);
             }
         }
     }
