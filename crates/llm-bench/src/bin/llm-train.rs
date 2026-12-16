@@ -23,6 +23,9 @@ use llm_core::train::{
 #[path = "../usage.rs"]
 mod usage;
 
+#[path = "../offsupport.rs"]
+mod offsupport;
+
 fn die(msg: &str) -> ! {
     eprintln!("llm-train: {msg}");
     std::process::exit(2);
@@ -126,18 +129,27 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval] [--report off-support]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval]");
+        die("usage: llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval] [--report off-support]");
     }
     let path = &argv[1];
 
     let parsed = parse_args(&argv);
+    if parsed.report.is_some() {
+        if parsed.mla {
+            die("--report reads the dense training stack; --mla is not supported");
+        }
+        if let Err(e) = offsupport::run(path, parsed.layers) {
+            die(&e);
+        }
+        return;
+    }
     if parsed.mla {
         // A latent-attention checkpoint has a compressed KV and a split rope, which `Model<Layer>` cannot hold, so
         // it takes a different loader and a different layer type. Refusing here with the reason beats reading it
@@ -669,6 +681,9 @@ fn eval_file(path: &str) {
     .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
     println!("eval target: {path}");
     run_eval(&m, &tk);
+    if let Err(e) = offsupport::report(&m, &tk, path, None) {
+        println!("off-support: unavailable: {e}");
+    }
 }
 
 fn run_lora(
@@ -928,6 +943,8 @@ struct Args {
     /// Seed for the adapter's initial weights. Two runs with the same seed get the same start, which is
     /// what makes a repeat a repeat instead of a second sample from the same start.
     seed: u64,
+    /// A report instead of a run (issue #325): only `off-support` is accepted.
+    report: Option<String>,
 }
 
 /// Refuse a `--save` name that does not match what the run writes.
@@ -970,6 +987,7 @@ fn parse_args(argv: &[String]) -> Args {
         eval_shard: None,
         eval_limit: 200,
         seed: 7,
+        report: None,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -1060,6 +1078,10 @@ fn parse_args(argv: &[String]) -> Args {
                     Some(other) => die(&format!("unknown --quant {other}; the only value is q4k")),
                     None => die("--quant needs a value, e.g. --quant q4k"),
                 }
+            }
+            "--report" => {
+                i += 1;
+                a.report = Some(offsupport::report_flag(argv.get(i).map(|s| s.as_str())));
             }
             other => die(&format!("unknown argument {other}")),
         }
