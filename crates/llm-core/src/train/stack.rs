@@ -46,6 +46,28 @@ impl<G: GradsLike> ModelGrads<G> {
         out.extend_from_slice(&self.d_head);
         out
     }
+
+    /// Add the gradients into `out` in the same order as `flatten`, without allocating one flat
+    /// copy of the whole model's gradients (one layer's temporary at a time).
+    pub fn add_into(&self, out: &mut [f32]) {
+        let mut at = 0usize;
+        add_slice(out, &mut at, &self.d_embed);
+        for g in &self.d_layers {
+            let layer = g.flatten();
+            add_slice(out, &mut at, &layer);
+        }
+        add_slice(out, &mut at, &self.d_norm_f);
+        add_slice(out, &mut at, &self.d_head);
+        assert_eq!(at, out.len(), "gradient buffer has the wrong length");
+    }
+}
+
+fn add_slice(out: &mut [f32], at: &mut usize, src: &[f32]) {
+    assert!(*at + src.len() <= out.len(), "gradient buffer too small");
+    for (o, s) in out[*at..*at + src.len()].iter_mut().zip(src) {
+        *o += *s;
+    }
+    *at += src.len();
 }
 
 impl<L: LayerLike> Model<L> {
@@ -164,7 +186,20 @@ impl<L: LayerLike> Model<L> {
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
     ) -> ModelGrads<L::Grads> {
-        self.backward_parts(cache, dlogits).0
+        self.backward_parts(cache, dlogits, None).0
+    }
+
+    /// Like `backward`, plus an extra gradient on the final normalized hidden (`cache.hf`),
+    /// the seam an auxiliary head (value or MTP) uses to reach the trunk without being read in
+    /// the forward pass.
+    pub fn backward_with_hidden(
+        &self,
+        cache: &ModelCache<L::Cache>,
+        dlogits: &[Vec<f32>],
+        d_hf_extra: &[Vec<f32>],
+    ) -> ModelGrads<L::Grads> {
+        assert_eq!(d_hf_extra.len(), dlogits.len(), "hidden gradient rows");
+        self.backward_parts(cache, dlogits, Some(d_hf_extra)).0
     }
 
     /// Gradient with respect to the first-stage rows, before they are scattered into `embed`.
@@ -176,16 +211,17 @@ impl<L: LayerLike> Model<L> {
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
     ) -> Vec<Vec<f32>> {
-        self.backward_parts(cache, dlogits).1
+        self.backward_parts(cache, dlogits, None).1
     }
 
     fn backward_parts(
         &self,
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
+        d_hf_extra: Option<&[Vec<f32>]>,
     ) -> (ModelGrads<L::Grads>, Vec<Vec<f32>>) {
         let t = dlogits.len();
-        let (d_head, d_hf) = super::head::backward(
+        let (d_head, mut d_hf) = super::head::backward(
             &self.head,
             &cache.hf,
             dlogits,
@@ -193,6 +229,14 @@ impl<L: LayerLike> Model<L> {
             self.d,
             super::head::threads_for(self.vocab, self.d, t),
         );
+        if let Some(extra) = d_hf_extra {
+            for (row, e) in d_hf.iter_mut().zip(extra) {
+                assert_eq!(e.len(), self.d, "hidden gradient width");
+                for (v, x) in row.iter_mut().zip(e) {
+                    *v += *x;
+                }
+            }
+        }
 
         let mut d_norm_f = vec![0f32; self.d];
         let mut d_cur = vec![vec![0f32; self.d]; t];
@@ -290,6 +334,25 @@ mod stack_tests {
             norm_f: vals(d, 600, 1.0, 1.5),
             head: vals(vocab * d, 610, -0.5, 0.5),
         }
+    }
+
+    /// A hidden-state gradient from an auxiliary head reaches the trunk, and does not touch logits.
+    #[test]
+    fn backward_with_hidden_adds_the_extra_gradient_down_the_trunk() {
+        let m = build(17, 6, 2);
+        let tokens = [3usize, 5, 5, 9, 1];
+        let targets = [5usize, 5, 9, 1, 3];
+        let mask = [true, true, true, true, true];
+        let c = m.forward(&tokens);
+        let (_, dlogits) = masked_loss(&c.logits, &targets, &mask);
+        let g0 = m.backward(&c, &dlogits);
+        let zero = vec![vec![0f32; 6]; tokens.len()];
+        let gz = m.backward_with_hidden(&c, &dlogits, &zero);
+        assert_eq!(gz.d_embed, g0.d_embed);
+        let extra = vec![vec![0.5f32; 6]; tokens.len()];
+        let g1 = m.backward_with_hidden(&c, &dlogits, &extra);
+        assert_ne!(g1.d_embed, g0.d_embed);
+        assert!(g1.d_embed.iter().any(|v| v.abs() > 1e-6));
     }
 
     /// The gate #252 asks for: the vector-fed path must reproduce the id-fed path exactly.
@@ -699,6 +762,35 @@ mod stack_tests {
             assert_eq!(flat.len(), gflat.len());
             opt.step(&mut flat, &gflat);
             m.unflatten(&flat);
+        }
+    }
+}
+
+#[cfg(test)]
+mod add_into_tests {
+    use super::*;
+
+    struct Mock(Vec<f32>);
+    impl GradsLike for Mock {
+        fn flatten(&self) -> Vec<f32> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn add_into_matches_flatten_plus_the_base() {
+        let g = ModelGrads {
+            d_embed: vec![1.0, 2.0],
+            d_layers: vec![Mock(vec![3.0]), Mock(vec![4.0, 5.0])],
+            d_norm_f: vec![6.0],
+            d_head: vec![7.0],
+        };
+        let flat = g.flatten();
+        let mut out = vec![10.0f32; flat.len()];
+        g.add_into(&mut out);
+        assert_eq!(out.len(), flat.len());
+        for (o, f) in out.iter().zip(&flat) {
+            assert_eq!(*o, 10.0 + *f);
         }
     }
 }

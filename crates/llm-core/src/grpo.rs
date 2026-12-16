@@ -443,10 +443,15 @@ pub fn rollout_loss_and_grad(
                     "reference log-probability at token {i} is not finite"
                 ));
             }
-            let diff = ((ref_lp - cur) as f64).clamp(-20.0, 20.0);
+            let raw = (ref_lp - cur) as f64;
+            let diff = raw.clamp(-20.0, 20.0);
             let term = diff.exp() - diff - 1.0;
             kl = term;
-            dcur += cfg.kl_beta as f64 * (1.0 - diff.exp());
+            // The clamped diff is constant in `cur` outside [-20, 20], so the clamped loss has no
+            // gradient there; only the in-range branch differentiates the k3 term.
+            if raw > -20.0 && raw < 20.0 {
+                dcur += cfg.kl_beta as f64 * (1.0 - diff.exp());
+            }
             kl_sum += weight as f64 * term;
         }
         loss += weight as f64 * (pg + cfg.kl_beta as f64 * kl);
@@ -746,5 +751,41 @@ mod cache_temperature_tests {
         let bytes = encode(&[g], 0.7);
         let (_, t) = decode(&bytes).unwrap();
         assert_eq!(t.to_bits(), 0.7f32.to_bits());
+    }
+}
+
+#[cfg(test)]
+mod kl_clamp_tests {
+    use super::*;
+
+    #[test]
+    fn the_kl_gradient_is_zero_where_the_diff_is_clamped() {
+        let cfg = Config {
+            kl_beta: 0.001,
+            ..Config::default()
+        };
+        let rollout = Rollout {
+            sampled: vec![2],
+            logprobs: vec![-1.386_294_4],
+            reward: 1.0,
+        };
+        let logits = vec![vec![0.0f32; 4]; 2];
+        let reference = [-31.386_294_4f32]; // ref - cur = -30, clamped to -20
+        let (stats, d) =
+            rollout_loss_and_grad(&logits, 1, &rollout, Some(&reference), 0.0, &cfg, 1.0).unwrap();
+        assert!(stats.kl > 18.0, "kl {}", stats.kl);
+        for row in &d {
+            assert!(
+                row.iter().all(|v| v.abs() < 1e-12),
+                "clamped row has gradient: {row:?}"
+            );
+        }
+        let inside = [reference[0] + 20.0]; // ref - cur = -10, in range
+        let (_, d2) =
+            rollout_loss_and_grad(&logits, 1, &rollout, Some(&inside), 0.0, &cfg, 1.0).unwrap();
+        assert!(
+            d2[0].iter().any(|v| v.abs() > 1e-9),
+            "in-range gradient is zero"
+        );
     }
 }

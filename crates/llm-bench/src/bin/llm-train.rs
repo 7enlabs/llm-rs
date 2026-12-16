@@ -23,6 +23,8 @@ use llm_core::train::{
 #[path = "../usage.rs"]
 mod usage;
 
+#[path = "../llm_train_mtp.rs"]
+mod mtp_cli;
 #[path = "../offsupport.rs"]
 mod offsupport;
 
@@ -111,18 +113,6 @@ fn check_mem(params: usize, layers: usize, d: usize, vocab: usize, seq: usize, p
             gb(need)
         ),
     }
-}
-
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, x) in v.iter().enumerate() {
-        if *x > best_v {
-            best_v = *x;
-            best = i;
-        }
-    }
-    best as u32
 }
 
 fn main() {
@@ -322,7 +312,7 @@ fn run_dense(parsed: &Args, path: &str) {
     let eval_before = eval_ids
         .as_deref()
         .and_then(|ids| eval_ppl(&model, ids, eval_window));
-    let report = run(&mut model, &[(input, target, mask)], cfg);
+    let report = mtp_cli::train_dense(&mut model, &[(input, target, mask)], cfg, parsed);
     let moved = match &before_params {
         Some(before) => {
             let after = model.flatten();
@@ -885,7 +875,7 @@ fn run_eval(m: &llm_core::model::Model, tk: &Tokenizer) {
         };
         let mut out = Vec::new();
         for step in 0..n_predict {
-            let next = argmax(&logits);
+            let next = mtp_cli::argmax(&logits);
             if next == tk.eos {
                 break;
             }
@@ -945,6 +935,9 @@ struct Args {
     seed: u64,
     /// A report instead of a run (issue #325): only `off-support` is accepted.
     report: Option<String>,
+    /// MTP aux head: token offset (0 off) and loss weight (issue #352).
+    mtp: usize,
+    mtp_weight: f32,
 }
 
 /// Refuse a `--save` name that does not match what the run writes.
@@ -988,6 +981,8 @@ fn parse_args(argv: &[String]) -> Args {
         eval_limit: 200,
         seed: 7,
         report: None,
+        mtp: 0,
+        mtp_weight: 0.1,
     };
     let mut i = 2;
     while i < argv.len() {
@@ -1005,6 +1000,8 @@ fn parse_args(argv: &[String]) -> Args {
             // The 28-layer run in #283 peaked at 20 GB for 751 M parameters, and two thirds of that was the two
             // f32 moment arrays. Packing them fits the same run in a much smaller box, at the cost of a
             // requantise per step, so it is a flag and not a change to the default.
+            "--mtp" => a.mtp = number(argv, &mut i).unwrap_or_else(|| die("--mtp needs an offset")),
+            "--mtp-weight" => a.mtp_weight = number(argv, &mut i).unwrap_or(a.mtp_weight),
             "--moments4" => a.cfg.moments_4bit = true,
             "--moments-f32" => a.cfg.moments_4bit = false,
             "--tokens" => {
