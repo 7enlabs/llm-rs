@@ -88,6 +88,7 @@ fn draw(v: &[f32], temp: f32, state: u64) -> u32 {
     (v.len() - 1) as u32
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cache_group(
     m: &Model,
     tk: &Tokenizer,
