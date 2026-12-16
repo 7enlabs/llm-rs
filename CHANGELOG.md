@@ -4,7 +4,40 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
-## Unreleased
+## 0.3.0 - 2026-12-16
+
+### Vision
+- LFM3-VL text and vision towers, LoRA adapters and the `llm-vlm-eval` path. (#323)
+- LFM3-VL chat template and image preprocessing in Rust, so VLM prompts and images are prepared without Python. (#329)
+- LFM3-VL embedding pooling and InfoNCE projector. (#333)
+- `llm-vit` takes a square image size and benches the cost curve. (#332)
+
+### Training
+- Offline on-policy distillation in `llm-opd`: `cache` runs the teacher once per prompt, `train` minimises KL over its top-k log-probs. (#331)
+- `llm-opd train` updates parameters slice by slice through `AdamW::step_slice`, removing the 2.4 GB flat weights copy and 2.4 GB gradient copy that got the 0.6B f32 step OOM-killed. It adds `--sft`, `--moments4`, `--quant q4k` and multi-line framed prompts. Steps ran at 4.2-7.1 GB without OOM. (#337)
+- `llm-grpo`: offline GRPO with cached prompts, clipped loss and k3 KL; `cache` and `train` subcommands and `grpo` or `mean` advantages. (#338)
+- Optimiser moments can be packed at four bits with `--moments4`. (#294)
+- `llm-train` can ramp and floor the learning rate and scores held-out twice; the default rate is 3e-4. (#284, #292)
+- Training refuses a run the machine cannot hold and refuses to write a partial checkpoint; it reports the rate every step used. (#289, #290, #293)
+- Reports off-support drift on the tokens the engine drew. (#330)
+
+### Inference
+- RoPE scaling from config: linear, YaRN and llama3 scaling plus residual scaling, with refusal for scaling kinds this path cannot apply. (#318, #319, #320, #322)
+- INT8 keys and Q4_0 values in one packed KV cache cell (`k8v4`), wired into the forward path. (#295, #300)
+- Adaptive draft window for speculative decoding, and verification of the whole draft in one target pass. (#296, #298)
+- Weight files are mapped once instead of read per tensor; the loader and timing footer stay on stderr so stdout is the answer. (#280, #288)
+- Reuses the KV window of the previous turn instead of prefilling again. (#281)
+
+### Eval
+- `llm-eval` scores the checker with decoys and rejects a negated match; a coin-toss margin is no longer a verdict. (#302, #303, #328)
+
+### Embedding
+- InfoNCE ignores false negatives. (#336)
+
+### CI and scripts
+- PR Agent review on new pull requests using the free model. (#334)
+- `doc-facts` fails instead of writing a failed build into `FACTS.md`; the release tag guard fetches `origin/main` by refspec; CI fails on git arguments that cannot work. (#277, #278, #301)
+- Regression guards must be provably able to go red. (#317)
 
 ### Fixes
 - Saving a trained checkpoint wrote `attn_output.weight` as `[d, q_dim]` when GGUF dims are `[cols, rows]`. On any
