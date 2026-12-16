@@ -273,10 +273,33 @@ impl Head {
         temp: f32,
         sc: &mut Scratch,
     ) -> f32 {
+        self.info_nce_step_masked(a, b, &[], lr, temp, sc)
+    }
+
+    /// The same step, with `ignore` marking false negatives.
+    ///
+    /// `ignore` is row-major `n * n`: `ignore[i * n + j]` true means `b[j]` is a valid partner for
+    /// `a[i]` (a duplicate caption, another view of the same image), so it is removed from row
+    /// `i`'s denominator instead of being pushed away. The diagonal is always kept. An empty mask
+    /// is the ordinary one-positive InfoNCE step.
+    pub fn info_nce_step_masked(
+        &mut self,
+        a: &[Vec<f32>],
+        b: &[Vec<f32>],
+        ignore: &[bool],
+        lr: f32,
+        temp: f32,
+        sc: &mut Scratch,
+    ) -> f32 {
         let n = a.len().min(b.len());
         if n == 0 || self.in_dim == 0 || self.out_dim == 0 {
             return 0.0;
         }
+        assert!(
+            ignore.is_empty() || ignore.len() == n * n,
+            "ignore must be empty or an n*n row-major mask, got {} for n={n}",
+            ignore.len()
+        );
         let out_dim = self.out_dim;
         resize(&mut sc.p, n, out_dim);
         resize(&mut sc.q, n, out_dim);
@@ -299,7 +322,11 @@ impl Head {
         for (i, p) in sc.p.iter().enumerate() {
             let row = &mut sc.prob[i * n..(i + 1) * n];
             let mut max = f32::NEG_INFINITY;
-            for (slot, q) in row.iter_mut().zip(sc.q.iter()) {
+            for (j, (slot, q)) in row.iter_mut().zip(sc.q.iter()).enumerate() {
+                if !ignore.is_empty() && j != i && ignore[i * n + j] {
+                    *slot = f32::NEG_INFINITY;
+                    continue;
+                }
                 *slot = dot(p, q) * inv_t;
                 max = max.max(*slot);
             }
@@ -323,6 +350,9 @@ impl Head {
                 *d = 0.0;
             }
             for (k, &pv) in p_row.iter().enumerate() {
+                if !ignore.is_empty() && k != i && ignore[i * n + k] {
+                    continue;
+                }
                 let g = (pv - if k == i { 1.0 } else { 0.0 }) * inv_scale;
                 if g == 0.0 {
                     continue;
@@ -347,6 +377,19 @@ impl Head {
         }
         loss
     }
+}
+
+/// Row-major mask for [`Head::info_nce_step_masked`]: two different rows with the same label are
+/// false negatives of each other, so the mask marks both cells true. The diagonal stays false.
+pub fn same_label_mask(labels: &[u64]) -> Vec<bool> {
+    let n = labels.len();
+    let mut mask = vec![false; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            mask[i * n + j] = i != j && labels[i] == labels[j];
+        }
+    }
+    mask
 }
 
 /// Fraction of rows whose partner in `b` ranks in the top `k` of the batch.

@@ -205,3 +205,79 @@ fn a_rotated_batch_has_the_same_rows_and_no_pairing_left() {
     assert_eq!(r[4], b[0]);
     assert_eq!(rotated(&[]).len(), 0);
 }
+
+#[test]
+fn an_empty_mask_is_the_ordinary_step() {
+    let a = rows(9, 6, 51);
+    let b = rows(9, 4, 52);
+    let mut plain = Head::random(6, 4, 53, 0.02);
+    let mut masked = Head::random(6, 4, 53, 0.02);
+    let mut sc = Scratch::default();
+    let l1 = plain.info_nce_step(&a, &b, 0.05, 0.07, &mut sc);
+    let l2 = masked.info_nce_step_masked(&a, &b, &[false; 81], 0.05, 0.07, &mut sc);
+    assert!((l1 - l2).abs() < 1e-6, "plain {l1}, masked {l2}");
+    assert_eq!(plain.w, masked.w);
+}
+
+#[test]
+fn ignoring_every_false_negative_leaves_the_head_alone() {
+    // Every off-diagonal is another valid partner; the diagonal is the only denominator entry,
+    // so the loss is zero and there is no gradient to take.
+    let n = 4;
+    let a = rows(n, 5, 61);
+    let b = rows(n, 3, 62);
+    let mut head = Head::random(5, 3, 63, 0.02);
+    let before = head.w.clone();
+    let mut sc = Scratch::default();
+    let loss = head.info_nce_step_masked(&a, &b, &vec![true; n * n], 0.05, 0.07, &mut sc);
+    assert!(loss.abs() < 1e-7, "loss {loss}");
+    assert_eq!(head.w, before, "weights moved with no negatives left");
+}
+
+#[test]
+fn masking_one_pair_removes_only_that_row_term() {
+    // n = 2, identity map, orthogonal rows: each row has diag score 1 and off-diag 0 at temp 1.
+    // Ignoring row 0's only negative makes that row's loss zero; row 1 still pays its full term.
+    let a = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
+    let b = a.clone();
+    let identity = || Head {
+        in_dim: 2,
+        out_dim: 2,
+        w: vec![1.0, 0.0, 0.0, 1.0],
+    };
+    let mut full = identity();
+    let mut masked = identity();
+    let mut sc = Scratch::default();
+    let l_full = full.info_nce_step(&a, &b, 0.0, 1.0, &mut sc);
+    let mask = [false, true, false, false];
+    let l_masked = masked.info_nce_step_masked(&a, &b, &mask, 0.0, 1.0, &mut sc);
+    assert!(
+        (l_masked - l_full / 2.0).abs() < 1e-6,
+        "masked {l_masked}, full {l_full}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "ignore must be empty or an n*n row-major mask")]
+fn a_mask_of_the_wrong_shape_is_rejected() {
+    let a = rows(3, 4, 71);
+    let b = rows(3, 4, 72);
+    let mut head = Head::random(4, 4, 73, 0.02);
+    let mut sc = Scratch::default();
+    head.info_nce_step_masked(&a, &b, &[true; 8], 0.05, 0.07, &mut sc);
+}
+
+#[test]
+fn same_labels_mark_both_false_negative_directions() {
+    // rows 0 and 2 share a caption; rows 1 and 3 are unique
+    let m = same_label_mask(&[7, 8, 7, 9]);
+    let mut marked = Vec::new();
+    for i in 0..4 {
+        for j in 0..4 {
+            if m[i * 4 + j] {
+                marked.push((i, j));
+            }
+        }
+    }
+    assert_eq!(marked, vec![(0, 2), (2, 0)]);
+}

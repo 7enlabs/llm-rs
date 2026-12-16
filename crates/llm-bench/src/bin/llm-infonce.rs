@@ -1,7 +1,8 @@
 //! Train the image -> caption projector on paired features, in Rust, with no numpy in the loop.
 //!
 //! `llm-infonce --emb DIR --text FILE.f32 --ids FILE.txt --out FILE.f32 [--epochs N] [--lr R]
-//!             [--temp T] [--seed S] [--per-image N] [--in-dim N] [--out-dim N]`
+//!             [--temp T] [--seed S] [--per-image N] [--in-dim N] [--out-dim N]
+//!             [--labels FILE]`
 //!
 //! The image side is one raw f32 file per image, named `{:012}.f32` after the image id, each holding
 //! that image's pooled feature; the caption side is one raw f32 file with `per-image` rows per image.
@@ -12,12 +13,16 @@
 //! `scripts/infonce_projector.py` is the same run in numpy and prints the same lines, so the two can
 //! be diffed rather than compared by eye. It reads its paths from the environment; this takes flags
 //! only, because `scripts/check-hotpath.sh` keeps environment reads inside `config.rs`.
+//!
+//! `--labels FILE` supplies one label per `--ids` line. Training rows with the same label are
+//! treated as false negatives of each other and removed from the denominator instead of pushed away.
 
 use llm_core::embedding::{self, Head, Scratch};
+use std::collections::HashMap;
 
 const USAGE: &str = "llm-infonce --emb DIR --text FILE.f32 --ids FILE.txt --out FILE.f32 \
                      [--epochs N] [--lr R] [--temp T] [--seed S] [--per-image N] \
-                     [--in-dim N] [--out-dim N]";
+                     [--in-dim N] [--out-dim N] [--labels FILE]";
 
 fn die(m: &str) -> ! {
     eprintln!("llm-infonce: {m}");
@@ -44,6 +49,7 @@ struct Args {
     emb: String,
     text: String,
     ids: String,
+    labels: String,
     out: String,
     epochs: usize,
     lr: f32,
@@ -60,6 +66,7 @@ impl Args {
             emb: String::new(),
             text: String::new(),
             ids: String::new(),
+            labels: String::new(),
             out: String::new(),
             epochs: 300,
             lr: 0.05,
@@ -79,6 +86,7 @@ impl Args {
                 "--emb" => a.emb = val(),
                 "--text" => a.text = val(),
                 "--ids" => a.ids = val(),
+                "--labels" => a.labels = val(),
                 "--out" => a.out = val(),
                 "--epochs" => a.epochs = num(&val(), "--epochs"),
                 "--lr" => a.lr = num(&val(), "--lr"),
@@ -115,12 +123,23 @@ fn mean_rows(flat: &[f32], width: usize) -> Vec<Vec<f32>> {
 }
 
 /// The image side: one pooled feature per id, skipping ids whose file is missing or the wrong size.
-fn load_images(a: &Args) -> (Vec<Vec<f32>>, usize) {
+/// The second return value is one group label per kept image; an explicit label groups rows,
+/// otherwise every image gets its own group.
+fn load_images(a: &Args) -> (Vec<Vec<f32>>, Vec<u64>, usize) {
     let list =
         std::fs::read_to_string(&a.ids).unwrap_or_else(|e| die(&format!("read {}: {e}", a.ids)));
+    let labels_text = if a.labels.is_empty() {
+        String::new()
+    } else {
+        std::fs::read_to_string(&a.labels)
+            .unwrap_or_else(|e| die(&format!("read {}: {e}", a.labels)))
+    };
+    let label_lines: Vec<&str> = labels_text.lines().collect();
+    let mut label_ids: HashMap<String, u64> = HashMap::new();
     let mut out: Vec<Vec<f32>> = Vec::new();
+    let mut labels: Vec<u64> = Vec::new();
     let mut skipped = 0usize;
-    for line in list.lines() {
+    for (line_no, line) in list.lines().enumerate() {
         let Ok(id) = line.trim().parse::<i64>() else {
             continue;
         };
@@ -137,9 +156,18 @@ fn load_images(a: &Args) -> (Vec<Vec<f32>>, usize) {
             skipped += 1;
             continue;
         }
+        let label = label_lines
+            .get(line_no)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("#{line_no}"));
+        let next = label_ids.len() as u64;
+        let group = *label_ids.entry(label).or_insert(next);
         out.push(embedding::centroid(&rows));
+        labels.push(group);
     }
-    (out, skipped)
+    (out, labels, skipped)
 }
 
 /// The caption side: `per_image` rows of `out_dim` averaged into one vector per image.
@@ -164,13 +192,14 @@ fn load_captions(a: &Args) -> Vec<Vec<f32>> {
 
 fn main() {
     let a = Args::parse();
-    let (mut x, skipped) = load_images(&a);
+    let (mut x, mut labels, skipped) = load_images(&a);
     let mut caps = load_captions(&a);
     let n = x.len().min(caps.len());
     if n == 0 {
         die("no pairs: check --emb, --text and --in-dim");
     }
     x.truncate(n);
+    labels.truncate(n);
     caps.truncate(n);
     println!("pairs {n}");
     if skipped > 0 {
@@ -178,6 +207,12 @@ fn main() {
     }
 
     let (train, test) = embedding::split(n, a.seed, 0.25);
+    let train_labels: Vec<u64> = train.iter().map(|&i| labels[i]).collect();
+    let mask = embedding::same_label_mask(&train_labels);
+    let marked: usize = mask.iter().filter(|&&v| v).count();
+    if marked > 0 {
+        println!("false-negative pairs ignored: {}", marked / 2);
+    }
     let xm = embedding::centroid(&embedding::gather(&x, &train));
     let ym = embedding::centroid(&embedding::gather(&caps, &train));
     let xs = embedding::subtract(&embedding::gather(&x, &train), &xm);
@@ -188,7 +223,7 @@ fn main() {
     let started = std::time::Instant::now();
     let mut loss = f32::NAN;
     for epoch in 0..a.epochs {
-        loss = head.info_nce_step(&xs, &ys, a.lr, a.temp, &mut sc);
+        loss = head.info_nce_step_masked(&xs, &ys, &mask, a.lr, a.temp, &mut sc);
         if (epoch + 1) % 100 == 0 {
             println!("epoch {}: loss {:.4}", epoch + 1, loss);
         }
