@@ -6,7 +6,7 @@
 //!                  [--temperature 1.0] [--seed 7]
 //!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
 //!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature 1.0]
-//!                  [--adv grpo|mean]
+//!                  [--adv grpo|mean] [--filter-same-reward]
 //!
 //! `p.tsv` has one `prompt<TAB>answer` per line. Reward is 1 when the decoded sampled text
 //! contains the answer verbatim, else 0. The cache stores the sampled ids, the rollout policy's
@@ -27,7 +27,7 @@ use llm_core::Gguf;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean]";
+const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-grpo: {msg}");
@@ -288,6 +288,7 @@ fn run_train(args: &[String]) {
         None => Advantage::GroupNorm,
         Some(v) => Advantage::parse(&v).unwrap_or_else(|e| die(&e)),
     };
+    let filter_same_reward = args.iter().any(|a| a == "--filter-same-reward");
     let cfg = Config {
         clip_low,
         clip_high,
@@ -304,6 +305,35 @@ fn run_train(args: &[String]) {
     if groups.iter().any(|g| g.rollouts.is_empty()) {
         die(&format!("{cache_path}: a group has no rollouts"));
     }
+    let same_reward: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            let first = g.rollouts[0].reward;
+            g.rollouts.iter().all(|r| r.reward == first)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let trainable: Vec<usize> = if filter_same_reward {
+        if same_reward.len() == groups.len() {
+            die(&format!(
+                "all {} groups have identical rewards; nothing to train",
+                groups.len()
+            ));
+        }
+        if !same_reward.is_empty() {
+            println!(
+                "filter: skipped {} of {} groups with identical rewards",
+                same_reward.len(),
+                groups.len()
+            );
+        }
+        (0..groups.len())
+            .filter(|i| !same_reward.contains(i))
+            .collect()
+    } else {
+        (0..groups.len()).collect()
+    };
     let mut model =
         load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));
     let refs: Vec<Vec<Option<Vec<f32>>>> = if cfg.kl_beta > 0.0 {
@@ -318,7 +348,7 @@ fn run_train(args: &[String]) {
     let t0 = Instant::now();
     let mut last_loss = 0f32;
     for step in 0..steps {
-        let gi = step % groups.len();
+        let gi = trainable[step % trainable.len()];
         let group = &groups[gi];
         let rewards: Vec<f32> = group.rollouts.iter().map(|r| r.reward).collect();
         let adv = grpo::advantages(&rewards, adv_kind);
