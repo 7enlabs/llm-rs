@@ -23,6 +23,7 @@ pub mod gemm_i8;
 pub mod gemv;
 pub mod gguf;
 pub mod gguf_write;
+pub mod grpo;
 pub mod hf_config;
 pub mod hf_load;
 pub mod hf_model;
