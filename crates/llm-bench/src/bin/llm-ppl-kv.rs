@@ -78,7 +78,7 @@ fn main() {
     );
     println!(
         "model: d={} vocab={} layers={} ctx={} kv={}",
-        cfg.d,
+        cfg.n_embd,
         cfg.vocab,
         cfg.n_layer,
         ctx,
