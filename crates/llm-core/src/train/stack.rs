@@ -314,6 +314,25 @@ mod stack_tests {
         }
     }
 
+    /// A hidden-state gradient from an auxiliary head reaches the trunk, and does not touch logits.
+    #[test]
+    fn backward_with_hidden_adds_the_extra_gradient_down_the_trunk() {
+        let m = build(17, 6, 2);
+        let tokens = [3usize, 5, 5, 9, 1];
+        let targets = [5usize, 5, 9, 1, 3];
+        let mask = [true, true, true, true, true];
+        let c = m.forward(&tokens);
+        let (_, dlogits) = masked_loss(&c.logits, &targets, &mask);
+        let g0 = m.backward(&c, &dlogits);
+        let zero = vec![vec![0f32; 6]; tokens.len()];
+        let gz = m.backward_with_hidden(&c, &dlogits, &zero);
+        assert_eq!(gz.d_embed, g0.d_embed);
+        let extra = vec![vec![0.5f32; 6]; tokens.len()];
+        let g1 = m.backward_with_hidden(&c, &dlogits, &extra);
+        assert_ne!(g1.d_embed, g0.d_embed);
+        assert!(g1.d_embed.iter().any(|v| v.abs() > 1e-6));
+    }
+
     /// The gate #252 asks for: the vector-fed path must reproduce the id-fed path exactly.
     #[test]
     fn forward_vectors_matches_forward() {
