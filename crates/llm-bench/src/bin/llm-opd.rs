@@ -23,7 +23,7 @@ use llm_core::Gguf;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-opd cache --teacher M.gguf --prompts p.txt --out cache.bin [--max-new 64] [--topk 16] [--temperature 1.0] [--seed 7]\n       llm-opd train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]";
+const USAGE: &str = "llm-opd cache --teacher M.gguf --prompts p.txt --out cache.bin [--max-new 64] [--topk 16] [--temperature 1.0] [--seed 7]\n       llm-opd train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--moments4] [--sft] [--quant q4k]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-opd: {msg}");
@@ -60,7 +60,7 @@ fn main() {
         usage::print(
             "llm-opd",
             "llm-opd cache --teacher M.gguf --prompts p.txt --out cache.bin | llm-opd train --student S.gguf --cache cache.bin --save out.gguf",
-            "caches one teacher rollout per prompt, then trains the student on the top-k KL",
+            "caches one teacher rollout per prompt, then trains the student on the top-k KL (or cross-entropy with --sft)",
         );
         return;
     }
@@ -192,8 +192,20 @@ fn run_cache(args: &[String]) {
     }
     let text =
         std::fs::read_to_string(&prompts).unwrap_or_else(|e| die(&format!("read {prompts}: {e}")));
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
+    // One prompt per line, or blocks separated by a blank line (a framed prompt spans lines);
+    // blocks win when the file has a blank line.
+    let blocks: Vec<String> = if text.contains("\n\n") {
+        text.split("\n\n")
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .collect()
+    } else {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .collect()
+    };
+    if blocks.is_empty() {
         die(&format!("{prompts}: no prompts"));
     }
     let m = Model::load(&teacher, false).unwrap_or_else(|e| die(&format!("load {teacher}: {e}")));
@@ -202,9 +214,9 @@ fn run_cache(args: &[String]) {
     )
     .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
     let t0 = Instant::now();
-    let mut records = Vec::with_capacity(lines.len());
-    for line in &lines {
-        records.push(cache_one(&m, &tk, line, max_new, topk, temperature, seed));
+    let mut records = Vec::with_capacity(blocks.len());
+    for block in &blocks {
+        records.push(cache_one(&m, &tk, block, max_new, topk, temperature, seed));
     }
     let bytes = opd::encode(&records);
     std::fs::write(&out, &bytes).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
@@ -218,12 +230,123 @@ fn run_cache(args: &[String]) {
     );
 }
 
+/// Cross-entropy on the sampled tokens (the SFT baseline): same positions and mask as the KL loss,
+/// so a run with `--sft` and one without differ only in the objective.
+fn sft_loss_and_grad(logits: &[Vec<f32>], rec: &Record) -> (f32, Vec<Vec<f32>>) {
+    let n = logits.len();
+    let p = rec.prompt.len();
+    let mut targets = vec![0usize; n];
+    let mut mask = vec![false; n];
+    for (i, &tok) in rec.sampled.iter().enumerate() {
+        let at = p + i - 1;
+        if at < n {
+            targets[at] = tok as usize;
+            mask[at] = true;
+        }
+    }
+    llm_core::train::masked_loss(logits, &targets, &mask)
+}
+
+/// Clip at `clip` and take one AdamW step over every tensor of a dense model, in place,
+/// returning the gradient norm before clipping. No flat copy of the weights or of the gradients
+/// is built: on a 0.6B f32 model each copy is 2.4 GB and the step fits an 8 GB box only without
+/// them. The walk order is `Model::flatten` then `Layer::flatten` (attn, norms, router, experts,
+/// shared expert), the same order the gradient flatten uses.
+fn step_in_place(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    opt: &mut AdamW,
+    grads: &mut llm_core::train::ModelGrads<llm_core::train::LayerGrads>,
+    clip: f32,
+) -> f32 {
+    let mut norm2 = 0f64;
+    {
+        let mut visit = |s: &[f32]| {
+            norm2 += s.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+        };
+        visit(&grads.d_embed);
+        visit(&grads.d_norm_f);
+        visit(&grads.d_head);
+        for g in &grads.d_layers {
+            visit(&g.d_attn.dwq);
+            visit(&g.d_attn.dwk);
+            visit(&g.d_attn.dwv);
+            visit(&g.d_attn.dwo);
+            visit(&g.d_norm1);
+            visit(&g.d_norm2);
+            for r in &g.d_router {
+                visit(r);
+            }
+            for (dg, du, dd) in &g.d_experts {
+                visit(dg);
+                visit(du);
+                visit(dd);
+            }
+            if let Some((dg, du, dd)) = &g.d_shexp {
+                visit(dg);
+                visit(du);
+                visit(dd);
+            }
+        }
+    }
+    let norm = norm2.sqrt() as f32;
+    let scale = if clip > 0.0 && norm > clip {
+        clip / norm
+    } else {
+        1.0
+    };
+    let mut off = 0usize;
+    opt.begin_step();
+    let mut step_pair = |p: &mut [f32], g: &mut [f32]| {
+        if scale != 1.0 {
+            for x in g.iter_mut() {
+                *x *= scale;
+            }
+        }
+        opt.step_slice(off, p, g);
+        off += p.len();
+    };
+    step_pair(&mut model.embed, &mut grads.d_embed);
+    for (l, g) in model.layers.iter_mut().zip(grads.d_layers.iter_mut()) {
+        step_pair(&mut l.attn.wq, &mut g.d_attn.dwq);
+        step_pair(&mut l.attn.wk, &mut g.d_attn.dwk);
+        step_pair(&mut l.attn.wv, &mut g.d_attn.dwv);
+        step_pair(&mut l.attn.wo, &mut g.d_attn.dwo);
+        step_pair(&mut l.norm1, &mut g.d_norm1);
+        step_pair(&mut l.norm2, &mut g.d_norm2);
+        for (pr, gr) in l.router.iter_mut().zip(g.d_router.iter_mut()) {
+            step_pair(pr, gr);
+        }
+        for (e, (dg, du, dd)) in l.experts.iter_mut().zip(g.d_experts.iter_mut()) {
+            step_pair(&mut e.gate, dg);
+            step_pair(&mut e.up, du);
+            step_pair(&mut e.down, dd);
+        }
+        if let (Some(e), Some((dg, du, dd))) = (l.shexp.as_mut(), g.d_shexp.as_mut()) {
+            step_pair(&mut e.gate, dg);
+            step_pair(&mut e.up, du);
+            step_pair(&mut e.down, dd);
+        }
+    }
+    step_pair(&mut model.norm_f, &mut grads.d_norm_f);
+    step_pair(&mut model.head, &mut grads.d_head);
+    drop(step_pair);
+    debug_assert_eq!(off, model.n_params(), "step walked every parameter once");
+    norm
+}
+
 fn run_train(args: &[String]) {
     let student = need(args, "--student");
     let cache_path = need(args, "--cache");
     let save = need(args, "--save");
     let lr: f32 = number(args, "--lr", 1e-3);
     let steps: usize = number(args, "--steps", 10);
+    let moments4 = args.iter().any(|a| a == "--moments4");
+    let sft = args.iter().any(|a| a == "--sft");
+    let quant = match value(args, "--quant").as_deref() {
+        None | Some("f32") => Quant::F32,
+        Some("q4k") => Quant::Q4K,
+        Some(other) => die(&format!("--quant {other}: the only values are q4k and f32")),
+    };
     let bytes =
         std::fs::read(&cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
     let records = opd::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
@@ -232,7 +355,11 @@ fn run_train(args: &[String]) {
     }
     let mut model =
         load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));
-    let mut opt = AdamW::new(model.n_params(), lr);
+    let mut opt = if moments4 {
+        AdamW::new_4bit(model.n_params(), lr)
+    } else {
+        AdamW::new(model.n_params(), lr)
+    };
     let t0 = Instant::now();
     let mut first_kl = 0f32;
     let mut last_kl = 0f32;
@@ -241,20 +368,19 @@ fn run_train(args: &[String]) {
         let mut seq: Vec<usize> = rec.prompt.iter().map(|&v| v as usize).collect();
         seq.extend(rec.sampled.iter().map(|&v| v as usize));
         let cache = model.forward(&seq);
-        let (kl, dlogits) = opd::kl_loss_and_grad(&cache.logits, rec)
-            .unwrap_or_else(|e| die(&format!("step {step}: {e}")));
-        let grads = model.backward(&cache, &dlogits);
-        let mut flat = grads.flatten();
-        let norm = flat.iter().map(|g| g * g).sum::<f32>().sqrt();
-        if norm > 1.0 {
-            let k = 1.0 / norm;
-            for g in flat.iter_mut() {
-                *g *= k;
+        let (kl, dlogits) = if sft {
+            sft_loss_and_grad(&cache.logits, rec)
+        } else {
+            match opd::kl_loss_and_grad(&cache.logits, rec) {
+                Ok(v) => v,
+                Err(e) => die(&format!("step {step}: {e}")),
             }
-        }
-        let mut params = model.flatten();
-        opt.step(&mut params, &flat);
-        model.unflatten(&params);
+        };
+        let mut grads = model.backward(&cache, &dlogits);
+        drop(cache);
+        drop(dlogits);
+        let norm = step_in_place(&mut model, &mut opt, &mut grads, 1.0);
+        drop(grads);
         if step == 0 {
             first_kl = kl;
         }
@@ -265,7 +391,7 @@ fn run_train(args: &[String]) {
         "kl: first {first_kl:.6} last {last_kl:.6} ({steps} steps, {:.2} s)",
         t0.elapsed().as_secs_f64()
     );
-    match save_for_training_with(&model, &student, &save, Quant::F32) {
+    match save_for_training_with(&model, &student, &save, quant) {
         Ok(n) => println!("saved: {save} ({n} bytes)"),
         Err(e) => die(&format!("save {save}: {e}")),
     }
