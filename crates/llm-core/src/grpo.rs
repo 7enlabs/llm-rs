@@ -167,6 +167,9 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Group>, String> {
     let mut groups = Vec::new();
     while at < body_end {
         let plen = u32_at(bytes, &mut at)? as usize;
+        if plen == 0 {
+            return Err("group prompt_len must be at least 1".into());
+        }
         if plen > (body_end.saturating_sub(at)) / 4 {
             return Err("prompt length runs past the footer".into());
         }
@@ -341,6 +344,9 @@ pub fn rollout_loss_and_grad(
     cfg.check()?;
     if !weight.is_finite() {
         return Err("loss weight is not finite".into());
+    }
+    if prompt_len == 0 {
+        return Err("prompt_len must be at least 1".into());
     }
     if rollout.logprobs.len() != rollout.sampled.len() {
         return Err(format!(
@@ -668,5 +674,34 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_zero_tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_prompt_is_refused_not_underflowed() {
+        let cfg = Config {
+            kl_beta: 0.0,
+            ..Config::default()
+        };
+        let rollout = Rollout {
+            sampled: vec![1],
+            logprobs: vec![-0.1],
+            reward: 1.0,
+        };
+        let logits = vec![vec![0.1f32; 8]; 2];
+        let err = rollout_loss_and_grad(&logits, 0, &rollout, None, 1.0, &cfg, 1.0).unwrap_err();
+        assert!(err.contains("prompt_len must be at least 1"), "err: {err}");
+        let bytes = encode(&[Group {
+            prompt: vec![7],
+            rollouts: vec![rollout],
+        }]);
+        let mut bad = bytes.clone();
+        bad[9..13].copy_from_slice(&0u32.to_le_bytes());
+        let derr = decode(&bad).unwrap_err();
+        assert!(derr.contains("prompt_len"), "decode err: {derr}");
     }
 }
