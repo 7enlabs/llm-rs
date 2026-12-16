@@ -393,6 +393,7 @@ impl KvCache4 {
 
     /// Quantise an f32 query and score it, using a stack buffer for the usual head widths so
     /// the per-head call does not allocate.
+    #[allow(clippy::too_many_arguments)]
     pub fn scores_f32(
         &self,
         layer: usize,
@@ -493,6 +494,7 @@ impl KvCache4 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn accumulate_rows_avx2(
     out: &mut [f32],
     w: &[f32],
