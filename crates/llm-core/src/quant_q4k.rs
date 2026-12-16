@@ -46,45 +46,47 @@ fn f32_to_f16(x: f32) -> u16 {
 
 /// One 256-value super-block as Q4_K.
 ///
-/// The decoder reconstructs `d*sc*q - dmin*m` with `q` in `0..15`, `sc` and `m` unsigned 6-bit, so every value in
-/// the super-block is expressed as `step_j * q + min_super`. That shared `min_super` is what makes a constant
-/// block survive: with a per-sub-block minimum instead, a flat sub-block has no range, its scale rounds to zero,
-/// and the value decodes as `0`. Measured before this: `value 0 came back as 0, wanted 0.25`.
-///
-/// `dmin` is stored as `-min_super` and every `m` as 1, which costs the 6-bit min field but keeps the offset in
-/// one f16 rather than splitting its precision across sixty-three steps.
+/// The decoder reconstructs `d*sc*q - dmin*m` with `q` in `0..15`, `sc` and `m` unsigned 6-bit. Each sub-block
+/// gets its own offset `lo_j = min(value, 0)` and step `(hi_j - lo_j) / 15`; `d` and `dmin` are the largest step
+/// and offset split across 63 six-bit levels, so a sub-block with a small range keeps its precision. Clamping the
+/// offset at zero lets an all-positive sub-block use `m = 0` and `q` directly. A flat sub-block has step 0 and
+/// survives through the offset bit (or as `q = 15` when positive), instead of decoding as zero.
 fn quantise_block(x: &[f32], out: &mut [u8]) {
     debug_assert_eq!(x.len(), QK_K);
     debug_assert_eq!(out.len(), Q4_K_SIZE);
 
-    let min_super = x.iter().copied().fold(f32::INFINITY, f32::min);
-
-    // Step per sub-block, measured from the shared floor.
+    let mut lo = [0f32; 8];
     let mut step = [0f32; 8];
     for j in 0..8 {
         let sub = &x[j * 32..(j + 1) * 32];
         let hi = sub.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        step[j] = (hi - min_super) / 15.0;
+        let mn = sub.iter().copied().fold(f32::INFINITY, f32::min);
+        lo[j] = mn.min(0.0);
+        step[j] = (hi - lo[j]) / 15.0;
     }
     let max_step = step.iter().copied().fold(0f32, f32::max);
+    let max_off = lo.iter().map(|v| -v).fold(0f32, f32::max);
 
-    // 6-bit scales, so the super-block step is the largest sub-block step over 63.
+    // 6-bit scales and mins: one super-block scale per family, 63 levels each.
     let d = max_step / 63.0;
+    let dmin = max_off / 63.0;
     let mut scales = [0u8; 8];
+    let mut mins = [0u8; 8];
     for j in 0..8 {
         scales[j] = if d > 0.0 {
             ((step[j] / d).round() as i32).clamp(0, 63) as u8
         } else {
             0
         };
+        mins[j] = if dmin > 0.0 {
+            ((-lo[j]) / dmin).round().clamp(0.0, 63.0) as u8
+        } else {
+            0
+        };
     }
-    let dmin = -min_super;
 
     out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
     out[2..4].copy_from_slice(&f32_to_f16(dmin).to_le_bytes());
-
-    // Every sub-block shares the offset, so the 6-bit min field is 1 throughout.
-    let mins = [1u8; 8];
 
     // Pack the 6-bit scale and min pairs the way `scale_min_k4` reads them.
     let mut sc = [0u8; 12];
@@ -104,14 +106,16 @@ fn quantise_block(x: &[f32], out: &mut [u8]) {
         let b = &x[(2 * j + 1) * 32..(2 * j + 2) * 32];
         let sa = scales[2 * j] as f32 * d;
         let sb = scales[2 * j + 1] as f32 * d;
+        let oa = mins[2 * j] as f32 * dmin;
+        let ob = mins[2 * j + 1] as f32 * dmin;
         for l in 0..32 {
             let qa = if sa > 0.0 {
-                ((a[l] - min_super) / sa).round().clamp(0.0, 15.0) as u8
+                ((a[l] + oa) / sa).round().clamp(0.0, 15.0) as u8
             } else {
                 0
             };
             let qb = if sb > 0.0 {
-                ((b[l] - min_super) / sb).round().clamp(0.0, 15.0) as u8
+                ((b[l] + ob) / sb).round().clamp(0.0, 15.0) as u8
             } else {
                 0
             };
@@ -165,13 +169,11 @@ mod q4k_quant_tests {
         for blk in 0..3 {
             let src = &x[blk * QK_K..(blk + 1) * QK_K];
             let got = &back[blk * QK_K..(blk + 1) * QK_K];
-            // The offset is shared across the super-block, so a sub-block's reachable range starts at `lo`.
-            let lo_all = src.iter().copied().fold(f32::INFINITY, f32::min);
-
             for j in 0..8 {
                 let sub = &src[j * 32..(j + 1) * 32];
                 let hi = sub.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let ideal = (hi - lo_all) / 15.0;
+                let lo = sub.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
+                let ideal = (hi - lo) / 15.0;
                 // Half a step to round `q`, and the 6-bit scale can be off by one unit, which is one more step.
                 let bound = ideal * 1.5 + 1e-4;
                 for l in 0..32 {
