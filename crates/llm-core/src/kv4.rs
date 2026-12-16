@@ -167,54 +167,10 @@ unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
     total
 }
 
-/// AVX512-VNNI dot: 64 signed bytes per instruction. `dpbusd` wants one unsigned
-/// operand, so each byte of `a` is rotated by 128 (`a ^ 0x80`) and the 128*sum(b)
-/// offset is subtracted at the end.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
-    use std::arch::x86_64::*;
-    let bias = _mm512_set1_epi8(-128);
-    let ones = _mm512_set1_epi8(1);
-    let mut acc = _mm512_setzero_si512();
-    let mut sum_b = _mm512_setzero_si512();
-    let mut i = 0;
-    while i + 64 <= a.len() {
-        let va = _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i);
-        let vb = _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i);
-        acc = _mm512_dpbusd_epi32(acc, _mm512_xor_si512(va, bias), vb);
-        sum_b = _mm512_dpbusd_epi32(sum_b, ones, vb);
-        i += 64;
-    }
-    let mut total = _mm512_reduce_add_epi32(acc) - 128 * _mm512_reduce_add_epi32(sum_b);
-    while i < a.len() {
-        total += *a.get_unchecked(i) as i32 * *b.get_unchecked(i) as i32;
-        i += 1;
-    }
-    total
-}
-
-#[inline]
-fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { dot_i8_avx2(a, b) };
-        }
-    }
-    dot_i8_scalar(a, b)
-}
-
 /// Dot of an already quantised query with a packed key row, one scale pair per group.
 pub fn dot_k8_q8(q: &[i8], qscale: &[f32], codes: &[i8], scales: &[u16]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vnni")
-        {
-            return unsafe { dot_k8_q8_vnni(q, qscale, codes, scales) };
-        }
         if std::is_x86_feature_detected!("avx2") {
             return unsafe { dot_k8_q8_avx2(q, qscale, codes, scales) };
         }
@@ -222,16 +178,6 @@ pub fn dot_k8_q8(q: &[i8], qscale: &[f32], codes: &[i8], scales: &[u16]) -> f32 
     let mut acc = 0f32;
     for (g, (qa, ka)) in q.chunks(Q8_GROUP).zip(codes.chunks(Q8_GROUP)).enumerate() {
         acc += dot_i8_scalar(qa, ka) as f32 * qscale[g] * f16_to_f32_scalar(scales[g]);
-    }
-    acc
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn dot_k8_q8_vnni(q: &[i8], qscale: &[f32], codes: &[i8], scales: &[u16]) -> f32 {
-    let mut acc = 0f32;
-    for (g, (qa, ka)) in q.chunks(Q8_GROUP).zip(codes.chunks(Q8_GROUP)).enumerate() {
-        acc += dot_i8_vnni(qa, ka) as f32 * qscale[g] * f16_to_f32_scalar(scales[g]);
     }
     acc
 }
@@ -879,12 +825,6 @@ mod tests {
         {
             if std::is_x86_feature_detected!("avx2") {
                 assert_eq!(unsafe { dot_i8_avx2(&a, &b) }, want);
-            }
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512bw")
-                && std::is_x86_feature_detected!("avx512vnni")
-            {
-                assert_eq!(unsafe { dot_i8_vnni(&a, &b) }, want);
             }
         }
         let q: Vec<i8> = (0..128).map(|i| ((i * 17) % 255) as u8 as i8).collect();
