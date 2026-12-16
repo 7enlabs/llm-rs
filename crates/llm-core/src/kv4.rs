@@ -192,6 +192,83 @@ unsafe fn dot_k8_q8_avx2(q: &[i8], qscale: &[f32], codes: &[i8], scales: &[u16])
     acc
 }
 
+/// Eight positions' scores in one pass. `q` is unpacked into registers once per group and reused
+/// across the eight key rows, which are `kstride` int8 codes apart; scales live at the same
+/// position in `ks` with stride `kstride / Q8_GROUP`.
+pub fn dot8_k8_q8(
+    q: Q8Query<'_>,
+    k: &[i8],
+    ks: &[u16],
+    kstride: usize,
+    kbase: usize,
+    n: usize,
+) -> [f32; 8] {
+    assert!(
+        n.is_multiple_of(Q8_GROUP)
+            && kstride.is_multiple_of(Q8_GROUP)
+            && kbase.is_multiple_of(Q8_GROUP),
+        "batched k8 scoring needs Q8_GROUP-aligned n, stride and base"
+    );
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return unsafe { dot8_k8_q8_avx2(q, k, ks, kstride, kbase, n) };
+    }
+    let sstride = kstride / Q8_GROUP;
+    let sbase = kbase / Q8_GROUP;
+    let groups = n / Q8_GROUP;
+    let mut out = [0f32; 8];
+    for (lane, o) in out.iter_mut().enumerate() {
+        let kp = kbase + lane * kstride;
+        let sp = sbase + lane * sstride;
+        *o = dot_k8_q8(q.codes, q.scales, &k[kp..kp + n], &ks[sp..sp + groups]);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot8_k8_q8_avx2(
+    q: Q8Query<'_>,
+    k: &[i8],
+    ks: &[u16],
+    kstride: usize,
+    kbase: usize,
+    n: usize,
+) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let sstride = kstride / Q8_GROUP;
+    let sbase = kbase / Q8_GROUP;
+    let groups = n / Q8_GROUP;
+    let mut out = [0f32; 8];
+    for g in 0..groups {
+        let qp = q.codes.as_ptr().add(g * Q8_GROUP);
+        let q0 = _mm256_loadu_si256(qp as *const __m256i);
+        let q1 = _mm256_loadu_si256(qp.add(32) as *const __m256i);
+        let pa0 = _mm256_abs_epi8(q0);
+        let pa1 = _mm256_abs_epi8(q1);
+        let qs = *q.scales.get_unchecked(g);
+        for (lane, o) in out.iter_mut().enumerate() {
+            let kp = k.as_ptr().add(kbase + lane * kstride + g * Q8_GROUP);
+            let k0 = _mm256_loadu_si256(kp as *const __m256i);
+            let k1 = _mm256_loadu_si256(kp.add(32) as *const __m256i);
+            let p0 = _mm256_maddubs_epi16(pa0, _mm256_sign_epi8(k0, q0));
+            let p1 = _mm256_maddubs_epi16(pa1, _mm256_sign_epi8(k1, q1));
+            let acc = _mm256_add_epi32(_mm256_madd_epi16(p0, ones), _mm256_madd_epi16(p1, ones));
+            let s = _mm_add_epi32(
+                _mm256_castsi256_si128(acc),
+                _mm256_extracti128_si256(acc, 1),
+            );
+            let s = _mm_hadd_epi32(s, s);
+            let s = _mm_hadd_epi32(s, s);
+            let dot = _mm_cvtsi128_si32(s);
+            let sc = f16_to_f32_scalar(*ks.get_unchecked(sbase + lane * sstride + g));
+            *o += dot as f32 * qs * sc;
+        }
+    }
+    out
+}
+
 /// Pack one value row: rotate each 32-value block, then Q4_0 it. `dst` must hold
 /// `(src.len() / Q4_BLOCK) * Q4_BLOCK_BYTES` bytes.
 ///
@@ -379,15 +456,29 @@ impl KvCache4 {
     ) {
         let base = layer * self.ctx * self.kv_dim + kvh * hd;
         let sbase = layer * self.ctx * (self.kv_dim / Q8_GROUP) + kvh * (hd / Q8_GROUP);
-        for (t, o) in out.iter_mut().enumerate().take(pos + 1).skip(from) {
+        let mut t = from;
+        while t + 8 <= pos + 1 {
+            let s = dot8_k8_q8(
+                q,
+                &self.k,
+                &self.ks,
+                self.kv_dim,
+                base + t * self.kv_dim,
+                hd,
+            );
+            out[t..t + 8].copy_from_slice(&s);
+            t += 8;
+        }
+        while t <= pos {
             let ko = base + t * self.kv_dim;
             let so = sbase + t * (self.kv_dim / Q8_GROUP);
-            *o = dot_k8_q8(
+            out[t] = dot_k8_q8(
                 q.codes,
                 q.scales,
                 &self.k[ko..ko + hd],
                 &self.ks[so..so + hd / Q8_GROUP],
             );
+            t += 1;
         }
     }
 
@@ -842,6 +933,48 @@ mod tests {
             want_f += dot_i8_scalar(qa, ka) as f32 * qs[g] * f16_to_f32_scalar(s[g]);
         }
         assert!((got - want_f).abs() < 1e-4, "{got} vs {want_f}");
+    }
+
+    #[test]
+    fn batched_k8_scores_match_single_row_scores() {
+        let (layers, ctx, heads, hd) = (2usize, 11usize, 2usize, 128usize);
+        let kv_dim = heads * hd;
+        let mut cache = KvCache4::new(layers, ctx, kv_dim, kv_dim, hd).expect("2 heads of 128 fit");
+        let k = noise(kv_dim, 41);
+        let v = noise(kv_dim, 42);
+        for layer in 0..layers {
+            for pos in 0..10 {
+                cache
+                    .store(layer, pos, &k, &v)
+                    .expect("store inside the cache");
+            }
+        }
+        let q = noise(hd, 43);
+        let mut codes = vec![0i8; hd];
+        let mut scales = vec![0f32; hd / Q8_GROUP];
+        quantize_query(&q, &mut codes, &mut scales);
+        let query = Q8Query {
+            codes: &codes,
+            scales: &scales,
+        };
+        let (layer, kvh) = (1usize, 1usize);
+        let mut got = vec![0f32; ctx];
+        for (from, pos) in [(0usize, 10usize), (2, 10), (3, 3)] {
+            cache.scores(layer, kvh, hd, from, pos, query, &mut got);
+            let kbase = layer * ctx * kv_dim + kvh * hd;
+            let sbase = layer * ctx * (kv_dim / Q8_GROUP) + kvh * (hd / Q8_GROUP);
+            for t in from..=pos {
+                let ko = kbase + t * kv_dim;
+                let so = sbase + t * (kv_dim / Q8_GROUP);
+                let want = dot_k8_q8(
+                    &codes,
+                    &scales,
+                    &cache.k[ko..ko + hd],
+                    &cache.ks[so..so + hd / Q8_GROUP],
+                );
+                assert_eq!(got[t], want, "score mismatch at span {from}..={pos}, t {t}");
+            }
+        }
     }
 
     /// Not part of the gate: prints the cost of one attention score and one value row so the
