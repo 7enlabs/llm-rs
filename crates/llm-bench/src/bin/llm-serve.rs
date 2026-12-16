@@ -78,7 +78,7 @@ fn main() {
         }
     };
     let cfg = model.cfg.clone();
-    let ctx = cfg.ctx.min(4096);
+    let ctx = cfg.ctx.min(llm_core::config::max_ctx());
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -141,6 +141,7 @@ fn main() {
         pool,
         ctx,
         cache,
+        metrics: Metrics::default(),
     };
     // The engine owns a `RefCell` KV cache, so it cannot move off this thread. Connections are read
     // on their own threads and handed here as jobs: a client that sends headers and then stops
@@ -156,7 +157,89 @@ fn main() {
     });
     for job in rx {
         let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
+        engine.metrics.requests += 1;
+        if code != 200 {
+            engine.metrics.errors += 1;
+        }
         let _ = job.out.send((code, payload));
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    requests: u64,
+    errors: u64,
+    prompt_tokens: u64,
+    cached_prompt_tokens: u64,
+    completion_tokens: u64,
+    prefill_seconds: f64,
+    decode_seconds: f64,
+}
+
+impl Metrics {
+    fn render(&self, ctx: usize) -> String {
+        let decode_tps = if self.decode_seconds > 0.0 {
+            self.completion_tokens as f64 / self.decode_seconds
+        } else {
+            0.0
+        };
+        let mut s = String::new();
+        let counter = |s: &mut String, name: &str, help: &str, value: String| {
+            s.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+            ));
+        };
+        counter(
+            &mut s,
+            "llm_serve_requests_total",
+            "HTTP jobs handled by the engine loop.",
+            self.requests.to_string(),
+        );
+        counter(
+            &mut s,
+            "llm_serve_errors_total",
+            "HTTP jobs answered with a non-200 status.",
+            self.errors.to_string(),
+        );
+        counter(
+            &mut s,
+            "llm_serve_prompt_tokens_total",
+            "Prompt tokens received in successful completions.",
+            self.prompt_tokens.to_string(),
+        );
+        counter(
+            &mut s,
+            "llm_serve_cached_prompt_tokens_total",
+            "Prompt tokens served from the prompt cache.",
+            self.cached_prompt_tokens.to_string(),
+        );
+        counter(
+            &mut s,
+            "llm_serve_completion_tokens_total",
+            "Completion tokens generated.",
+            self.completion_tokens.to_string(),
+        );
+        counter(
+            &mut s,
+            "llm_serve_prefill_seconds_total",
+            "Seconds spent prefilling prompts.",
+            format!("{:.6}", self.prefill_seconds),
+        );
+        counter(
+            &mut s,
+            "llm_serve_decode_seconds_total",
+            "Seconds spent decoding completions.",
+            format!("{:.6}", self.decode_seconds),
+        );
+        s.push_str(&format!(
+            "# HELP llm_serve_decode_tokens_per_second Completion tokens divided by decode seconds.\n\
+             # TYPE llm_serve_decode_tokens_per_second gauge\n\
+             llm_serve_decode_tokens_per_second {decode_tps:.3}\n\
+             # HELP llm_serve_context_length Context window in tokens.\n\
+             # TYPE llm_serve_context_length gauge\n\
+             llm_serve_context_length {ctx}\n"
+        ));
+        s
     }
 }
 
@@ -166,6 +249,7 @@ struct Engine {
     pool: Option<Pool>,
     ctx: usize,
     cache: Option<PromptCache>,
+    metrics: Metrics,
 }
 
 /// One parsed request, handed to the engine thread with the channel its answer goes back on.
@@ -195,6 +279,7 @@ fn spawn_reader(mut s: TcpStream, tx: std::sync::mpsc::Sender<Job>) {
                     .next()
                     .unwrap_or("/")
                     .trim_end_matches('/');
+                let is_metrics = route_path == "/metrics";
                 let (out_tx, out_rx) = std::sync::mpsc::channel();
                 let job = Job {
                     method,
@@ -206,12 +291,12 @@ fn spawn_reader(mut s: TcpStream, tx: std::sync::mpsc::Sender<Job>) {
                     return;
                 }
                 if let Ok((code, payload)) = out_rx.recv() {
-                    let _ = reply(&mut s, code, &payload);
+                    let _ = reply(&mut s, code, &payload, is_metrics);
                 }
             }
             Ok(None) => {}
             Err((code, payload)) => {
-                let _ = reply(&mut s, code, &payload);
+                let _ = reply(&mut s, code, &payload, false);
             }
         }
     });
@@ -291,8 +376,17 @@ fn route(e: &mut Engine, method: &str, route_path: &str, body: &str) -> (u16, St
                 e.ctx,
             ),
         ),
+        ("GET", "/metrics") => (200, e.metrics.render(e.ctx)),
         ("POST", "/v1/completions") => {
-            match completions(&e.model, &e.tok, &e.pool, e.ctx, &mut e.cache, body) {
+            match completions(
+                &e.model,
+                &e.tok,
+                &e.pool,
+                e.ctx,
+                &mut e.cache,
+                &mut e.metrics,
+                body,
+            ) {
                 Ok(v) => (200, v),
                 Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
             }
@@ -301,9 +395,14 @@ fn route(e: &mut Engine, method: &str, route_path: &str, body: &str) -> (u16, St
     }
 }
 
-fn reply(s: &mut TcpStream, code: u16, payload: &str) -> std::io::Result<()> {
+fn reply(s: &mut TcpStream, code: u16, payload: &str, text: bool) -> std::io::Result<()> {
+    let content_type = if text {
+        "text/plain; version=0.0.4; charset=utf-8"
+    } else {
+        "application/json"
+    };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         match code {
             200 => "OK",
             404 => "Not Found",
@@ -324,6 +423,7 @@ fn completions(
     pool: &Option<Pool>,
     ctx: usize,
     cache: &mut Option<PromptCache>,
+    metrics: &mut Metrics,
     body: &str,
 ) -> Result<String, String> {
     let prompt = field_str(body, "prompt").ok_or("missing \"prompt\" string")?;
@@ -418,6 +518,11 @@ fn completions(
     let gen_s = t2.elapsed().as_secs_f64();
     let text = tok.decode(&out_ids);
     let tps = out_ids.len() as f64 / gen_s.max(1e-9);
+    metrics.prompt_tokens += ids.len() as u64;
+    metrics.cached_prompt_tokens += cached_tokens as u64;
+    metrics.completion_tokens += out_ids.len() as u64;
+    metrics.prefill_seconds += prefill_s;
+    metrics.decode_seconds += gen_s;
     Ok(format!(
         "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
         quote(&text),
@@ -560,6 +665,26 @@ mod tests {
         let body = health_json(1024, "avx2", 4, 4096);
         assert!(body.contains("\"n_embd\":\"1024\""), "{body}");
         assert!(!body.contains("\"model\""), "{body}");
+    }
+
+    #[test]
+    fn metrics_render_prometheus_text() {
+        let m = Metrics {
+            requests: 3,
+            errors: 1,
+            prompt_tokens: 20,
+            cached_prompt_tokens: 8,
+            completion_tokens: 10,
+            prefill_seconds: 2.0,
+            decode_seconds: 2.0,
+        };
+        let body = m.render(4096);
+        assert!(body.contains("# TYPE llm_serve_requests_total counter\n"));
+        assert!(body.contains("llm_serve_requests_total 3\n"));
+        assert!(body.contains("llm_serve_errors_total 1\n"));
+        assert!(body.contains("llm_serve_cached_prompt_tokens_total 8\n"));
+        assert!(body.contains("llm_serve_decode_tokens_per_second 5.000\n"));
+        assert!(body.contains("llm_serve_context_length 4096\n"));
     }
 
     #[test]

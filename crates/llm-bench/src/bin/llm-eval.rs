@@ -279,7 +279,7 @@ fn main() {
         }
     };
     let cfg = model.cfg.clone();
-    let ctx = cfg.ctx.min(4096);
+    let ctx = cfg.ctx.min(llm_core::config::max_ctx());
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
