@@ -78,9 +78,9 @@ fn main() {
     );
     println!(
         "model: d={} vocab={} layers={} ctx={} kv={}",
-        model.d,
-        model.vocab,
-        model.layers.len(),
+        cfg.d,
+        cfg.vocab,
+        cfg.n_layer,
         ctx,
         if kv.is_packed() { "k8v4" } else { "f16" }
     );
@@ -100,10 +100,7 @@ fn main() {
             Err(e) => die(&format!("logprob: {e}")),
         }
         if pos + 1 < ids.len() {
-            logits = match model.forward_pooled(target, pos, &mut kv, pool.as_ref()) {
-                Ok(v) => v,
-                Err(e) => die(&format!("decode at {pos}: {e}")),
-            };
+            logits = model.forward_pooled(target, pos, &mut kv, pool.as_ref());
         }
     }
     let mean = nll / (ids.len() - 1) as f64;
