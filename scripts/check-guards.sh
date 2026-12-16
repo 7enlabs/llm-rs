@@ -206,6 +206,12 @@ gate offsupport_mean crates/llm-core/src/train/off_support.rs \
     'let mean = 0.0f32;' 1 \
     -p llm-core --lib a_trainer_that_lost_a_token_shows_up_in_every_number
 
+# 21. The scorer read a negation as the answer it negates, so `not paris` scored as right.
+gate checker_negation crates/llm-core/src/quality.rs \
+    'if left_ok && right_ok && !negated_at(&a, start, end) {' \
+    'if left_ok && right_ok {' 1 \
+    -p llm-core --lib the_checker_agrees_with_every_decoy
+
 echo
 if [ ${#blind[@]} -gt 0 ] || [ ${#broken[@]} -gt 0 ]; then
     printf 'guards that need work: %s\n' "${blind[*]:-}${broken[*]:+ }${broken[*]:-}" >&2

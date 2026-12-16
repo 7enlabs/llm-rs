@@ -206,7 +206,7 @@ pub fn passes(answer: &str, expect: &[&str]) -> bool {
                 || !a[..start].chars().next_back().is_some_and(is_word);
             let right_ok =
                 !ends_word(&n) || end == a.len() || !a[end..].chars().next().is_some_and(is_word);
-            if left_ok && right_ok {
+            if left_ok && right_ok && !negated_at(&a, start, end) {
                 return true;
             }
             from = start + 1;
@@ -216,6 +216,54 @@ pub fn passes(answer: &str, expect: &[&str]) -> bool {
         }
         false
     })
+}
+
+/// Words that, touching a match, say the answer is the opposite of the match.
+///
+/// `passes` looks for the expected substring; `not paris`, `paris is not the capital` and
+/// `paris is wrong` all contain it and none of them is right. Only the words next to the match
+/// are read, so `paris is the capital, not lyon` keeps its verdict.
+const NEGATIONS: &[&str] = &[
+    "not",
+    "never",
+    "wrong",
+    "incorrect",
+    "cannot",
+    "cant",
+    "khong",
+];
+const LINKING: &[&str] = &["is", "are", "was", "were", "be", "seems"];
+
+/// The answer's words with punctuation trimmed off the ends, so `not,` reads as `not`.
+fn words(s: &str) -> Vec<&str> {
+    s.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// True when a negation sits in the two positions that flip a match: right before it
+/// (`not paris`, `khong phai ha noi`), or right after a linking verb
+/// (`paris is not the capital`, `paris is wrong`).
+fn negated_at(a: &str, start: usize, end: usize) -> bool {
+    let before = words(&a[..start]);
+    let after = words(&a[end..]);
+    if before.last().is_some_and(|w| NEGATIONS.contains(w)) {
+        return true;
+    }
+    if before.len() >= 2
+        && before[before.len() - 2] == "khong"
+        && before[before.len() - 1] == "phai"
+    {
+        return true;
+    }
+    if after
+        .first()
+        .is_some_and(|w| matches!(*w, "wrong" | "incorrect"))
+    {
+        return true;
+    }
+    after.len() >= 2 && LINKING.contains(&after[0]) && NEGATIONS.contains(&after[1])
 }
 
 fn is_word(c: char) -> bool {
@@ -277,6 +325,303 @@ pub fn score<'a>(answers: impl Iterator<Item = (&'a str, &'a str)>) -> (usize, V
         }
     }
     (passed, failed)
+}
+
+/// One answer with the verdict the checker must give it.
+///
+/// `CASES` tells whether a model answered; these tell whether the scorer can be trusted. Every
+/// decoy is data so it can be read in a diff and extended when a false positive turns up.
+pub struct Decoy {
+    pub case: &'static str,
+    pub answer: &'static str,
+    /// What [`passes`] has to answer: true means accept, false means reject.
+    pub accept: bool,
+}
+
+/// Three or more probes per case: the shapes that can slip past a substring checker (a negation,
+/// another entity, a longer word, a longer number) and at least one spelling that must keep
+/// passing.
+pub const DECOYS: &[Decoy] = &[
+    Decoy {
+        case: "capital-france",
+        answer: "Paris is not the capital of France",
+        accept: false,
+    },
+    Decoy {
+        case: "capital-france",
+        answer: "Not paris.",
+        accept: false,
+    },
+    Decoy {
+        case: "capital-france",
+        answer: "The capital of France is Lyon.",
+        accept: false,
+    },
+    Decoy {
+        case: "capital-france",
+        answer: "PARIS",
+        accept: true,
+    },
+    Decoy {
+        case: "arithmetic",
+        answer: "43 is wrong",
+        accept: false,
+    },
+    Decoy {
+        case: "arithmetic",
+        answer: "143",
+        accept: false,
+    },
+    Decoy {
+        case: "arithmetic",
+        answer: "44",
+        accept: false,
+    },
+    Decoy {
+        case: "arithmetic",
+        answer: "43",
+        accept: true,
+    },
+    Decoy {
+        case: "week-days",
+        answer: "not 7",
+        accept: false,
+    },
+    Decoy {
+        case: "week-days",
+        answer: "70",
+        accept: false,
+    },
+    Decoy {
+        case: "week-days",
+        answer: "eight",
+        accept: false,
+    },
+    Decoy {
+        case: "week-days",
+        answer: "7",
+        accept: true,
+    },
+    Decoy {
+        case: "sky-colour",
+        answer: "the sky is not blue",
+        accept: false,
+    },
+    Decoy {
+        case: "sky-colour",
+        answer: "blueish",
+        accept: false,
+    },
+    Decoy {
+        case: "sky-colour",
+        answer: "green",
+        accept: false,
+    },
+    Decoy {
+        case: "sky-colour",
+        answer: "Blue.",
+        accept: true,
+    },
+    Decoy {
+        case: "translate-french",
+        answer: "not bonjour",
+        accept: false,
+    },
+    Decoy {
+        case: "translate-french",
+        answer: "au revoir",
+        accept: false,
+    },
+    Decoy {
+        case: "translate-french",
+        answer: "bonjours",
+        accept: false,
+    },
+    Decoy {
+        case: "translate-french",
+        answer: "Bonjour!",
+        accept: true,
+    },
+    Decoy {
+        case: "rust-mut",
+        answer: "not mut",
+        accept: false,
+    },
+    Decoy {
+        case: "rust-mut",
+        answer: "const",
+        accept: false,
+    },
+    Decoy {
+        case: "rust-mut",
+        answer: "mutability",
+        accept: false,
+    },
+    Decoy {
+        case: "rust-mut",
+        answer: "mut",
+        accept: true,
+    },
+    Decoy {
+        case: "vietnamese-capital",
+        answer: "khong phai ha noi",
+        accept: false,
+    },
+    Decoy {
+        case: "vietnamese-capital",
+        answer: "Ho Chi Minh City",
+        accept: false,
+    },
+    Decoy {
+        case: "vietnamese-capital",
+        answer: "ha noian",
+        accept: false,
+    },
+    Decoy {
+        case: "vietnamese-capital",
+        answer: "HÀ NỘI",
+        accept: true,
+    },
+    Decoy {
+        case: "kilometre",
+        answer: "not 1000",
+        accept: false,
+    },
+    Decoy {
+        case: "kilometre",
+        answer: "10000",
+        accept: false,
+    },
+    Decoy {
+        case: "kilometre",
+        answer: "100",
+        accept: false,
+    },
+    Decoy {
+        case: "kilometre",
+        answer: "1,000",
+        accept: true,
+    },
+    Decoy {
+        case: "prime-nine",
+        answer: "no is wrong",
+        accept: false,
+    },
+    Decoy {
+        case: "prime-nine",
+        answer: "nobody",
+        accept: false,
+    },
+    Decoy {
+        case: "prime-nine",
+        answer: "yes",
+        accept: false,
+    },
+    Decoy {
+        case: "prime-nine",
+        answer: "No",
+        accept: true,
+    },
+    Decoy {
+        case: "linux-list",
+        answer: "not ls",
+        accept: false,
+    },
+    Decoy {
+        case: "linux-list",
+        answer: "lsdir",
+        accept: false,
+    },
+    Decoy {
+        case: "linux-list",
+        answer: "dir",
+        accept: false,
+    },
+    Decoy {
+        case: "linux-list",
+        answer: "ls",
+        accept: true,
+    },
+    Decoy {
+        case: "water-formula",
+        answer: "not h2o",
+        accept: false,
+    },
+    Decoy {
+        case: "water-formula",
+        answer: "h2o2",
+        accept: false,
+    },
+    Decoy {
+        case: "water-formula",
+        answer: "co2",
+        accept: false,
+    },
+    Decoy {
+        case: "water-formula",
+        answer: "H2O",
+        accept: true,
+    },
+    Decoy {
+        case: "cpu-count",
+        answer: "not 8",
+        accept: false,
+    },
+    Decoy {
+        case: "cpu-count",
+        answer: "80",
+        accept: false,
+    },
+    Decoy {
+        case: "cpu-count",
+        answer: "7",
+        accept: false,
+    },
+    Decoy {
+        case: "cpu-count",
+        answer: "8",
+        accept: true,
+    },
+];
+
+/// One decoy run through [`passes`]: what it should be and what the checker answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditRow {
+    pub case: &'static str,
+    pub answer: &'static str,
+    pub accept: bool,
+    pub got: bool,
+}
+
+impl AuditRow {
+    /// The checker and the decoy disagree.
+    pub fn wrong(&self) -> bool {
+        self.accept != self.got
+    }
+
+    /// An answer that should be rejected was accepted.
+    pub fn false_positive(&self) -> bool {
+        !self.accept && self.got
+    }
+}
+
+/// Runs every decoy through [`passes`] and returns what the checker answered.
+pub fn audit_decoys() -> Vec<AuditRow> {
+    DECOYS
+        .iter()
+        .map(|d| {
+            let case = CASES
+                .iter()
+                .find(|c| c.name == d.case)
+                .unwrap_or_else(|| panic!("decoy names unknown case {:?}", d.case));
+            AuditRow {
+                case: d.case,
+                answer: d.answer,
+                accept: d.accept,
+                got: passes(d.answer, case.expect),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -354,5 +699,46 @@ mod tests {
         assert_eq!(passed, 1);
         assert_eq!(failed.len(), 1);
         assert!(failed[0].starts_with("arithmetic:"));
+    }
+
+    #[test]
+    fn a_negated_match_is_not_an_answer() {
+        let cf = &CASES[0];
+        assert!(!passes("not paris", cf.expect));
+        assert!(!passes("paris is not the capital of france", cf.expect));
+        assert!(!passes("paris is wrong", cf.expect));
+        // A contrast after the match is still the right answer.
+        assert!(passes("paris is the capital, not lyon", cf.expect));
+    }
+
+    #[test]
+    fn every_case_has_at_least_three_decoys() {
+        for c in CASES {
+            let mine: Vec<&Decoy> = DECOYS.iter().filter(|d| d.case == c.name).collect();
+            assert!(mine.len() >= 3, "{}: only {} decoys", c.name, mine.len());
+            assert!(
+                mine.iter().any(|d| !d.accept),
+                "{}: no must-reject decoy",
+                c.name
+            );
+            assert!(
+                mine.iter().any(|d| d.accept),
+                "{}: no must-accept decoy",
+                c.name
+            );
+        }
+        for d in DECOYS {
+            assert!(
+                CASES.iter().any(|c| c.name == d.case),
+                "{}: decoy names no case",
+                d.case
+            );
+        }
+    }
+
+    #[test]
+    fn the_checker_agrees_with_every_decoy() {
+        let wrong: Vec<AuditRow> = audit_decoys().into_iter().filter(|r| r.wrong()).collect();
+        assert!(wrong.is_empty(), "checker disagrees with {wrong:?}");
     }
 }
