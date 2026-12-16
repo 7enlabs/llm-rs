@@ -5,8 +5,10 @@
 //!   llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64]
 //!                  [--temperature 1.0] [--seed 7]
 //!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
-//!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature 1.0]
+//!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature T]
 //!                  [--adv grpo|mean] [--filter-same-reward]
+//!   train defaults --temperature to the sampling temperature stored in the cache; a different
+//!   value is refused.
 //!
 //! `p.tsv` has one `prompt<TAB>answer` per line. Reward is 1 when the decoded sampled text
 //! contains the answer verbatim, else 0. The cache stores the sampled ids, the rollout policy's
@@ -27,7 +29,8 @@ use llm_core::Gguf;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward]";
+const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]
+       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--temperature T] [--adv grpo|mean] [--filter-same-reward]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-grpo: {msg}");
@@ -221,7 +224,7 @@ fn run_cache(args: &[String]) {
             seed,
         ));
     }
-    let bytes = grpo::encode(&groups);
+    let bytes = grpo::encode(&groups, temperature);
     std::fs::write(&out, &bytes).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
     let tokens: usize = groups
         .iter()
@@ -314,12 +317,26 @@ fn run_train(args: &[String]) {
     let clip_low: f32 = number(args, "--clip-low", 0.01);
     let clip_high: f32 = number(args, "--clip-high", 0.01);
     let kl_beta: f32 = number(args, "--kl-beta", 0.001);
-    let temperature: f32 = number(args, "--temperature", 1.0);
+    let requested_temperature: Option<f32> =
+        value(args, "--temperature").map(|_| number(args, "--temperature", 1.0));
     let adv_kind = match value(args, "--adv") {
         None => Advantage::GroupNorm,
         Some(v) => Advantage::parse(&v).unwrap_or_else(|e| die(&e)),
     };
     let filter_same_reward = args.iter().any(|a| a == "--filter-same-reward");
+    let bytes =
+        std::fs::read(&cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
+    let (groups, cache_temperature) =
+        grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
+    let temperature = match requested_temperature {
+        Some(t) if (t - cache_temperature).abs() > 1e-6 * cache_temperature.max(1.0) => {
+            die(&format!(
+                "--temperature {t} does not match the cache sampling temperature {cache_temperature}"
+            ))
+        }
+        Some(t) => t,
+        None => cache_temperature,
+    };
     let cfg = Config {
         clip_low,
         clip_high,
@@ -327,9 +344,6 @@ fn run_train(args: &[String]) {
         temperature,
     };
     cfg.check().unwrap_or_else(|e| die(&e));
-    let bytes =
-        std::fs::read(&cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
-    let groups = grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
     if groups.is_empty() {
         die(&format!("{cache_path}: no groups"));
     }

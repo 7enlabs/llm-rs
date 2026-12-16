@@ -8,7 +8,8 @@
 //! File layout (little endian), one `cache` file:
 //!
 //! ```text
-//! MAGIC           9 bytes "LLMGRPO1\n"
+//! MAGIC           9 bytes "LLMGRPO2\n"
+//! f32 sampling temperature the rollouts were drawn at
 //! per group:
 //!   u32 prompt_len, then prompt_len x u32 ids
 //!   u32 rollout_count
@@ -19,7 +20,7 @@
 //! footer: u64 group count   (written last; a cut-short write fails the check)
 //! ```
 
-pub const MAGIC: &[u8; 9] = b"LLMGRPO1\n";
+pub const MAGIC: &[u8; 9] = b"LLMGRPO2\n";
 
 /// One sampled completion for a shared prompt.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,9 +110,10 @@ impl Config {
 }
 
 /// Serialise groups to the binary layout described in the module docs.
-pub fn encode(groups: &[Group]) -> Vec<u8> {
+pub fn encode(groups: &[Group], temperature: f32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&temperature.to_le_bytes());
     for g in groups {
         out.extend_from_slice(&(g.prompt.len() as u32).to_le_bytes());
         for id in &g.prompt {
@@ -158,12 +160,24 @@ fn f32_at(bytes: &[u8], at: &mut usize) -> Result<f32, String> {
 
 /// Parse the cache. The footer count must equal the number of groups in the body, and every
 /// rollout must carry one log-probability per sampled token. A cut-short file is refused.
-pub fn decode(bytes: &[u8]) -> Result<Vec<Group>, String> {
-    if bytes.len() < MAGIC.len() + 8 || &bytes[..MAGIC.len()] != MAGIC {
+pub fn decode(bytes: &[u8]) -> Result<(Vec<Group>, f32), String> {
+    if bytes.len() < MAGIC.len() + 12 || &bytes[..MAGIC.len()] != MAGIC {
         return Err("not an llm-grpo cache (bad magic)".into());
     }
+    let t0 = MAGIC.len();
+    let temperature = f32::from_bits(u32::from_le_bytes([
+        bytes[t0],
+        bytes[t0 + 1],
+        bytes[t0 + 2],
+        bytes[t0 + 3],
+    ]));
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(format!(
+            "cache sampling temperature {temperature} must be finite and > 0"
+        ));
+    }
     let body_end = bytes.len() - 8;
-    let mut at = MAGIC.len();
+    let mut at = MAGIC.len() + 4;
     let mut groups = Vec::new();
     while at < body_end {
         let plen = u32_at(bytes, &mut at)? as usize;
@@ -221,7 +235,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Group>, String> {
             groups.len()
         ));
     }
-    Ok(groups)
+    Ok((groups, temperature))
 }
 
 /// Group-relative advantages. `GroupNorm` is the usual GRPO standardization; `Mean` is the
@@ -498,8 +512,9 @@ mod tests {
     #[test]
     fn the_cache_round_trips_ids_logprobs_and_rewards_exactly() {
         let g = group();
-        let bytes = encode(std::slice::from_ref(&g));
-        let back = decode(&bytes).expect("decode");
+        let bytes = encode(std::slice::from_ref(&g), 0.7);
+        let (back, temperature) = decode(&bytes).expect("decode");
+        assert_eq!(temperature.to_bits(), 0.7f32.to_bits());
         assert_eq!(back.len(), 1);
         assert_eq!(back[0], g);
         for (a, b) in back[0].rollouts[0]
@@ -513,14 +528,14 @@ mod tests {
 
     #[test]
     fn a_cut_short_or_mismatched_cache_is_rejected() {
-        let bytes = encode(&[group()]);
+        let bytes = encode(&[group()], 1.0);
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         let mut wrong = bytes;
         wrong[8] ^= 1;
         assert!(decode(&wrong).is_err());
         let mut bad = group();
         bad.rollouts[0].logprobs.pop();
-        let bytes = encode(&[bad]);
+        let bytes = encode(&[bad], 1.0);
         assert!(decode(&bytes).is_err());
     }
 
@@ -695,13 +710,41 @@ mod prompt_zero_tests {
         let logits = vec![vec![0.1f32; 8]; 2];
         let err = rollout_loss_and_grad(&logits, 0, &rollout, None, 1.0, &cfg, 1.0).unwrap_err();
         assert!(err.contains("prompt_len must be at least 1"), "err: {err}");
-        let bytes = encode(&[Group {
-            prompt: vec![7],
-            rollouts: vec![rollout],
-        }]);
+        let bytes = encode(
+            &[Group {
+                prompt: vec![7],
+                rollouts: vec![rollout],
+            }],
+            1.0,
+        );
         let mut bad = bytes.clone();
-        bad[9..13].copy_from_slice(&0u32.to_le_bytes());
+        bad[13..17].copy_from_slice(&0u32.to_le_bytes());
         let derr = decode(&bad).unwrap_err();
         assert!(derr.contains("prompt_len"), "decode err: {derr}");
+    }
+}
+
+#[cfg(test)]
+mod cache_temperature_tests {
+    use super::*;
+
+    #[test]
+    fn a_cache_with_an_invalid_temperature_is_refused() {
+        let g = Group {
+            prompt: vec![1],
+            rollouts: vec![Rollout {
+                sampled: vec![2],
+                logprobs: vec![-0.1],
+                reward: 1.0,
+            }],
+        };
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let bytes = encode(&[g.clone()], bad);
+            let err = decode(&bytes).unwrap_err();
+            assert!(err.contains("temperature"), "bad={bad} err={err}");
+        }
+        let bytes = encode(&[g], 0.7);
+        let (_, t) = decode(&bytes).unwrap();
+        assert_eq!(t.to_bits(), 0.7f32.to_bits());
     }
 }
