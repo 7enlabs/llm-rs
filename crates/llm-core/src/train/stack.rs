@@ -164,7 +164,20 @@ impl<L: LayerLike> Model<L> {
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
     ) -> ModelGrads<L::Grads> {
-        self.backward_parts(cache, dlogits).0
+        self.backward_parts(cache, dlogits, None).0
+    }
+
+    /// Like `backward`, plus an extra gradient on the final normalized hidden (`cache.hf`),
+    /// the seam an auxiliary head (value or MTP) uses to reach the trunk without being read in
+    /// the forward pass.
+    pub fn backward_with_hidden(
+        &self,
+        cache: &ModelCache<L::Cache>,
+        dlogits: &[Vec<f32>],
+        d_hf_extra: &[Vec<f32>],
+    ) -> ModelGrads<L::Grads> {
+        assert_eq!(d_hf_extra.len(), dlogits.len(), "hidden gradient rows");
+        self.backward_parts(cache, dlogits, Some(d_hf_extra)).0
     }
 
     /// Gradient with respect to the first-stage rows, before they are scattered into `embed`.
@@ -176,16 +189,17 @@ impl<L: LayerLike> Model<L> {
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
     ) -> Vec<Vec<f32>> {
-        self.backward_parts(cache, dlogits).1
+        self.backward_parts(cache, dlogits, None).1
     }
 
     fn backward_parts(
         &self,
         cache: &ModelCache<L::Cache>,
         dlogits: &[Vec<f32>],
+        d_hf_extra: Option<&[Vec<f32>]>,
     ) -> (ModelGrads<L::Grads>, Vec<Vec<f32>>) {
         let t = dlogits.len();
-        let (d_head, d_hf) = super::head::backward(
+        let (d_head, mut d_hf) = super::head::backward(
             &self.head,
             &cache.hf,
             dlogits,
@@ -193,6 +207,14 @@ impl<L: LayerLike> Model<L> {
             self.d,
             super::head::threads_for(self.vocab, self.d, t),
         );
+        if let Some(extra) = d_hf_extra {
+            for (row, e) in d_hf.iter_mut().zip(extra) {
+                assert_eq!(e.len(), self.d, "hidden gradient width");
+                for (v, x) in row.iter_mut().zip(e) {
+                    *v += *x;
+                }
+            }
+        }
 
         let mut d_norm_f = vec![0f32; self.d];
         let mut d_cur = vec![vec![0f32; self.d]; t];
