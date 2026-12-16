@@ -6,7 +6,7 @@
 //!                  [--temperature 1.0] [--seed 7]
 //!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
 //!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature 1.0]
-//!                  [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5]
+//!                  [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]
 //!
 //! `p.tsv` has one `prompt<TAB>answer` per line. Reward is 1 when the decoded sampled text
 //! contains the answer verbatim, else 0. The cache stores the sampled ids, the rollout policy's
@@ -27,7 +27,7 @@ use llm_core::Gguf;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5]";
+const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-grpo: {msg}");
@@ -382,6 +382,8 @@ struct TrainOpts {
     value_head: bool,
     v_weight: f32,
     filter_same_reward: bool,
+    moments4: bool,
+    quant: Quant,
 }
 
 fn parse_train_opts(args: &[String]) -> TrainOpts {
@@ -411,6 +413,12 @@ fn parse_train_opts(args: &[String]) -> TrainOpts {
         value_head: args.iter().any(|a| a == "--value-head"),
         v_weight: number(args, "--v-weight", 0.5),
         filter_same_reward,
+        moments4: args.iter().any(|a| a == "--moments4"),
+        quant: match value(args, "--quant").as_deref() {
+            None | Some("f32") => Quant::F32,
+            Some("q4k") => Quant::Q4K,
+            Some(other) => die(&format!("--quant {other}: the only values are q4k and f32")),
+        },
     }
 }
 
@@ -459,6 +467,8 @@ fn run_train(args: &[String]) {
         value_head,
         v_weight,
         filter_same_reward,
+        moments4,
+        quant,
     } = parse_train_opts(args);
     let groups = load_groups(&cache_path);
     let trainable = trainable_groups(&groups, filter_same_reward);
@@ -467,7 +477,11 @@ fn run_train(args: &[String]) {
     let mut w_v = vec![0f32; model.d];
     let mut opt_v = AdamW::new(model.d, lr);
     let refs = refs_for(&model, &groups, &cfg);
-    let mut opt = AdamW::new(model.n_params(), lr);
+    let mut opt = if moments4 {
+        AdamW::new_4bit(model.n_params(), lr)
+    } else {
+        AdamW::new(model.n_params(), lr)
+    };
     let t0 = Instant::now();
     let mut last_loss = 0f32;
     for step in 0..steps {
@@ -523,17 +537,10 @@ fn run_train(args: &[String]) {
             };
             v_loss_step += vloss;
             let grads = model.backward_with_hidden(&cache, &dlogits, &dhf);
-            let flat = grads.flatten();
-            if flat.len() != total_grad.len() {
-                die(&format!(
-                    "step {step}: gradient has {} values, model has {}",
-                    flat.len(),
-                    total_grad.len()
-                ));
-            }
-            for (a, b) in total_grad.iter_mut().zip(flat) {
-                *a += b;
-            }
+            grads.add_into(&mut total_grad);
+            drop(grads);
+            drop(cache);
+            drop(dlogits);
         }
         let norm = total_grad.iter().map(|g| g * g).sum::<f32>().sqrt();
         if norm > 1.0 {
@@ -565,7 +572,7 @@ fn run_train(args: &[String]) {
         adv.name(),
         t0.elapsed().as_secs_f64()
     );
-    match save_for_training_with(&model, &student, &save, Quant::F32) {
+    match save_for_training_with(&model, &student, &save, quant) {
         Ok(n) => println!("saved: {save} ({n} bytes)"),
         Err(e) => die(&format!("save {save}: {e}")),
     }
