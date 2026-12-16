@@ -16,7 +16,7 @@ use std::io;
             .expect("a llama3 block has to reach the model");
         assert_eq!(m.rope_pos_scale, 1.0, "llama3 is not a position division");
         assert!(m.rope_yarn.is_none());
-        let want_inv = [1.0f32, 0.031_622_78, 0.000_125, 0.000_003_952_846_8];
+        let want_inv = [1.0f32, 0.031_622_78, 0.000_125, 0.000_003_952_847];
         let got = l3.inv_freq(8, 1_000_000.0);
         for (i, (g, w)) in got.iter().zip(want_inv.iter()).enumerate() {
             assert!((g - w).abs() < 1e-6, "pair {i}: got {g}, want {w}");
