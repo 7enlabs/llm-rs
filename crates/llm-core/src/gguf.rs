@@ -103,7 +103,15 @@ fn read_string<R: Read>(r: &mut R) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
+/// Deepest nested array accepted in metadata; real GGUFs are 1-2 deep and a crafted file can
+/// otherwise recurse until the stack overflows.
+const MAX_ARRAY_DEPTH: u32 = 32;
+
 fn read_value<R: Read>(r: &mut R, t: u32) -> io::Result<Value> {
+    read_value_at(r, t, 0)
+}
+
+fn read_value_at<R: Read>(r: &mut R, t: u32, depth: u32) -> io::Result<Value> {
     // GGUF value types, from the spec: 6 F32, 7 bool, 8 string, 9 array,
     // 10 u64, 11 i64, 12 f64.
     Ok(match t {
@@ -146,9 +154,15 @@ fn read_value<R: Read>(r: &mut R, t: u32) -> io::Result<Value> {
             if n > 1 << 26 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "array too long"));
             }
+            if depth >= MAX_ARRAY_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("arrays nested deeper than {MAX_ARRAY_DEPTH}"),
+                ));
+            }
             let mut v = Vec::with_capacity(n.min(4096) as usize);
             for _ in 0..n {
-                v.push(read_value(r, et)?);
+                v.push(read_value_at(r, et, depth + 1)?);
             }
             Value::Arr(v)
         }
@@ -401,5 +415,23 @@ mod tests {
         let err = g.read_tensor(&path, "x").expect_err("must be refused");
         assert!(err.to_string().contains("file is"), "{err}");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn deeply_nested_arrays_are_refused_not_a_stack_overflow() {
+        let mut buf = Vec::new();
+        for _ in 0..200 {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+        }
+        let mut c = Cursor::new(buf);
+        let err = read_value(&mut c, 9).unwrap_err();
+        assert!(err.to_string().contains("nested deeper"), "err: {err}");
     }
 }
