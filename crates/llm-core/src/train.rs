@@ -573,6 +573,7 @@ mod mla;
 mod mla_layer;
 mod mla_lora;
 mod moe;
+pub mod mtp;
 mod optim;
 mod rope;
 mod stack;

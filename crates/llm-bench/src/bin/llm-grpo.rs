@@ -6,7 +6,7 @@
 //!                  [--temperature 1.0] [--seed 7]
 //!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
 //!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature 1.0]
-//!                  [--adv grpo|mean] [--filter-same-reward]
+//!                  [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]
 //!
 //! `p.tsv` has one `prompt<TAB>answer` per line. Reward is 1 when the decoded sampled text
 //! contains the answer verbatim, else 0. The cache stores the sampled ids, the rollout policy's
@@ -27,7 +27,7 @@ use llm_core::Gguf;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward]";
+const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-grpo: {msg}");
@@ -52,6 +52,27 @@ fn number<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
             .parse()
             .unwrap_or_else(|_| die(&format!("{name}: {v:?} is not a number"))),
     }
+}
+
+/// Squared error of a scalar value head `v = w . h` against the sequence reward, with gradients
+/// for the hidden row and the head weights, scaled by `weight`.
+fn value_loss_and_grad(
+    h: &[f32],
+    w: &[f32],
+    reward: f32,
+    weight: f32,
+) -> (f32, Vec<f32>, Vec<f32>) {
+    debug_assert_eq!(h.len(), w.len());
+    let mut v = 0f32;
+    for i in 0..h.len() {
+        v += w[i] * h[i];
+    }
+    let err = v - reward;
+    let loss = weight * err * err;
+    let k = 2.0 * weight * err;
+    let dh: Vec<f32> = w.iter().map(|x| k * x).collect();
+    let dw: Vec<f32> = h.iter().map(|x| k * x).collect();
+    (loss, dh, dw)
 }
 
 fn main() {
@@ -274,6 +295,53 @@ fn reference_logprobs(
         .collect()
 }
 
+fn baseline_values(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    group: &Group,
+    w_v: &[f32],
+) -> Vec<f32> {
+    let mut values = Vec::with_capacity(group.rollouts.len());
+    for rollout in &group.rollouts {
+        let mut seq: Vec<usize> = group.prompt.iter().map(|&v| v as usize).collect();
+        seq.extend(rollout.sampled.iter().map(|&v| v as usize));
+        let cache = model.forward(&seq);
+        let hlast = &cache.hf[seq.len() - 1];
+        values.push(hlast.iter().zip(w_v).map(|(a, b)| a * b).sum::<f32>());
+    }
+    values
+}
+
+fn load_groups(cache_path: &str) -> Vec<Group> {
+    let bytes =
+        std::fs::read(cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
+    let groups = grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
+    if groups.is_empty() {
+        die(&format!("{cache_path}: no groups"));
+    }
+    if groups.iter().any(|g| g.rollouts.is_empty()) {
+        die(&format!("{cache_path}: a group has no rollouts"));
+    }
+    groups
+}
+
+fn value_hidden_grad(
+    hlast: &[f32],
+    dim: usize,
+    seq_len: usize,
+    w_v: &[f32],
+    reward: f32,
+    weight: f32,
+    dw_v: &mut [f32],
+) -> (Vec<Vec<f32>>, f32) {
+    let (vloss, dh, dw) = value_loss_and_grad(hlast, w_v, reward, weight);
+    let mut dhf = vec![vec![0f32; dim]; seq_len];
+    dhf[seq_len - 1] = dh;
+    for (a, b) in dw_v.iter_mut().zip(dw) {
+        *a += b;
+    }
+    (dhf, vloss)
+}
+
 fn trainable_groups(groups: &[Group], filter_same_reward: bool) -> Vec<usize> {
     if !filter_same_reward {
         return (0..groups.len()).collect();
@@ -305,17 +373,26 @@ fn trainable_groups(groups: &[Group], filter_same_reward: bool) -> Vec<usize> {
         .collect()
 }
 
-fn run_train(args: &[String]) {
-    let student = need(args, "--student");
-    let cache_path = need(args, "--cache");
-    let save = need(args, "--save");
-    let lr: f32 = number(args, "--lr", 1e-3);
-    let steps: usize = number(args, "--steps", 10);
+struct TrainOpts {
+    lr: f32,
+    steps: usize,
+    cfg: Config,
+    adv: Advantage,
+    adv_given: bool,
+    value_head: bool,
+    v_weight: f32,
+    filter_same_reward: bool,
+    moments4: bool,
+    quant: Quant,
+}
+
+fn parse_train_opts(args: &[String]) -> TrainOpts {
     let clip_low: f32 = number(args, "--clip-low", 0.01);
     let clip_high: f32 = number(args, "--clip-high", 0.01);
     let kl_beta: f32 = number(args, "--kl-beta", 0.001);
     let temperature: f32 = number(args, "--temperature", 1.0);
-    let adv_kind = match value(args, "--adv") {
+    let adv_given = value(args, "--adv").is_some();
+    let adv = match value(args, "--adv") {
         None => Advantage::GroupNorm,
         Some(v) => Advantage::parse(&v).unwrap_or_else(|e| die(&e)),
     };
@@ -327,34 +404,92 @@ fn run_train(args: &[String]) {
         temperature,
     };
     cfg.check().unwrap_or_else(|e| die(&e));
-    let bytes =
-        std::fs::read(&cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
-    let groups = grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
-    if groups.is_empty() {
-        die(&format!("{cache_path}: no groups"));
+    TrainOpts {
+        lr: number(args, "--lr", 1e-3),
+        steps: number(args, "--steps", 10),
+        cfg,
+        adv,
+        adv_given,
+        value_head: args.iter().any(|a| a == "--value-head"),
+        v_weight: number(args, "--v-weight", 0.5),
+        filter_same_reward,
+        moments4: args.iter().any(|a| a == "--moments4"),
+        quant: match value(args, "--quant").as_deref() {
+            None | Some("f32") => Quant::F32,
+            Some("q4k") => Quant::Q4K,
+            Some(other) => die(&format!("--quant {other}: the only values are q4k and f32")),
+        },
     }
-    if groups.iter().any(|g| g.rollouts.is_empty()) {
-        die(&format!("{cache_path}: a group has no rollouts"));
-    }
-    let trainable = trainable_groups(&groups, filter_same_reward);
-    let mut model =
-        load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));
-    let refs: Vec<Vec<Option<Vec<f32>>>> = if cfg.kl_beta > 0.0 {
+}
+
+fn refs_for(
+    model: &llm_core::train::Model<llm_core::train::Layer>,
+    groups: &[Group],
+    cfg: &Config,
+) -> Vec<Vec<Option<Vec<f32>>>> {
+    if cfg.kl_beta > 0.0 {
         groups
             .iter()
-            .map(|g| reference_logprobs(&model, g, &cfg))
+            .map(|g| reference_logprobs(model, g, cfg))
             .collect()
     } else {
         Vec::new()
+    }
+}
+
+fn step_advantages(
+    model: &mut llm_core::train::Model<llm_core::train::Layer>,
+    group: &Group,
+    w_v: &[f32],
+    value_head: bool,
+    adv_given: bool,
+    adv_kind: Advantage,
+) -> Vec<f32> {
+    let rewards: Vec<f32> = group.rollouts.iter().map(|r| r.reward).collect();
+    if value_head && !adv_given {
+        let values = baseline_values(model, group, w_v);
+        rewards.iter().zip(&values).map(|(r, v)| r - v).collect()
+    } else {
+        grpo::advantages(&rewards, adv_kind)
+    }
+}
+
+fn run_train(args: &[String]) {
+    let student = need(args, "--student");
+    let cache_path = need(args, "--cache");
+    let save = need(args, "--save");
+    let TrainOpts {
+        lr,
+        steps,
+        cfg,
+        adv,
+        adv_given,
+        value_head,
+        v_weight,
+        filter_same_reward,
+        moments4,
+        quant,
+    } = parse_train_opts(args);
+    let groups = load_groups(&cache_path);
+    let trainable = trainable_groups(&groups, filter_same_reward);
+    let mut model =
+        load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));
+    let mut w_v = vec![0f32; model.d];
+    let mut opt_v = AdamW::new(model.d, lr);
+    let refs = refs_for(&model, &groups, &cfg);
+    let mut opt = if moments4 {
+        AdamW::new_4bit(model.n_params(), lr)
+    } else {
+        AdamW::new(model.n_params(), lr)
     };
-    let mut opt = AdamW::new(model.n_params(), lr);
     let t0 = Instant::now();
     let mut last_loss = 0f32;
     for step in 0..steps {
         let gi = trainable[step % trainable.len()];
         let group = &groups[gi];
-        let rewards: Vec<f32> = group.rollouts.iter().map(|r| r.reward).collect();
-        let adv = grpo::advantages(&rewards, adv_kind);
+        let adv = step_advantages(&mut model, group, &w_v, value_head, adv_given, adv);
+        let mut v_loss_step = 0f32;
+        let mut dw_v = vec![0f32; model.d];
         let total_tokens: usize = group.rollouts.iter().map(|r| r.sampled.len()).sum();
         if total_tokens == 0 {
             die(&format!("step {step}: group {gi} has zero response tokens"));
@@ -386,18 +521,26 @@ fn run_train(args: &[String]) {
             loss += stats.loss;
             kl += stats.kl;
             ratio += stats.ratio;
-            let grads = model.backward(&cache, &dlogits);
-            let flat = grads.flatten();
-            if flat.len() != total_grad.len() {
-                die(&format!(
-                    "step {step}: gradient has {} values, model has {}",
-                    flat.len(),
-                    total_grad.len()
-                ));
-            }
-            for (a, b) in total_grad.iter_mut().zip(flat) {
-                *a += b;
-            }
+            let (dhf, vloss) = if value_head {
+                let hlast = &cache.hf[seq.len() - 1];
+                value_hidden_grad(
+                    hlast,
+                    model.d,
+                    seq.len(),
+                    &w_v,
+                    rollout.reward,
+                    v_weight,
+                    &mut dw_v,
+                )
+            } else {
+                (vec![vec![0f32; model.d]; seq.len()], 0f32)
+            };
+            v_loss_step += vloss;
+            let grads = model.backward_with_hidden(&cache, &dlogits, &dhf);
+            grads.add_into(&mut total_grad);
+            drop(grads);
+            drop(cache);
+            drop(dlogits);
         }
         let norm = total_grad.iter().map(|g| g * g).sum::<f32>().sqrt();
         if norm > 1.0 {
@@ -409,19 +552,66 @@ fn run_train(args: &[String]) {
         let mut params = model.flatten();
         opt.step(&mut params, &total_grad);
         model.unflatten(&params);
+        if value_head {
+            opt_v.lr = lr;
+            opt_v.step(&mut w_v, &dw_v);
+        }
         last_loss = loss;
+        let vtxt = if value_head {
+            format!(" v_loss {v_loss_step:.6}")
+        } else {
+            String::new()
+        };
         println!(
-            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4}"
+            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4}{vtxt}"
         );
     }
     println!(
         "grpo: {} steps, last loss {last_loss:.6}, adv {}, {:.2} s",
         steps,
-        adv_kind.name(),
+        adv.name(),
         t0.elapsed().as_secs_f64()
     );
-    match save_for_training_with(&model, &student, &save, Quant::F32) {
+    match save_for_training_with(&model, &student, &save, quant) {
         Ok(n) => println!("saved: {save} ({n} bytes)"),
         Err(e) => die(&format!("save {save}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod value_head_tests {
+    use super::value_loss_and_grad;
+
+    #[test]
+    fn value_head_gradients_match_finite_differences() {
+        let h = [0.1f32, -0.4, 0.7];
+        let w = [0.2f32, 0.5, -0.3];
+        let (reward, weight) = (1.0f32, 0.5f32);
+        let (l, dh, dw) = value_loss_and_grad(&h, &w, reward, weight);
+        let only = |h: &[f32], w: &[f32]| value_loss_and_grad(h, w, reward, weight).0;
+        let eps = 1e-3f32;
+        for i in 0..3 {
+            let mut hp = h;
+            hp[i] += eps;
+            let mut hm = h;
+            hm[i] -= eps;
+            let num = (only(&hp, &w) - only(&hm, &w)) / (2.0 * eps);
+            assert!(
+                (dh[i] - num).abs() < 2e-3 * num.abs().max(1.0),
+                "dh[{i}] {} vs {num}",
+                dh[i]
+            );
+            let mut wp = w;
+            wp[i] += eps;
+            let mut wm = w;
+            wm[i] -= eps;
+            let num = (only(&h, &wp) - only(&h, &wm)) / (2.0 * eps);
+            assert!(
+                (dw[i] - num).abs() < 2e-3 * num.abs().max(1.0),
+                "dw[{i}] {} vs {num}",
+                dw[i]
+            );
+        }
+        assert!(l >= 0.0 && l.is_finite());
     }
 }
