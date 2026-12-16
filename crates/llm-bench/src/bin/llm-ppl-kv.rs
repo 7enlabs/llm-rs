@@ -30,10 +30,7 @@ fn main() {
         eprintln!("usage: llm-ppl-kv <model.gguf> <text.txt> [max_tokens]");
         std::process::exit(2);
     }
-    let max_tokens: usize = args
-        .get(3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(256);
+    let max_tokens: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256);
 
     let g = match Gguf::open(&args[1]) {
         Ok(g) => g,
