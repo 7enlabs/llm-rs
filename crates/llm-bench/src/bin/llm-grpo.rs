@@ -1,0 +1,393 @@
+//! Offline GRPO / RLVR: cache a group of sampled answers per prompt with a substring verifier,
+//! then train the policy on the cached groups (Megatron-LM's RL loop, offline slice).
+//!
+//! usage:
+//!   llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64]
+//!                  [--temperature 1.0] [--seed 7]
+//!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
+//!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature 1.0]
+//!                  [--adv grpo|mean]
+//!
+//! `p.tsv` has one `prompt<TAB>answer` per line. Reward is 1 when the decoded sampled text
+//! contains the answer verbatim, else 0. The cache stores the sampled ids, the rollout policy's
+//! log-probabilities at the sampling temperature, and the reward (`llm_core::grpo` format).
+//!
+//! `train` computes group-relative advantages, the asymmetric clipped surrogate, and k3 KL to
+//! the initial model snapshot. It is one optimizer step per group, cycling over the cache.
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use llm_core::grpo::{self, Advantage, Config, Group, Rollout};
+use llm_core::model::{Kv, Model};
+use llm_core::tokenizer::Tokenizer;
+use llm_core::train::{load_for_training, save_for_training_with, AdamW, Quant};
+use llm_core::Gguf;
+
+#[path = "../usage.rs"]
+mod usage;
+
+const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean]";
+
+fn die(msg: &str) -> ! {
+    eprintln!("llm-grpo: {msg}");
+    std::process::exit(2);
+}
+
+fn value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn need(args: &[String], name: &str) -> String {
+    value(args, name).unwrap_or_else(|| die(&format!("{name} is required\n{USAGE}")))
+}
+
+fn number<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    match value(args, name) {
+        None => default,
+        Some(v) => v
+            .parse()
+            .unwrap_or_else(|_| die(&format!("{name}: {v:?} is not a number"))),
+    }
+}
+
+fn main() {
+    if usage::version("llm-grpo") {
+        return;
+    }
+    if usage::asked() {
+        usage::print(
+            "llm-grpo",
+            "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin | llm-grpo train --student S.gguf --cache cache.bin --save out.gguf",
+            "offline GRPO: cache sampled answers with a substring verifier, then clipped policy steps with k3 KL",
+        );
+        return;
+    }
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("cache") => run_cache(&args[2..]),
+        Some("train") => run_train(&args[2..]),
+        other => die(&format!("unknown subcommand {other:?}\n{USAGE}")),
+    }
+}
+
+fn draw(v: &[f32], temp: f32, state: u64) -> u32 {
+    let max = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = v.iter().map(|x| (((x - max) / temp) as f64).exp()).sum();
+    let target = (state as f64 / u64::MAX as f64) * sum;
+    let mut acc = 0f64;
+    for (i, x) in v.iter().enumerate() {
+        acc += (((x - max) / temp) as f64).exp();
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    (v.len() - 1) as u32
+}
+
+fn cache_group(
+    m: &Model,
+    tk: &Tokenizer,
+    ids: &[u32],
+    answer: &str,
+    group: usize,
+    max_new: usize,
+    temperature: f32,
+    seed: u64,
+) -> Group {
+    let batch = llm_core::config::get().prefill_batch;
+    let ctx = ids.len() + max_new + 8;
+    if ctx > m.cfg.ctx {
+        die(&format!(
+            "prompt is {} tokens plus max-new {max_new}: needs {ctx} positions, the model holds {}",
+            ids.len(),
+            m.cfg.ctx
+        ));
+    }
+    let mut rollouts = Vec::with_capacity(group);
+    for r in 0..group {
+        let mut kv = Kv::half(
+            m.cfg.n_layer,
+            ctx,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+            m.cfg.n_head_kv * m.cfg.head_dim,
+        );
+        let mut logits = m
+            .prefill(ids, &mut kv, None, batch)
+            .unwrap_or_else(|e| die(&format!("prefill: {e}")));
+        let mut state = seed.wrapping_add((r as u64).wrapping_mul(0x9e3779b97f4a7c15)) | 1;
+        let mut sampled = Vec::with_capacity(max_new);
+        let mut logprobs = Vec::with_capacity(max_new);
+        for step in 0..max_new {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let next = draw(&logits, temperature, state);
+            let lp = grpo::token_logprob(&logits, next, temperature)
+                .unwrap_or_else(|e| die(&format!("logprob: {e}")));
+            sampled.push(next);
+            logprobs.push(lp);
+            if step + 1 == max_new {
+                break;
+            }
+            let pos = ids.len() + step;
+            if pos >= ctx {
+                break;
+            }
+            logits = m.forward_pooled(next, pos, &mut kv, None);
+        }
+        let text = tk.decode(&sampled);
+        let reward = if text.contains(answer) { 1.0 } else { 0.0 };
+        rollouts.push(Rollout {
+            sampled,
+            logprobs,
+            reward,
+        });
+    }
+    Group {
+        prompt: ids.to_vec(),
+        rollouts,
+    }
+}
+
+fn run_cache(args: &[String]) {
+    let model_path = need(args, "--model");
+    let prompts_path = need(args, "--prompts");
+    let out = need(args, "--out");
+    let group: usize = number(args, "--group", 4);
+    let max_new: usize = number(args, "--max-new", 64);
+    let temperature: f32 = number(args, "--temperature", 1.0);
+    let seed: u64 = number(args, "--seed", 7);
+    if group < 2 {
+        die("--group must be at least 2 (GRPO compares rollouts inside a group)");
+    }
+    if max_new == 0 {
+        die("--max-new must be at least 1");
+    }
+    if !(temperature.is_finite() && temperature > 0.0) {
+        die("--temperature must be finite and > 0");
+    }
+    let text = std::fs::read_to_string(&prompts_path)
+        .unwrap_or_else(|e| die(&format!("read {prompts_path}: {e}")));
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((prompt, answer)) = line.split_once('\t') else {
+            die(&format!(
+                "{prompts_path}:{}: expected prompt<TAB>answer",
+                i + 1
+            ));
+        };
+        let answer = answer.trim();
+        if prompt.trim().is_empty() || answer.is_empty() {
+            die(&format!(
+                "{prompts_path}:{}: prompt and answer must both be non-empty",
+                i + 1
+            ));
+        }
+        rows.push((prompt, answer));
+    }
+    if rows.is_empty() {
+        die(&format!("{prompts_path}: no prompt<TAB>answer rows"));
+    }
+    let m =
+        Model::load(&model_path, false).unwrap_or_else(|e| die(&format!("load {model_path}: {e}")));
+    let tk = Tokenizer::from_gguf(
+        &Gguf::open(&model_path).unwrap_or_else(|e| die(&format!("open {model_path}: {e}"))),
+    )
+    .unwrap_or_else(|| die("no tokenizer.ggml.tokens in this file"));
+    let t0 = Instant::now();
+    let mut groups = Vec::with_capacity(rows.len());
+    let mut seen: HashSet<Vec<u32>> = HashSet::new();
+    for (prompt, answer) in rows {
+        let ids = tk.encode_prompt(prompt);
+        if !seen.insert(ids.clone()) {
+            die("duplicate prompt token sequence; use one row per prompt");
+        }
+        groups.push(cache_group(
+            &m,
+            &tk,
+            &ids,
+            answer,
+            group,
+            max_new,
+            temperature,
+            seed,
+        ));
+    }
+    let bytes = grpo::encode(&groups);
+    std::fs::write(&out, &bytes).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
+    let tokens: usize = groups
+        .iter()
+        .flat_map(|g| g.rollouts.iter())
+        .map(|r| r.sampled.len())
+        .sum();
+    let correct: usize = groups
+        .iter()
+        .flat_map(|g| g.rollouts.iter())
+        .filter(|r| r.reward > 0.0)
+        .count();
+    let rollouts: usize = groups.iter().map(|g| g.rollouts.len()).sum();
+    println!(
+        "cache: {} prompts, {} rollouts, {} tokens, {}/{} correct, {} bytes, {:.2} s -> {out}",
+        groups.len(),
+        rollouts,
+        tokens,
+        correct,
+        rollouts,
+        bytes.len(),
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+fn reference_logprobs(
+    model: &llm_core::train::Model<llm_core::train::Layer>,
+    group: &Group,
+    cfg: &Config,
+) -> Vec<Option<Vec<f32>>> {
+    group
+        .rollouts
+        .iter()
+        .map(|r| {
+            if r.sampled.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut seq: Vec<usize> = group.prompt.iter().map(|&v| v as usize).collect();
+            seq.extend(r.sampled.iter().map(|&v| v as usize));
+            let cache = model.forward(&seq);
+            Some(
+                grpo::logprobs_from_logits(
+                    &cache.logits,
+                    group.prompt.len(),
+                    &r.sampled,
+                    cfg.temperature,
+                )
+                .unwrap_or_else(|e| die(&format!("reference logprobs: {e}"))),
+            )
+        })
+        .collect()
+}
+
+fn run_train(args: &[String]) {
+    let student = need(args, "--student");
+    let cache_path = need(args, "--cache");
+    let save = need(args, "--save");
+    let lr: f32 = number(args, "--lr", 1e-3);
+    let steps: usize = number(args, "--steps", 10);
+    let clip_low: f32 = number(args, "--clip-low", 0.01);
+    let clip_high: f32 = number(args, "--clip-high", 0.01);
+    let kl_beta: f32 = number(args, "--kl-beta", 0.001);
+    let temperature: f32 = number(args, "--temperature", 1.0);
+    let adv_kind = match value(args, "--adv") {
+        None => Advantage::GroupNorm,
+        Some(v) => Advantage::parse(&v).unwrap_or_else(|e| die(&e)),
+    };
+    let cfg = Config {
+        clip_low,
+        clip_high,
+        kl_beta,
+        temperature,
+    };
+    cfg.check().unwrap_or_else(|e| die(&e));
+    let bytes =
+        std::fs::read(&cache_path).unwrap_or_else(|e| die(&format!("read {cache_path}: {e}")));
+    let groups = grpo::decode(&bytes).unwrap_or_else(|e| die(&format!("{cache_path}: {e}")));
+    if groups.is_empty() {
+        die(&format!("{cache_path}: no groups"));
+    }
+    if groups.iter().any(|g| g.rollouts.is_empty()) {
+        die(&format!("{cache_path}: a group has no rollouts"));
+    }
+    let mut model =
+        load_for_training(&student, None).unwrap_or_else(|e| die(&format!("load {student}: {e}")));
+    let refs: Vec<Vec<Option<Vec<f32>>>> = if cfg.kl_beta > 0.0 {
+        groups
+            .iter()
+            .map(|g| reference_logprobs(&model, g, &cfg))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut opt = AdamW::new(model.n_params(), lr);
+    let t0 = Instant::now();
+    let mut last_loss = 0f32;
+    for step in 0..steps {
+        let gi = step % groups.len();
+        let group = &groups[gi];
+        let rewards: Vec<f32> = group.rollouts.iter().map(|r| r.reward).collect();
+        let adv = grpo::advantages(&rewards, adv_kind);
+        let total_tokens: usize = group.rollouts.iter().map(|r| r.sampled.len()).sum();
+        if total_tokens == 0 {
+            die(&format!("step {step}: group {gi} has zero response tokens"));
+        }
+        let weight = 1.0f32 / total_tokens as f32;
+        let mut total_grad = vec![0f32; model.n_params()];
+        let mut loss = 0f32;
+        let mut kl = 0f32;
+        let mut ratio = 0f32;
+        for (ri, rollout) in group.rollouts.iter().enumerate() {
+            let mut seq: Vec<usize> = group.prompt.iter().map(|&v| v as usize).collect();
+            seq.extend(rollout.sampled.iter().map(|&v| v as usize));
+            let cache = model.forward(&seq);
+            let reference = if cfg.kl_beta > 0.0 {
+                refs[gi][ri].as_deref()
+            } else {
+                None
+            };
+            let (stats, dlogits) = grpo::rollout_loss_and_grad(
+                &cache.logits,
+                group.prompt.len(),
+                rollout,
+                reference,
+                adv[ri],
+                &cfg,
+                weight,
+            )
+            .unwrap_or_else(|e| die(&format!("step {step} rollout {ri}: {e}")));
+            loss += stats.loss;
+            kl += stats.kl;
+            ratio += stats.ratio;
+            let grads = model.backward(&cache, &dlogits);
+            let flat = grads.flatten();
+            if flat.len() != total_grad.len() {
+                die(&format!(
+                    "step {step}: gradient has {} values, model has {}",
+                    flat.len(),
+                    total_grad.len()
+                ));
+            }
+            for (a, b) in total_grad.iter_mut().zip(flat) {
+                *a += b;
+            }
+        }
+        let norm = total_grad.iter().map(|g| g * g).sum::<f32>().sqrt();
+        if norm > 1.0 {
+            let k = 1.0 / norm;
+            for g in total_grad.iter_mut() {
+                *g *= k;
+            }
+        }
+        let mut params = model.flatten();
+        opt.step(&mut params, &total_grad);
+        model.unflatten(&params);
+        last_loss = loss;
+        println!(
+            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4}"
+        );
+    }
+    println!(
+        "grpo: {} steps, last loss {last_loss:.6}, adv {}, {:.2} s",
+        steps,
+        adv_kind.name(),
+        t0.elapsed().as_secs_f64()
+    );
+    match save_for_training_with(&model, &student, &save, Quant::F32) {
+        Ok(n) => println!("saved: {save} ({n} bytes)"),
+        Err(e) => die(&format!("save {save}: {e}")),
+    }
+}
