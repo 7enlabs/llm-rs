@@ -230,6 +230,18 @@ pub fn cache_mb() -> u64 {
         .unwrap_or(512)
 }
 
+/// `LLM_RS_MAX_CTX`: upper bound on the context the bench binaries allocate, default 4096.
+///
+/// The model's own context can be far larger, and allocating all of it up front on a small box
+/// fails before the first token. Benchmarks at 8K or 16K raise this per run instead.
+pub fn max_ctx() -> usize {
+    std::env::var("LLM_RS_MAX_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &usize| *v > 0)
+        .unwrap_or(4096)
+}
+
 pub fn get() -> Config {
     static CFG: OnceLock<Config> = OnceLock::new();
     *CFG.get_or_init(read)

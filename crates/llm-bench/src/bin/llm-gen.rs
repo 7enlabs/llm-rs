@@ -102,7 +102,7 @@ fn main() {
     };
     let load_s = t0.elapsed().as_secs_f64();
     let cfg = model.cfg.clone();
-    let ctx = cfg.ctx.min(4096);
+    let ctx = cfg.ctx.min(llm_core::config::max_ctx());
     eprintln!(
         "loaded in {load_s:.1} s: {} layers, {} heads ({} kv), dim {}, vocab {}",
         cfg.n_layer, cfg.n_head, cfg.n_head_kv, cfg.n_embd, cfg.vocab

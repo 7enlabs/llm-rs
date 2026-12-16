@@ -134,7 +134,7 @@ fn load_pair(args: &Args) -> Pair {
             ),
         );
     }
-    let ctx = a.cfg.ctx.min(b.cfg.ctx).min(4096).max(args.n_predict + 8);
+    let ctx = a.cfg.ctx.min(b.cfg.ctx).min(llm_core::config::max_ctx()).max(args.n_predict + 8);
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
