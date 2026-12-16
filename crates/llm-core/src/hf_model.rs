@@ -870,23 +870,22 @@ mod tests {
     /// would rotate at plain angles for the whole of a 128k context and never say so.
     #[test]
     fn an_unapplied_rope_scale_is_refused_by_name() {
-        for kind in ["dynamic"] {
-            let text = QWEN3.replace(
-                r#""tie_word_embeddings":false"#,
-                &format!(
-                    r#""tie_word_embeddings":false,"rope_scaling":{{"type":"{kind}","factor":8.0}}"#
-                ),
-            );
-            let e = err_of(build(
-                &ModelConfig::parse(&text).expect("config"),
-                &tiny(0.1),
-            ));
-            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{kind}");
-            assert!(
-                e.to_string().contains(kind),
-                "the message must name {kind}: {e}"
-            );
-        }
+        let kind = "dynamic";
+        let text = QWEN3.replace(
+            r#""tie_word_embeddings":false"#,
+            &format!(
+                r#""tie_word_embeddings":false,"rope_scaling":{{"type":"{kind}","factor":8.0}}"#
+            ),
+        );
+        let e = err_of(build(
+            &ModelConfig::parse(&text).expect("config"),
+            &tiny(0.1),
+        ));
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{kind}");
+        assert!(
+            e.to_string().contains(kind),
+            "the message must name {kind}: {e}"
+        );
     }
 
     /// A linear block without a usable factor is an error, not a silent 1.0.
