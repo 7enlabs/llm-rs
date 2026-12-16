@@ -280,23 +280,37 @@ impl AdamW {
     pub fn step(&mut self, p: &mut [f32], g: &[f32]) {
         debug_assert_eq!(p.len(), self.n);
         debug_assert_eq!(p.len(), g.len());
+        self.begin_step();
+        self.step_slice(0, p, g);
+    }
+
+    /// Advance the step clock once for a model update delivered through `step_slice`.
+    pub fn begin_step(&mut self) {
         self.step_count += 1;
+    }
+
+    /// One slice of a model update: `p` and `g` start at `offset` in the flat parameter order.
+    /// A caller walks a model tensor by tensor after one `begin_step`, which avoids a flat copy
+    /// of the weights and of the gradients (2.4 GB each on a 0.6B f32 model).
+    pub fn step_slice(&mut self, offset: usize, p: &mut [f32], g: &[f32]) {
+        debug_assert_eq!(p.len(), g.len());
         if self.m4.is_empty() {
-            self.step_f32(p, g);
+            self.step_f32_at(offset, p, g);
         } else {
-            self.step_4bit(p, g);
+            self.step_4bit_at(offset, p, g);
         }
     }
 
-    fn step_f32(&mut self, p: &mut [f32], g: &[f32]) {
+    fn step_f32_at(&mut self, offset: usize, p: &mut [f32], g: &[f32]) {
         let t = self.step_count as f32;
         let c1 = 1.0 - self.beta1.powf(t);
         let c2 = 1.0 - self.beta2.powf(t);
         for i in 0..p.len() {
-            self.m[i] = self.beta1 * self.m[i] + (1.0 - self.beta1) * g[i];
-            self.v[i] = self.beta2 * self.v[i] + (1.0 - self.beta2) * g[i] * g[i];
-            let m_hat = self.m[i] / c1;
-            let v_hat = self.v[i] / c2;
+            let k = offset + i;
+            self.m[k] = self.beta1 * self.m[k] + (1.0 - self.beta1) * g[i];
+            self.v[k] = self.beta2 * self.v[k] + (1.0 - self.beta2) * g[i] * g[i];
+            let m_hat = self.m[k] / c1;
+            let v_hat = self.v[k] / c2;
             p[i] -= self.lr * (m_hat / (v_hat.sqrt() + self.eps) + self.wd * p[i]);
         }
     }
@@ -304,7 +318,7 @@ impl AdamW {
     /// The same update with both moments unpacked a block at a time, so only 68 B of each moment is live
     /// per 128 parameters instead of 1 KB. `v` is carried as its square root, which is the form the packed
     /// grid stores and the form the update divides by, so the square root is taken once per block.
-    fn step_4bit(&mut self, p: &mut [f32], g: &[f32]) {
+    fn step_4bit_at(&mut self, offset: usize, p: &mut [f32], g: &[f32]) {
         let t = self.step_count as f32;
         let c1 = 1.0 - self.beta1.powf(t);
         let c2 = 1.0 - self.beta2.powf(t);
@@ -313,23 +327,29 @@ impl AdamW {
         let (beta1, beta2, lr, wd, eps) = (self.beta1, self.beta2, self.lr, self.wd, self.eps);
         let mut mbuf = [0f32; Q4_BLOCK];
         let mut vbuf = [0f32; Q4_BLOCK];
-        for i in 0..self.m4.len() {
-            let at = i * Q4_BLOCK;
-            let len = (p.len() - at).min(Q4_BLOCK);
-            let m = &mut mbuf[..len];
-            let root = &mut vbuf[..len];
-            self.m4[i].load(m);
-            self.v4[i].load_magnitude(root);
-            for j in 0..len {
-                let gj = g[at + j];
-                m[j] = beta1 * m[j] + (1.0 - beta1) * gj;
-                let v = beta2 * root[j] * root[j] + (1.0 - beta2) * gj * gj;
-                root[j] = v.sqrt();
-                let update = (m[j] * inv_c1) / (root[j] * root_c2 + eps);
-                p[at + j] -= lr * (update + wd * p[at + j]);
+        let mut done = 0usize;
+        while done < p.len() {
+            let global = offset + done;
+            let blk = global / Q4_BLOCK;
+            let in_blk = global % Q4_BLOCK;
+            let valid = (self.n - blk * Q4_BLOCK).min(Q4_BLOCK);
+            let take = (valid - in_blk).min(p.len() - done);
+            let m = &mut mbuf[..valid];
+            let root = &mut vbuf[..valid];
+            self.m4[blk].load(m);
+            self.v4[blk].load_magnitude(root);
+            for j in 0..take {
+                let b = in_blk + j;
+                let gj = g[done + j];
+                m[b] = beta1 * m[b] + (1.0 - beta1) * gj;
+                let v = beta2 * root[b] * root[b] + (1.0 - beta2) * gj * gj;
+                root[b] = v.sqrt();
+                let update = (m[b] * inv_c1) / (root[b] * root_c2 + eps);
+                p[done + j] -= lr * (update + wd * p[done + j]);
             }
-            self.m4[i].store(m);
-            self.v4[i].store_magnitude(root);
+            self.m4[blk].store(m);
+            self.v4[blk].store_magnitude(root);
+            done += take;
         }
     }
 }
@@ -610,6 +630,41 @@ mod optim_tests {
         }
         for (x, y) in v.iter().zip(v2.iter()) {
             assert!((x - y).abs() <= x * 0.30 + 1e-9, "{x} -> {y}");
+        }
+    }
+
+    /// A step delivered as aligned slices gives the same weights as one full step, for both moment
+    /// layouts: `step_slice` is the path the in-place model step uses.
+    #[test]
+    fn stepping_in_slices_matches_one_full_step() {
+        for packed in [false, true] {
+            let n = 384usize;
+            let mut p_full: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 1.0).collect();
+            let mut p_sl = p_full.clone();
+            let g: Vec<f32> = (0..n).map(|i| ((i * 7) % 11) as f32 * 0.1 - 0.5).collect();
+            let mut a = if packed {
+                AdamW::new_4bit(n, 1e-3)
+            } else {
+                AdamW::new(n, 1e-3)
+            };
+            let mut b = if packed {
+                AdamW::new_4bit(n, 1e-3)
+            } else {
+                AdamW::new(n, 1e-3)
+            };
+            a.step(&mut p_full, &g);
+            b.begin_step();
+            for start in (0..n).step_by(128) {
+                let end = (start + 128).min(n);
+                b.step_slice(start, &mut p_sl[start..end], &g[start..end]);
+            }
+            for i in 0..n {
+                assert_eq!(
+                    p_full[i].to_bits(),
+                    p_sl[i].to_bits(),
+                    "index {i} packed={packed}"
+                );
+            }
         }
     }
 }
