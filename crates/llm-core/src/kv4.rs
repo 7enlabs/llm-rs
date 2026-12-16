@@ -560,7 +560,18 @@ impl KvCache4 {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             unsafe {
-                accumulate_rows_avx2(out, w, from, pos, &self.v, base, cell, per);
+                let mut t = from;
+                while t + 8 <= pos + 1 {
+                    let mut w8 = [0f32; 8];
+                    for (k, slot) in w8.iter_mut().enumerate() {
+                        *slot = *w.get_unchecked(t + k);
+                    }
+                    accumulate8_rows_avx2(out, &w8, &self.v, base + t * cell, cell, per);
+                    t += 8;
+                }
+                if t <= pos {
+                    accumulate_rows_avx2(out, w, t, pos, &self.v, base, cell, per);
+                }
             }
             for block in out.chunks_mut(Q4_BLOCK) {
                 fwht(block);
@@ -580,6 +591,48 @@ impl KvCache4 {
         for block in out.chunks_mut(Q4_BLOCK) {
             fwht(block);
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate8_rows_avx2(
+    out: &mut [f32],
+    w: &[f32; 8],
+    rows: &[u8],
+    base: usize,
+    cell: usize,
+    per: usize,
+) {
+    use std::arch::x86_64::*;
+    let mask = _mm_set1_epi8(0x0f);
+    let eight = _mm256_set1_epi32(8);
+    for b in 0..per / Q4_BLOCK_BYTES {
+        let o = out.as_mut_ptr().add(b * Q4_BLOCK);
+        let mut a0 = _mm256_loadu_ps(o);
+        let mut a1 = _mm256_loadu_ps(o.add(8));
+        let mut a2 = _mm256_loadu_ps(o.add(16));
+        let mut a3 = _mm256_loadu_ps(o.add(24));
+        for (lane, wt) in w.iter().enumerate() {
+            let packed = rows.as_ptr().add(base + lane * cell + b * Q4_BLOCK_BYTES);
+            let d = f16_to_f32_scalar(u16::from_le_bytes([*packed, *packed.add(1)]));
+            let dv = _mm256_set1_ps(d * wt);
+            let bytes = _mm_loadu_si128(packed.add(2) as *const __m128i);
+            let lo = _mm_and_si128(bytes, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+            let lo0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(lo), eight);
+            let lo1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8)), eight);
+            let hi0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(hi), eight);
+            let hi1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8)), eight);
+            a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo0), dv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo1), dv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi0), dv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi1), dv, a3);
+        }
+        _mm256_storeu_ps(o, a0);
+        _mm256_storeu_ps(o.add(8), a1);
+        _mm256_storeu_ps(o.add(16), a2);
+        _mm256_storeu_ps(o.add(24), a3);
     }
 }
 
