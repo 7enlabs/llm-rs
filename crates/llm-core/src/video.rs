@@ -162,6 +162,62 @@ pub fn adaptive(frames: &[Frame], max_frames: usize, threshold: f32) -> Result<V
     Ok(keep)
 }
 
+/// Select frames at approximately `fps`, capped at `max_frames`.
+pub fn sample_fps(timestamps: &[u64], fps: f32, max_frames: usize) -> Vec<usize> {
+    if timestamps.is_empty() || max_frames == 0 || fps <= 0.0 || !fps.is_finite() {
+        return Vec::new();
+    }
+    let step = 1000.0 / f64::from(fps);
+    let mut out = vec![0usize];
+    let mut next = timestamps[0] as f64 + step;
+    for (i, ts) in timestamps.iter().enumerate().skip(1) {
+        if out.len() >= max_frames {
+            break;
+        }
+        if *ts as f64 + 1e-6 >= next {
+            out.push(i);
+            while next <= *ts as f64 + 1e-6 {
+                next += step;
+            }
+        }
+    }
+    out
+}
+
+/// A run of consecutive frames with their timestamp range.
+pub struct FrameGroup {
+    pub first: usize,
+    pub last: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Group consecutive timeline frames whose gap is at most `max_gap_ms`.
+pub fn group_frames(timestamps: &[u64], max_gap_ms: u64) -> Vec<FrameGroup> {
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    for i in 1..timestamps.len() {
+        if timestamps[i].saturating_sub(timestamps[i - 1]) > max_gap_ms {
+            groups.push(FrameGroup {
+                first: start,
+                last: i - 1,
+                start_ms: timestamps[start],
+                end_ms: timestamps[i - 1],
+            });
+            start = i;
+        }
+    }
+    if let Some(&last) = timestamps.last() {
+        groups.push(FrameGroup {
+            first: start,
+            last: timestamps.len() - 1,
+            start_ms: timestamps[start],
+            end_ms: last,
+        });
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +265,20 @@ mod tests {
         assert!(picked.len() <= 3);
         assert!(picked.contains(&2));
         assert_eq!(scene_difference(&frames[1], &frames[2]), 200.0 / 255.0);
+    }
+
+    #[test]
+    fn fps_sampling_caps_frames_and_groups_record_ranges() {
+        let ts = [0, 100, 200, 300, 400, 900, 1000];
+        assert_eq!(sample_fps(&ts, 5.0, 4), vec![0, 2, 4, 5]);
+        assert!(sample_fps(&ts, 0.0, 3).is_empty());
+        let groups = group_frames(&ts, 150);
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[0].first, groups[0].last), (0, 4));
+        assert_eq!((groups[0].start_ms, groups[0].end_ms), (0, 400));
+        assert_eq!(
+            (groups[1].first, groups[1].start_ms, groups[1].end_ms),
+            (5, 900, 1000)
+        );
     }
 }

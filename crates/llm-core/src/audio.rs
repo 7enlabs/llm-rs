@@ -11,6 +11,11 @@ pub const HOP: usize = 160;
 pub const MEL_BINS: usize = 40;
 const FFT: usize = 512;
 const SILENCE: f32 = 1e-10;
+/// Token ids per frame: 8 mel bands, each quantized to 16 levels.
+pub const TOKENS_PER_FRAME: usize = 8;
+pub const TOKEN_VOCAB: u16 = (TOKENS_PER_FRAME * 16) as u16;
+const MEL_MIN: f32 = -20.0;
+const MEL_MAX: f32 = 10.0;
 
 /// One 40-value log-mel vector per 10 ms of 16 kHz mono audio.
 /// A partial final window is zero-padded so a 1 second clip has 100 frames.
@@ -52,6 +57,30 @@ pub fn frame_count(samples: usize) -> usize {
     } else {
         samples.div_ceil(HOP)
     }
+}
+
+/// Deterministic token ids for an encoder or projector.
+///
+/// Each 40-bin mel frame is split into 8 groups of 5 bins; the group mean is
+/// clamped to `[-20, 10]` and quantized into 16 levels. The id is
+/// `band * 16 + level`, so every frame yields exactly 8 ids in `0..TOKEN_VOCAB`.
+pub fn token_ids(frames: &[Vec<f32>]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(frames.len() * TOKENS_PER_FRAME);
+    let bins_per_token = MEL_BINS / TOKENS_PER_FRAME;
+    for frame in frames {
+        for band in 0..TOKENS_PER_FRAME {
+            let start = band * bins_per_token;
+            let mut sum = 0.0f32;
+            for offset in 0..bins_per_token {
+                sum += frame.get(start + offset).copied().unwrap_or(MEL_MIN);
+            }
+            let mean = sum / bins_per_token as f32;
+            let norm = ((mean - MEL_MIN) / (MEL_MAX - MEL_MIN)).clamp(0.0, 1.0);
+            let level = (norm * 15.0).round() as u16;
+            out.push((band as u16) * 16 + level);
+        }
+    }
+    out
 }
 
 fn hz_to_mel(hz: f32) -> f32 {
@@ -169,5 +198,22 @@ mod tests {
             .map(|i| ((i % 97) as f32 / 97.0) - 0.5)
             .collect();
         assert_eq!(log_mel(&samples), log_mel(&samples));
+    }
+
+    #[test]
+    fn token_ids_are_dense_bounded_and_repeatable() {
+        let samples: Vec<f32> = (0..SAMPLE_RATE)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / SAMPLE_RATE as f32).sin())
+            .collect();
+        let frames = log_mel(&samples);
+        let ids = token_ids(&frames);
+        assert_eq!(ids.len(), frames.len() * TOKENS_PER_FRAME);
+        assert!(ids.iter().all(|id| *id < TOKEN_VOCAB));
+        assert_eq!(ids, token_ids(&frames));
+        assert!(
+            ids.iter().any(|id| *id >= 16),
+            "tone should lift a non-first band"
+        );
+        assert!(token_ids(&[]).is_empty());
     }
 }
