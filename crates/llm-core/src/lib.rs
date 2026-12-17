@@ -10,6 +10,7 @@
 //! - [`gemv`]: int8 matrix-vector product, AVX2 with a scalar fallback
 
 pub mod agent;
+pub mod agent_grpo;
 pub mod agent_rl;
 pub mod audio;
 pub mod bpe;
