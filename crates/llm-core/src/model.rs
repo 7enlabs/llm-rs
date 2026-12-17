@@ -3410,7 +3410,7 @@ impl Model {
                 let kvh = hh / group;
                 let qh = &q[hh * c.head_dim..(hh + 1) * c.head_dim];
                 let hd = c.head_dim;
-                kv.scores(li, kvh, hd, Span::upto(pos), qh, &mut scores[..pos + 1]);
+                kv.scores(li, (kvh, hd), Span::upto(pos), qh, &mut scores[..pos + 1]);
                 for sc in scores[..pos + 1].iter_mut() {
                     *sc *= inv;
                 }

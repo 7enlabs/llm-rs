@@ -252,7 +252,7 @@ impl Default for BlockTable {
 pub trait KvBackend {
     fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String>;
     fn set_len(&mut self, len: usize);
-    fn scores(&self, layer: usize, kvh: usize, hd: usize, span: Span, q: &[f32], out: &mut [f32]);
+    fn scores(&self, layer: usize, head: (usize, usize), span: Span, q: &[f32], out: &mut [f32]);
     #[allow(clippy::too_many_arguments)]
     fn accumulate(
         &self,
@@ -276,8 +276,8 @@ impl KvBackend for Kv {
         Kv::set_len(self, len);
     }
 
-    fn scores(&self, layer: usize, kvh: usize, hd: usize, span: Span, q: &[f32], out: &mut [f32]) {
-        Kv::scores(self, layer, kvh, hd, span, q, out);
+    fn scores(&self, layer: usize, head: (usize, usize), span: Span, q: &[f32], out: &mut [f32]) {
+        Kv::scores(self, layer, head.0, head.1, span, q, out);
     }
 
     fn accumulate(
@@ -313,8 +313,8 @@ impl KvBackend for PooledKv<'_> {
 
     fn set_len(&mut self, _len: usize) {}
 
-    fn scores(&self, layer: usize, kvh: usize, hd: usize, span: Span, q: &[f32], out: &mut [f32]) {
-        self.pool.scores(self.table, layer, (kvh, hd), span, q, out);
+    fn scores(&self, layer: usize, head: (usize, usize), span: Span, q: &[f32], out: &mut [f32]) {
+        self.pool.scores(self.table, layer, head, span, q, out);
     }
 
     fn accumulate(
