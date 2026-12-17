@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer WQ { uint w[]; };
+layout(std430, binding = 1) readonly buffer WS { float scales[]; };
+layout(std430, binding = 2) readonly buffer AQ { uint a[]; };
+layout(std430, binding = 3) readonly buffer AD { float ad[]; };
+layout(std430, binding = 4) buffer OUT { float outv[]; };
+layout(push_constant) uniform P { uint nrows; uint ncols; uint bpr; uint pad; } pc;
+shared float sh[32];
+
+int s8(uint b) { int x = int(b); return (x << 24) >> 24; }
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.nrows) return;
+    uint lane = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint b = lane; b < pc.bpr; b += 32u) {
+        uint wi = (r * pc.ncols + b * 32u) >> 2u;
+        uint ai = (b * 32u) >> 2u;
+        int dot = 0;
+        for (uint k = 0u; k < 8u; k++) {
+            uint wv = w[wi + k];
+            uint av = a[ai + k];
+            dot += s8(wv & 255u) * s8(av & 255u)
+                 + s8((wv >> 8u) & 255u) * s8((av >> 8u) & 255u)
+                 + s8((wv >> 16u) & 255u) * s8((av >> 16u) & 255u)
+                 + s8(wv >> 24u) * s8(av >> 24u);
+        }
+        acc += scales[r * pc.bpr + b] * ad[b] * float(dot);
+    }
+    sh[lane] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) sh[lane] += sh[lane + s];
+        barrier();
+    }
+    if (lane == 0u) outv[r] = sh[0];
+}

@@ -70,6 +70,15 @@ pub mod tokenizer;
 pub mod tokenizer_vn;
 pub mod train;
 pub mod video;
+#[cfg(unix)]
+pub mod vulkan;
+
+#[cfg(not(unix))]
+pub mod vulkan {
+    pub fn try_gemv(_m: &crate::model::Mat, _act: &crate::quant::ActQ8) -> Option<Vec<f32>> {
+        None
+    }
+}
 pub mod wav;
 
 pub use gguf::Gguf;

@@ -1,0 +1,61 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer WQ { uint w[]; };
+layout(std430, binding = 1) readonly buffer WS { float scales[]; };
+layout(std430, binding = 2) readonly buffer AQ { uint a[]; };
+layout(std430, binding = 3) readonly buffer AD { float ad[]; };
+layout(std430, binding = 4) buffer OUT { float outv[]; };
+layout(push_constant) uniform P { uint ngroups; uint ncols; uint bpr; uint pad; } pc;
+shared float sh[128];
+
+int s8(uint b) { int x = int(b); return (x << 24) >> 24; }
+int dot4(uint wv, uint av) {
+    return s8(wv & 255u) * s8(av & 255u)
+         + s8((wv >> 8u) & 255u) * s8((av >> 8u) & 255u)
+         + s8((wv >> 16u) & 255u) * s8((av >> 16u) & 255u)
+         + s8(wv >> 24u) * s8(av >> 24u);
+}
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    if (g >= pc.ngroups) return;
+    uint lane = gl_LocalInvocationID.x;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint b = lane; b < pc.bpr; b += 32u) {
+        uint wi = (g * pc.bpr + b) * 32u;
+        uint ai = b * 8u;
+        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        for (uint k = 0u; k < 8u; k++) {
+            uint av = a[ai + k];
+            d0 += dot4(w[wi + k], av);
+            d1 += dot4(w[wi + 8u + k], av);
+            d2 += dot4(w[wi + 16u + k], av);
+            d3 += dot4(w[wi + 24u + k], av);
+        }
+        uint si = (g * pc.bpr + b) * 4u;
+        float adb = ad[b];
+        a0 += scales[si] * adb * float(d0);
+        a1 += scales[si + 1u] * adb * float(d1);
+        a2 += scales[si + 2u] * adb * float(d2);
+        a3 += scales[si + 3u] * adb * float(d3);
+    }
+    sh[lane * 4u] = a0;
+    sh[lane * 4u + 1u] = a1;
+    sh[lane * 4u + 2u] = a2;
+    sh[lane * 4u + 3u] = a3;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            for (uint l = 0u; l < 4u; l++) {
+                sh[lane * 4u + l] += sh[(lane + s) * 4u + l];
+            }
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        outv[g * 4u] = sh[0];
+        outv[g * 4u + 1u] = sh[1];
+        outv[g * 4u + 2u] = sh[2];
+        outv[g * 4u + 3u] = sh[3];
+    }
+}

@@ -520,6 +520,11 @@ impl Mat {
     }
 
     pub fn gemv(&self, act: &ActQ8) -> Vec<f32> {
+        if crate::config::get().vulkan {
+            if let Some(out) = crate::vulkan::try_gemv(self, act) {
+                return out;
+            }
+        }
         match self {
             Mat::Q8(p) => gemv_fast(p, act),
             Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
