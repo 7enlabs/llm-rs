@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(ep.steps.len(), 2);
         assert_eq!(ep.reward, 1.0);
         assert!(ep.steps[1].done);
-        let bytes = encode_episodes(&[ep.clone()]);
+        let bytes = encode_episodes(std::slice::from_ref(&ep));
         assert_eq!(decode_episodes(&bytes).unwrap(), vec![ep]);
         assert!(decode_episodes(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode_episodes(b"garbage").is_err());
