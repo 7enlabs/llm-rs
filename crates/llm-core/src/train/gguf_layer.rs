@@ -254,8 +254,8 @@ impl GgufLayer {
         let (o, _c) = self.mla.forward(&hn1, 0);
         // One key, one value: the softmax over a single element is 1.
         let mut att = Vec::new();
-        for h in 0..self.mla.n_head {
-            att.extend_from_slice(&o.vals[h]);
+        for row in o.vals.iter().take(self.mla.n_head) {
+            att.extend_from_slice(row);
         }
         let w = self.mla.n_head * self.mla.value_len;
         let mut x1 = vec![0f32; self.d];

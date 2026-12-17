@@ -191,8 +191,12 @@ pub fn write_gguf_gqa(dir: &Path, n_layer: usize, seed: u32, n_head_kv: usize) -
 
 /// The `llm-gen` executable this test belongs to.
 fn gen_bin() -> PathBuf {
-    // cargo sets this for integration tests to the directory holding the test binary's siblings, which includes
-    // the package's own binaries
+    // Cargo exports the built binary path for integration tests on newer
+    // toolchains; prefer it over walking the test executable's directory.
+    if let Some(p) = option_env!("CARGO_BIN_EXE_llm-gen") {
+        return PathBuf::from(p);
+    }
+    // Fallback for older layouts: the test binary's siblings hold package bins.
     let mut p = std::env::current_exe().expect("test exe");
     p.pop();
     if p.ends_with("deps") {

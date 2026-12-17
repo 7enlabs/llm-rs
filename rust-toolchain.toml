@@ -2,5 +2,5 @@
 # lints on different compiler versions. A floating stable makes CI disagree with the baseline for
 # reasons that have nothing to do with the change under review.
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
