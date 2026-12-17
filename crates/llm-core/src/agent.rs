@@ -7,6 +7,7 @@
 use crate::quality;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -65,6 +66,7 @@ impl Verifier for ContainsVerifier {
 pub struct CommandVerifier {
     pub program: String,
     pub args: Vec<String>,
+    pub timeout: Duration,
 }
 
 impl CommandVerifier {
@@ -72,6 +74,7 @@ impl CommandVerifier {
         Self {
             program: program.to_string(),
             args: args.iter().map(|s| s.to_string()).collect(),
+            timeout: Duration::from_secs(30),
         }
     }
 }
@@ -89,11 +92,31 @@ impl Verifier for CommandVerifier {
             Err(_) => return Verdict::Fail,
         };
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(answer.as_bytes());
+            if stdin.write_all(answer.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Verdict::Fail;
+            }
         }
-        match child.wait() {
-            Ok(status) if status.success() => Verdict::Pass,
-            _ => Verdict::Fail,
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        Verdict::Pass
+                    } else {
+                        Verdict::Fail
+                    };
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Verdict::Fail;
+                }
+            }
         }
     }
 }
@@ -212,5 +235,8 @@ mod tests {
         assert_eq!(pass.verify("FAIL"), Verdict::Fail);
         let missing = CommandVerifier::new("definitely-not-a-command-xyz", &[]);
         assert_eq!(missing.verify("x"), Verdict::Fail);
+        let mut slow = CommandVerifier::new("sh", &["-c", "sleep 5"]);
+        slow.timeout = Duration::from_millis(20);
+        assert_eq!(slow.verify("x"), Verdict::Fail);
     }
 }
