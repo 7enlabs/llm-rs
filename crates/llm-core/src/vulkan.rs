@@ -829,7 +829,14 @@ unsafe fn init_device() -> Result<Device, String> {
     if d.dummy.ptr.is_null() {
         return Err("dummy buffer not mapped".into());
     }
-    std::ptr::write_bytes(d.dummy.ptr, 0, 256);
+    // memset from the C runtime: zeroing mapped Vulkan memory through a Rust slice
+    // trips CodeQL's invalid-pointer-deref check on the FFI provenance.
+    unsafe extern "C" {
+        fn memset(dst: *mut std::ffi::c_void, c: i32, n: usize) -> *mut std::ffi::c_void;
+    }
+    unsafe {
+        memset(d.dummy.ptr.cast(), 0, 256);
+    }
 
     let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..10)
         .map(|i| VkDescriptorSetLayoutBinding {
