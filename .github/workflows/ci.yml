@@ -38,6 +38,12 @@ jobs:
       - name: formatting
         run: cargo fmt --all -- --check
 
+      # clippy is what catches the lints rustc stays quiet about, and it now runs warning-free on
+      # main (PR #388 cleared the six the tree carried). Without -D warnings the job would print
+      # the warning and still pass, which teaches nobody anything.
+      - name: clippy is warning-free
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
       - name: environment is read once, in config.rs
         run: bash scripts/check-hotpath.sh
 
