@@ -475,6 +475,13 @@ impl Mat {
         match self {
             Mat::Q6K(p) => Some(crate::q6k::to_f32(p)),
             Mat::Q6KV2(p) => Some(crate::q6k_v2::to_f32(p)),
+            Mat::Q8x4(p) => {
+                let mut out = Vec::with_capacity(p.rows * p.cols);
+                for r in 0..p.rows {
+                    out.extend_from_slice(&crate::packed4::row_x4(p, r));
+                }
+                Some(out)
+            }
             Mat::F32 { data, .. } => Some(data.clone()),
             _ => None,
         }
