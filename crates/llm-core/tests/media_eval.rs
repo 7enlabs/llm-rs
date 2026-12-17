@@ -22,7 +22,9 @@ fn clip(len: usize, target: usize) -> Vec<Frame> {
 
 #[test]
 fn held_out_video_cases_keep_the_target_frame() {
-    let degraded = std::env::var_os("MEDIA_EVAL_DEGRADED").is_some();
+    let degraded = std::env::temp_dir()
+        .join("llm-rs-media-eval-degraded")
+        .exists();
     let total = 8usize;
     let mut passed = 0usize;
     for case in 0..total {

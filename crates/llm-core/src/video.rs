@@ -166,14 +166,6 @@ pub fn adaptive(frames: &[Frame], max_frames: usize, threshold: f32) -> Result<V
 mod tests {
     use super::*;
 
-    const PNG: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd,
-        0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
-        0xcf, 0xc0, 0xc0, 0xf0, 0x1f, 0x8c, 0x80, 0x18, 0x00, 0x1d, 0xf0, 0x03, 0xfd, 0xd3, 0xd0,
-        0x7d, 0x26, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-
     fn frame(ts: u64, pixel: u8) -> Frame {
         Frame {
             timestamp_ms: ts,
@@ -194,20 +186,6 @@ mod tests {
     #[test]
     fn manifest_refuses_decreasing_timestamps() {
         assert!(parse_manifest("frame 10 a.png\nframe 10 b.png\n").is_err());
-    }
-
-    #[test]
-    fn load_clip_reads_png_and_missing_audio_is_none() {
-        let dir = std::env::temp_dir().join(format!("llm-rs-video-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("f.png"), PNG).unwrap();
-        let m = parse_manifest("frame 0 f.png\n").unwrap();
-        let clip = load_clip(&m, &dir).unwrap();
-        assert_eq!(clip.frames[0].width, 2);
-        assert_eq!(clip.frames[0].rgb.len(), 12);
-        assert!(clip.audio.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

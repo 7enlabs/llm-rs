@@ -15,9 +15,13 @@ if ! cargo test --release -p llm-core --test media_eval -- --nocapture 2>&1 | te
 fi
 
 echo "== degraded policy"
-if MEDIA_EVAL_DEGRADED=1 cargo test --release -p llm-core --test media_eval -- --nocapture >"$log" 2>&1; then
+flag="${TMPDIR:-/tmp}/llm-rs-media-eval-degraded"
+trap 'rm -f "$log" "$flag"' EXIT
+: > "$flag"
+if cargo test --release -p llm-core --test media_eval -- --nocapture >"$log" 2>&1; then
     echo "eval_media: degraded policy also passed; the eval is too soft" >&2
     exit 1
 fi
+rm -f "$flag"
 grep -E "^(PASS|FAIL) video-case-" "$log" | tail -3
 echo "eval_media: good passes, degraded fails"
