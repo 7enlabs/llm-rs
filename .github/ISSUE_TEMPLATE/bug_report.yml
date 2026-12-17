@@ -36,4 +36,4 @@ body:
     attributes:
       label: Before filing
       options:
-        - label: I ran `scripts/check.sh` and it passes, or I pasted what it says
+        - label: I ran `scripts/check-all.sh` and it passes, or I pasted what it says
