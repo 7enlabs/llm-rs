@@ -475,6 +475,13 @@ impl Mat {
         match self {
             Mat::Q6K(p) => Some(crate::q6k::to_f32(p)),
             Mat::Q6KV2(p) => Some(crate::q6k_v2::to_f32(p)),
+            Mat::Q8x4(p) => {
+                let mut out = Vec::with_capacity(p.rows * p.cols);
+                for r in 0..p.rows {
+                    out.extend_from_slice(&crate::packed4::row_x4(p, r));
+                }
+                Some(out)
+            }
             Mat::F32 { data, .. } => Some(data.clone()),
             _ => None,
         }
@@ -4450,7 +4457,7 @@ impl Model {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// A two-layer Llama small enough to run in a test, built by hand so the slice tests do not need a file.
     fn tiny_llama() -> Model {
         tiny_llama_sized(8, 2, 4, 8)
@@ -4458,7 +4465,7 @@ mod tests {
 
     /// The same hand-built model at a width the batch kernels accept: they quantize activations in super blocks
     /// of 256, so an 8-wide model can only exercise the one-position path.
-    pub(super) fn tiny_llama_sized(
+    pub(crate) fn tiny_llama_sized(
         n_embd: usize,
         n_head: usize,
         head_dim: usize,

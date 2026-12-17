@@ -55,6 +55,7 @@ pub mod quant;
 mod quant_q4k;
 pub mod safetensors;
 pub mod safetensors_shards;
+pub mod scheduler;
 pub mod shard;
 pub mod spec_policy;
 pub mod spectrum;
