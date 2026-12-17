@@ -371,6 +371,52 @@ mod tests {
         }
     }
 
+    /// A Q8_0 model now expands for the int8 prefill path instead of falling back to float;
+    /// the expansion has to dequantise every row the way the Q8x4 gemv does, or the batched
+    /// pass only looks like it runs.
+    #[test]
+    fn q8x4_to_f32_dequantises_every_row() {
+        let (rows, cols) = (32usize, 512usize);
+        let q: Vec<i8> = (0..rows * cols)
+            .map(|i| (((i * 37) % 200) as i32 - 100) as i8)
+            .collect();
+        let bpr = cols / 32;
+        let scales: Vec<f32> = (0..rows * bpr)
+            .map(|i| 0.0004 + (i % 13) as f32 * 0.0002)
+            .collect();
+        let p = crate::packed4::PackedQ8x4 {
+            q,
+            scales,
+            rows,
+            cols,
+        };
+        let f = crate::model::Mat::Q8x4(p.clone())
+            .to_f32()
+            .expect("Q8x4 must expand");
+        assert_eq!(f.len(), rows * cols);
+        for r in 0..rows {
+            assert_eq!(
+                &f[r * cols..(r + 1) * cols],
+                &crate::packed4::row_x4(&p, r)[..]
+            );
+        }
+        let a: Vec<f32> = (0..cols)
+            .map(|i| (((i * 13) % 97) as f32 - 48.0) / 31.0)
+            .collect();
+        let got = crate::packed4::gemv_x4(&p, &crate::quant::quantize(&a));
+        for r in 0..rows {
+            let row = &f[r * cols..(r + 1) * cols];
+            let want: f32 = row.iter().zip(a.iter()).map(|(w, x)| w * x).sum();
+            let l1: f32 = row.iter().zip(a.iter()).map(|(w, x)| (w * x).abs()).sum();
+            assert!(
+                (got[r] - want).abs() < 1e-2 * l1,
+                "row {r}: gemv {}, dot {want}, band {}",
+                got[r],
+                1e-2 * l1
+            );
+        }
+    }
+
     /// The tile must agree with the four wide kernel on the same quantised inputs. Not bit for bit,
     /// because the scale lands once per 32 values here and once per 256 there.
     /// The row loop used to be `while j0 + COLS <= rep.rows` with no word about the remainder:

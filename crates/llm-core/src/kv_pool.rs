@@ -6,7 +6,7 @@
 //! The f16 layout is byte-for-byte the flat [`crate::model::KvCache`] layout, only split into
 //! blocks, so equality can be tested before the scheduler uses it.
 
-use crate::model::{store_f16, Span};
+use crate::model::{store_f16, Kv, Span};
 
 /// Tokens per block. Attention reads eight rows at a time, a block of 16 is two full groups.
 pub const BLOCK_TOKENS: usize = 16;
@@ -244,6 +244,91 @@ impl BlockTable {
 impl Default for BlockTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Cache access the decoder needs, so one forward body can run against the flat
+/// cache or the pooled block cache.
+pub trait KvBackend {
+    fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String>;
+    fn set_len(&mut self, len: usize);
+    fn scores(&self, layer: usize, head: (usize, usize), span: Span, q: &[f32], out: &mut [f32]);
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate(
+        &self,
+        layer: usize,
+        kvh: usize,
+        hd: usize,
+        from: usize,
+        pos: usize,
+        w: &[f32],
+        out: &mut [f32],
+    );
+}
+
+impl KvBackend for Kv {
+    fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String> {
+        Kv::store(self, layer, pos, k, v);
+        Ok(())
+    }
+
+    fn set_len(&mut self, len: usize) {
+        Kv::set_len(self, len);
+    }
+
+    fn scores(&self, layer: usize, head: (usize, usize), span: Span, q: &[f32], out: &mut [f32]) {
+        Kv::scores(self, layer, head.0, head.1, span, q, out);
+    }
+
+    fn accumulate(
+        &self,
+        layer: usize,
+        kvh: usize,
+        hd: usize,
+        from: usize,
+        pos: usize,
+        w: &[f32],
+        out: &mut [f32],
+    ) {
+        Kv::accumulate(self, layer, kvh, hd, from, pos, w, out);
+    }
+}
+
+/// A `KvPool` plus one sequence's block table, seen as a `KvBackend`.
+pub struct PooledKv<'a> {
+    pool: &'a mut KvPool,
+    table: &'a mut BlockTable,
+}
+
+impl<'a> PooledKv<'a> {
+    pub fn new(pool: &'a mut KvPool, table: &'a mut BlockTable) -> Self {
+        Self { pool, table }
+    }
+}
+
+impl KvBackend for PooledKv<'_> {
+    fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String> {
+        self.table.store(self.pool, layer, pos, k, v)
+    }
+
+    fn set_len(&mut self, _len: usize) {}
+
+    fn scores(&self, layer: usize, head: (usize, usize), span: Span, q: &[f32], out: &mut [f32]) {
+        self.pool.scores(self.table, layer, head, span, q, out);
+    }
+
+    fn accumulate(
+        &self,
+        layer: usize,
+        kvh: usize,
+        hd: usize,
+        from: usize,
+        pos: usize,
+        w: &[f32],
+        out: &mut [f32],
+    ) {
+        self.pool
+            .accumulate(self.table, layer, (kvh, hd), Span { from, to: pos }, w, out);
     }
 }
 
