@@ -3309,13 +3309,43 @@ impl Model {
         self.forward_layers_embedding(x, pos, self.layers.len(), kv)
     }
 
+    /// Full forward pass writing KV through the pooled block cache.
+    ///
+    /// Supports the llama-style dense decoder all layers; the gemma, phi2 and
+    /// ds2 bodies have their own caches and return an error here.
+    pub fn forward_blocks(
+        &self,
+        token: u32,
+        pos: usize,
+        pool: &mut crate::kv_pool::KvPool,
+        table: &mut crate::kv_pool::BlockTable,
+    ) -> Result<Vec<f32>, String> {
+        if self.gemma.is_some() || self.phi2.is_some() || self.ds2.is_some() {
+            return Err("forward_blocks supports llama-style decoders only".to_string());
+        }
+        let x = self.tok_embd.row(token as usize);
+        let mut view = crate::kv_pool::PooledKv::new(pool, table);
+        self.forward_layers_with(x, pos, self.layers.len(), &mut view)
+    }
+
     pub fn forward_layers_embedding(
         &self,
-        mut x: Vec<f32>,
+        x: Vec<f32>,
         pos: usize,
         n_layer: usize,
         kv: &mut Kv,
     ) -> Vec<f32> {
+        self.forward_layers_with(x, pos, n_layer, kv)
+            .unwrap_or_else(|e| panic!("flat KV cache store failed: {e}"))
+    }
+
+    fn forward_layers_with<K: crate::kv_pool::KvBackend>(
+        &self,
+        mut x: Vec<f32>,
+        pos: usize,
+        n_layer: usize,
+        kv: &mut K,
+    ) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         let n = n_layer.min(self.layers.len());
         let q_dim = c.n_head * c.head_dim;
@@ -3365,7 +3395,7 @@ impl Model {
                 rope_with_style(head, &rope_table, c.rope_interleaved);
             }
 
-            kv.store(li, pos, &k, &v);
+            kv.store(li, pos, &k, &v)?;
             // Only the last layer this slice runs advances the cache, and only to `pos + 1`, so the target's
             // next pass starts where this one stopped.
             if li + 1 == n {
@@ -3416,7 +3446,7 @@ impl Model {
         }
 
         let xf = rmsnorm(&x, &self.out_norm, c.eps);
-        self.lm().gemv(&quantize(&xf))
+        Ok(self.lm().gemv(&quantize(&xf)))
     }
 
     pub fn lm(&self) -> &Mat {
@@ -6616,6 +6646,28 @@ mod mv_t_tests {
             out = m.forward(*t, pos, &mut kv);
         }
         out
+    }
+
+    #[test]
+    fn pooled_blocks_match_flat_forward() {
+        let m = crate::model::tests::tiny_llama_sized(256, 4, 64, 256);
+        let c = &m.cfg;
+        let mut flat = kv_for(&m);
+        let mut pool = crate::kv_pool::KvPool::new(
+            c.n_layer,
+            c.n_head_kv * c.head_dim,
+            c.n_head_kv * c.head_dim,
+            crate::kv_pool::BLOCK_TOKENS,
+            4,
+        );
+        let mut table = crate::kv_pool::BlockTable::new();
+        for (pos, t) in [3u32, 5, 7].into_iter().enumerate() {
+            let a = m.forward(t, pos, &mut flat);
+            let b = m
+                .forward_blocks(t, pos, &mut pool, &mut table)
+                .expect("pooled forward");
+            assert_eq!(a, b, "position {pos}");
+        }
     }
 
     /// The loader has to reach the angles, not just carry a field. Three files whose only differences are the
