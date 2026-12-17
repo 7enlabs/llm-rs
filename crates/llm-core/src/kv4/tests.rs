@@ -333,7 +333,7 @@ fn batched_k8_scores_match_single_row_scores() {
         cache.scores(layer, kvh, hd, from, pos, query, &mut got);
         let kbase = layer * ctx * kv_dim + kvh * hd;
         let sbase = layer * ctx * (kv_dim / Q8_GROUP) + kvh * (hd / Q8_GROUP);
-        for t in from..=pos {
+        for (t, slot) in got.iter().enumerate().take(pos + 1).skip(from) {
             let ko = kbase + t * kv_dim;
             let so = sbase + t * (kv_dim / Q8_GROUP);
             let want = dot_k8_q8(
@@ -342,7 +342,7 @@ fn batched_k8_scores_match_single_row_scores() {
                 &cache.k[ko..ko + hd],
                 &cache.ks[so..so + hd / Q8_GROUP],
             );
-            assert_eq!(got[t], want, "score mismatch at span {from}..={pos}, t {t}");
+            assert_eq!(*slot, want, "score mismatch at span {from}..={pos}, t {t}");
         }
     }
 }

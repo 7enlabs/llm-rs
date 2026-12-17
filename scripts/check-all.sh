@@ -24,6 +24,7 @@ step() {
 }
 
 step "fmt" cargo fmt --all -- --check
+step "clippy" cargo clippy --all-targets --all-features -- -D warnings
 step "build" cargo build --release
 step "test" cargo test --release
 step "eval audio" bash scripts/eval_audio.sh
