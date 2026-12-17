@@ -181,17 +181,19 @@ pub fn train_world_model(
     if data.is_empty() || epochs == 0 || lr <= 0.0 || !lr.is_finite() {
         return Err("need non-empty data, epochs > 0 and finite lr > 0".into());
     }
+    for t in data {
+        if t.state.len() != model.state_dim
+            || t.action.len() != model.action_dim
+            || t.next_state.len() != model.state_dim
+        {
+            return Err("transition dimension does not match world model".into());
+        }
+    }
     let mut steps = 0usize;
     let mut first = 0.0f32;
     let mut last = 0.0f32;
     for _ in 0..epochs {
         for t in data {
-            if t.state.len() != model.state_dim
-                || t.action.len() != model.action_dim
-                || t.next_state.len() != model.state_dim
-            {
-                return Err("transition dimension does not match world model".into());
-            }
             let mut input = Vec::with_capacity(t.state.len() + t.action.len());
             input.extend_from_slice(&t.state);
             input.extend_from_slice(&t.action);
@@ -220,14 +222,16 @@ pub fn train_action_head(
     if data.is_empty() || epochs == 0 || lr <= 0.0 || !lr.is_finite() {
         return Err("need non-empty data, epochs > 0 and finite lr > 0".into());
     }
+    for s in data {
+        if s.hidden.len() != head.in_dim || s.target.len() != head.out_dim {
+            return Err("sample dimension does not match action head".into());
+        }
+    }
     let mut steps = 0usize;
     let mut first = 0.0f32;
     let mut last = 0.0f32;
     for _ in 0..epochs {
         for s in data {
-            if s.hidden.len() != head.in_dim || s.target.len() != head.out_dim {
-                return Err("sample dimension does not match action head".into());
-            }
             let (loss, dw, db) = head.mse_loss_grad(&s.hidden, &s.target);
             head.sgd_step(&dw, &db, lr);
             if steps == 0 {
@@ -326,5 +330,16 @@ mod tests {
         );
         assert!(train_action_head(&mut head, &[], 1, 0.1).is_err());
         assert!(train_world_model(&mut wm, &data, 1, -0.1).is_err());
+        let weights_before = wm.head.weights.clone();
+        let bad = vec![
+            data[0].clone(),
+            Transition {
+                state: vec![1.0, 2.0],
+                action: vec![1.0, 2.0],
+                next_state: vec![1.0, 2.0],
+            },
+        ];
+        assert!(train_world_model(&mut wm, &bad, 2, 0.1).is_err());
+        assert_eq!(wm.head.weights, weights_before);
     }
 }
