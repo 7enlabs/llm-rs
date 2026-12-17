@@ -4,6 +4,7 @@
 //! `LocalSandbox` is a workspace boundary (relative paths only, cwd fixed), not
 //! a security sandbox. Use container/VM isolation for untrusted models.
 
+use crate::json::Json;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -130,6 +131,109 @@ where
         steps,
         reward,
     }
+}
+
+/// Parse JSONL episodes:
+/// `{"task":"...","reward":1.0,"steps":[{"action":"...","observation":"...","reward":0.0,"done":false}]}`.
+/// When `reward` is omitted, the sum of step rewards is used.
+pub fn parse_episodes(text: &str) -> Result<Vec<Episode>, String> {
+    let mut out = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let v = Json::parse(line).map_err(|e| format!("line {}: {e}", lineno + 1))?;
+        if v.as_obj().is_none() {
+            return Err(format!("line {}: expected object", lineno + 1));
+        }
+        let task = v
+            .get("task")
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("line {}: missing task", lineno + 1))?
+            .to_string();
+        let raw_steps = v
+            .get("steps")
+            .and_then(Json::as_arr)
+            .ok_or_else(|| format!("line {}: missing steps", lineno + 1))?;
+        let mut steps = Vec::with_capacity(raw_steps.len());
+        let mut sum = 0.0f64;
+        for (i, s) in raw_steps.iter().enumerate() {
+            if s.as_obj().is_none() {
+                return Err(format!("line {} step {i}: expected object", lineno + 1));
+            }
+            let action = s
+                .get("action")
+                .and_then(Json::as_str)
+                .ok_or_else(|| format!("line {} step {i}: missing action", lineno + 1))?
+                .to_string();
+            let observation = s
+                .get("observation")
+                .and_then(Json::as_str)
+                .ok_or_else(|| format!("line {} step {i}: missing observation", lineno + 1))?
+                .to_string();
+            let reward =
+                s.get("reward").and_then(Json::as_f64).ok_or_else(|| {
+                    format!("line {} step {i}: missing numeric reward", lineno + 1)
+                })? as f32;
+            if !reward.is_finite() {
+                return Err(format!("line {} step {i}: non-finite reward", lineno + 1));
+            }
+            sum += reward as f64;
+            let done = s.get("done").and_then(Json::as_bool).unwrap_or(false);
+            steps.push(Step {
+                action,
+                observation,
+                reward,
+                done,
+            });
+        }
+        let reward = match v.get("reward").and_then(Json::as_f64) {
+            Some(r) => r as f32,
+            None => sum as f32,
+        };
+        if !reward.is_finite() {
+            return Err(format!("line {}: non-finite reward", lineno + 1));
+        }
+        out.push(Episode {
+            task,
+            steps,
+            reward,
+        });
+    }
+    Ok(out)
+}
+
+/// GRPO-style group-relative advantages over contiguous reward groups.
+pub fn group_advantages(episodes: &[Episode], group_size: usize) -> Result<Vec<f32>, String> {
+    if group_size == 0 {
+        return Err("group_size must be > 0".into());
+    }
+    if !episodes.len().is_multiple_of(group_size) {
+        return Err(format!(
+            "episode count {} is not divisible by group_size {group_size}",
+            episodes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(episodes.len());
+    for group in episodes.chunks(group_size) {
+        let mean = group.iter().map(|e| e.reward as f64).sum::<f64>() / group.len() as f64;
+        let var = group
+            .iter()
+            .map(|e| (e.reward as f64 - mean).powi(2))
+            .sum::<f64>()
+            / group.len() as f64;
+        let std = var.sqrt();
+        for e in group {
+            let a = if std > 1e-8 {
+                ((e.reward as f64 - mean) / std) as f32
+            } else {
+                0.0
+            };
+            out.push(a);
+        }
+    }
+    Ok(out)
 }
 
 pub const MAGIC: &[u8; 10] = b"LLMAGENT1\n";
@@ -291,6 +395,23 @@ mod tests {
         huge.extend_from_slice(&u32::MAX.to_le_bytes());
         huge.extend_from_slice(&0u64.to_le_bytes());
         assert!(decode_episodes(&huge).is_err());
+    }
+
+    #[test]
+    fn parses_jsonl_episodes_and_computes_group_advantages() {
+        let eps = parse_episodes(
+            "{\"task\":\"a\",\"steps\":[{\"action\":\"x\",\"observation\":\"y\",\"reward\":1.0,\"done\":true}]}\n{\"task\":\"b\",\"reward\":0.0,\"steps\":[]}\n{\"task\":\"c\",\"reward\":2.0,\"steps\":[]}\n",
+        )
+        .unwrap();
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0].reward, 1.0);
+        assert_eq!(eps[1].reward, 0.0);
+        let adv = group_advantages(&eps[..2], 2).unwrap();
+        assert_eq!(adv.len(), 2);
+        assert!((adv[0] + adv[1]).abs() < 1e-6);
+        assert!(adv[0] > 0.0 && adv[1] < 0.0);
+        assert!(group_advantages(&eps, 2).is_err());
+        assert!(parse_episodes("{\"task\":\"x\",\"steps\":[{\"action\":\"a\"}]}").is_err());
     }
 
     #[test]
