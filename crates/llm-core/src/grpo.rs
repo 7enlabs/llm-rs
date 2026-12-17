@@ -744,7 +744,7 @@ mod cache_temperature_tests {
             }],
         };
         for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
-            let bytes = encode(&[g.clone()], bad);
+            let bytes = encode(std::slice::from_ref(&g), bad);
             let err = decode(&bytes).unwrap_err();
             assert!(err.contains("temperature"), "bad={bad} err={err}");
         }
@@ -766,11 +766,11 @@ mod kl_clamp_tests {
         };
         let rollout = Rollout {
             sampled: vec![2],
-            logprobs: vec![-1.386_294_4],
+            logprobs: vec![-(4.0f32).ln()],
             reward: 1.0,
         };
         let logits = vec![vec![0.0f32; 4]; 2];
-        let reference = [-31.386_294_4f32]; // ref - cur = -30, clamped to -20
+        let reference = [-30.0f32 - (4.0f32).ln()]; // ref - cur = -30, clamped to -20
         let (stats, d) =
             rollout_loss_and_grad(&logits, 1, &rollout, Some(&reference), 0.0, &cfg, 1.0).unwrap();
         assert!(stats.kl > 18.0, "kl {}", stats.kl);

@@ -10,11 +10,13 @@
 use std::io::Write;
 
 /// Whether the caller asked for help. `-h` and `--help` both count, anywhere in the arguments.
+#[allow(dead_code)] // this file is included per binary, and the probe binaries never ask for help
 pub fn asked() -> bool {
     std::env::args().skip(1).any(|a| a == "-h" || a == "--help")
 }
 
 /// Prints the usage line, an optional note and the help flag, then returns to the caller.
+#[allow(dead_code)] // this file is included per binary, and the probe binaries never print usage
 pub fn print(name: &str, usage: &str, note: &str) {
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{name}: {usage}");

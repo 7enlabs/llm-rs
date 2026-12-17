@@ -800,14 +800,14 @@ mod mla_layer_tests {
                 build_shared,
             );
         }
-        for k in 0..sh.down.len() {
+        for (k, grad) in sh_grads.2.iter().enumerate() {
             probe_with(
                 &mut pairs,
                 format!("sh_down[{k}]"),
                 &|m: &mut MlaLayer, s: f32| {
                     m.shexp.as_mut().unwrap().down[k] += s;
                 },
-                sh_grads.2[k],
+                *grad,
                 &xs,
                 &ws,
                 build_shared,
