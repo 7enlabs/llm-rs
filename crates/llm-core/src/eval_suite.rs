@@ -138,10 +138,14 @@ pub fn parse_cases(text: &str) -> Result<Vec<Case>, String> {
     Ok(out)
 }
 
-fn bfcl_match(actual: &str, expected: &str) -> Result<bool, String> {
-    let a = tool::parse_tool_call(actual)?;
-    let e = tool::parse_tool_call(expected)?;
-    Ok(a.name == e.name && a.arguments == e.arguments)
+fn bfcl_match(actual: &str, expected: &str) -> bool {
+    match (
+        tool::parse_tool_call(actual),
+        tool::parse_tool_call(expected),
+    ) {
+        (Ok(a), Ok(e)) => a.name == e.name && a.arguments == e.arguments,
+        _ => false,
+    }
 }
 
 pub fn evaluate(
@@ -166,8 +170,11 @@ pub fn evaluate(
         entry.total += 1;
         let answer = c.answer.clone().or_else(|| preds.get(&c.id).cloned());
         let ok = if let Some(cmd) = &c.verifier {
-            if let Some(a) = &answer {
-                sandbox.write("answer.txt", a)?;
+            match &answer {
+                Some(a) => sandbox.write("answer.txt", a)?,
+                None => {
+                    let _ = std::fs::remove_file(sandbox.root.join("answer.txt"));
+                }
             }
             let refs: Vec<&str> = cmd[1..].iter().map(String::as_str).collect();
             sandbox.run(&cmd[0], &refs)?.success
@@ -177,7 +184,7 @@ pub fn evaluate(
                 continue;
             };
             match c.suite {
-                Suite::Bfcl => bfcl_match(&answer, &c.expected)?,
+                Suite::Bfcl => bfcl_match(&answer, &c.expected),
                 Suite::Swe | Suite::Tau2 | Suite::Domain => {
                     quality::passes(&answer, &[c.expected.as_str()])
                 }
@@ -210,6 +217,12 @@ mod tests {
         assert_eq!(r.total, 3);
         assert_eq!(r.splits["bfcl"].passed, 1);
         assert_eq!(r.splits["tau2"].passed, 0);
+        let bad = parse_cases(
+            "{\"id\":\"b\",\"suite\":\"bfcl\",\"expected\":\"{\\\"name\\\":\\\"read\\\",\\\"arguments\\\":{}}\",\"answer\":\"not json\"}",
+        )
+        .unwrap();
+        let r = evaluate(&bad, &BTreeMap::new(), &sb).unwrap();
+        assert_eq!((r.passed, r.total), (0, 1));
         assert!(parse_cases(r#"{"id":"x","suite":"nope","expected":"a"}"#).is_err());
         assert!(parse_cases(
             r#"{"id":"x","suite":"swe","expected":"a"}
