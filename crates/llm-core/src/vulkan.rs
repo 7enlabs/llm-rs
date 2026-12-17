@@ -149,6 +149,9 @@ impl Device {
             if rc != VK_SUCCESS {
                 return Err(format!("vkMapMemory {rc}"));
             }
+            if ptr.is_null() {
+                return Err("vkMapMemory returned null".into());
+            }
         }
         Ok(RawBuf {
             buffer: buf,
@@ -823,6 +826,9 @@ unsafe fn init_device() -> Result<Device, String> {
     }
     d.fence = fence;
     d.dummy = d.new_buffer(256, BUFFER_USAGE_STORAGE_BUFFER, false)?;
+    if d.dummy.ptr.is_null() {
+        return Err("dummy buffer not mapped".into());
+    }
     std::ptr::write_bytes(d.dummy.ptr, 0, 256);
 
     let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..10)
