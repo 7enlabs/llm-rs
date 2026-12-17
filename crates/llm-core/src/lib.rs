@@ -13,6 +13,7 @@ pub mod audio;
 pub mod bpe;
 pub mod config;
 pub mod dequant;
+pub mod dpo;
 pub mod drafter;
 pub mod ds2;
 pub mod embedding;
