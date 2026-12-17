@@ -57,6 +57,9 @@ pub fn parse_groups(text: &str) -> Result<Vec<Group>, String> {
             return Err(format!("line {}: expected object", lineno + 1));
         }
         let prompt = ints(&v, "prompt").map_err(|e| format!("line {}: {e}", lineno + 1))?;
+        if prompt.is_empty() {
+            return Err(format!("line {}: empty prompt", lineno + 1));
+        }
         let raw = v
             .get("rollouts")
             .and_then(Json::as_arr)
@@ -145,6 +148,10 @@ mod tests {
         )
         .is_err());
         assert!(parse_groups("{\"prompt\":[1],\"rollouts\":[]}").is_err());
+        assert!(parse_groups(
+            "{\"prompt\":[],\"rollouts\":[{\"tokens\":[1],\"logprobs\":[-0.1],\"reward\":0}]}"
+        )
+        .is_err());
         assert!(to_grpo_cache(JSONL, 0.0).is_err());
     }
 }
