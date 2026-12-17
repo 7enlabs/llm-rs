@@ -3325,6 +3325,164 @@ impl Model {
     ///
     /// Supports the llama-style dense decoder all layers; the gemma, phi2 and
     /// ds2 bodies have their own caches and return an error here.
+    /// Run one token for each sequence in `jobs` through the same layer loop, batching the
+    /// matmuls when `mat_pool` has workers. Each token keeps its own KV table and position, and
+    /// the arithmetic per token is unchanged, so outputs match [`Self::forward_blocks`] exactly.
+    pub fn forward_blocks_batch(
+        &self,
+        jobs: &[(u32, usize)],
+        kv_pool: &mut crate::kv_pool::KvPool,
+        tables: &mut [&mut crate::kv_pool::BlockTable],
+        mat_pool: Option<&Pool>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if self.gemma.is_some() || self.phi2.is_some() || self.ds2.is_some() {
+            return Err("forward_blocks supports llama-style decoders only".to_string());
+        }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        assert_eq!(jobs.len(), tables.len(), "one table per job");
+        let c = &self.cfg;
+        let n_layer = self.layers.len();
+        let q_dim = c.n_head * c.head_dim;
+        let inv = 1.0 / (c.head_dim as f32).sqrt();
+        let group = c.n_head / c.n_head_kv;
+        let rs = self.resid_scale;
+        let ropes: Vec<Vec<(f32, f32)>> = jobs
+            .iter()
+            .map(|&(_, pos)| self.rope_table(pos as f32, c.head_dim, c.rope_base))
+            .collect();
+        let mut xs: Vec<Vec<f32>> = jobs
+            .iter()
+            .map(|&(tok, _)| self.tok_embd.row(tok as usize))
+            .collect();
+        let mut head_buf = vec![0f32; c.head_dim];
+
+        for (li, layer) in self.layers.iter().enumerate().take(n_layer) {
+            let hs: Vec<Vec<f32>> = xs
+                .iter()
+                .map(|x| rmsnorm(x, &layer.attn_norm, c.eps))
+                .collect();
+            let acts: Vec<ActQ8> = hs.iter().map(|h| quantize(h)).collect();
+            let mut qkv = self.mm_batch_shared(&[&layer.wq, &layer.wk, &layer.wv], &acts, mat_pool);
+            let mut vs = qkv.pop().expect("v output");
+            let mut ks = qkv.pop().expect("k output");
+            let mut qs = qkv.pop().expect("q output");
+            for i in 0..jobs.len() {
+                if let Some(l) = &self.lora {
+                    l.apply(li, "attn_q", &hs[i], &mut qs[i]);
+                    l.apply(li, "attn_k", &hs[i], &mut ks[i]);
+                    l.apply(li, "attn_v", &hs[i], &mut vs[i]);
+                }
+                add_bias(&mut qs[i], &layer.qbias);
+                add_bias(&mut ks[i], &layer.kbias);
+                add_bias(&mut vs[i], &layer.vbias);
+                for hh in 0..c.n_head {
+                    let s = hh * c.head_dim;
+                    let head = &mut qs[i][s..s + c.head_dim];
+                    if let Some(nb) = &layer.q_norm {
+                        rmsnorm_into(head, nb, c.eps, &mut head_buf);
+                        head.copy_from_slice(&head_buf);
+                    }
+                    rope_with_style(head, &ropes[i], c.rope_interleaved);
+                }
+                for hh in 0..c.n_head_kv {
+                    let s = hh * c.head_dim;
+                    let head = &mut ks[i][s..s + c.head_dim];
+                    if let Some(nb) = &layer.k_norm {
+                        rmsnorm_into(head, nb, c.eps, &mut head_buf);
+                        head.copy_from_slice(&head_buf);
+                    }
+                    rope_with_style(head, &ropes[i], c.rope_interleaved);
+                }
+                tables[i].store(kv_pool, li, jobs[i].1, &ks[i], &vs[i])?;
+            }
+
+            let mut attns = Vec::with_capacity(jobs.len());
+            for i in 0..jobs.len() {
+                let pos = jobs[i].1;
+                let mut scores = vec![0f32; pos + 1];
+                let mut attn = vec![0f32; q_dim];
+                for hh in 0..c.n_head {
+                    let kvh = hh / group;
+                    let hd = c.head_dim;
+                    let qh = &qs[i][hh * hd..(hh + 1) * hd];
+                    kv_pool.scores(
+                        tables[i],
+                        li,
+                        (kvh, hd),
+                        Span::upto(pos),
+                        qh,
+                        &mut scores[..pos + 1],
+                    );
+                    for sc in scores[..pos + 1].iter_mut() {
+                        *sc *= inv;
+                    }
+                    softmax_inplace(&mut scores[..pos + 1]);
+                    let out = &mut attn[hh * hd..(hh + 1) * hd];
+                    kv_pool.accumulate(
+                        tables[i],
+                        li,
+                        (kvh, hd),
+                        Span::upto(pos),
+                        &scores[..pos + 1],
+                        out,
+                    );
+                }
+                attns.push(attn);
+            }
+            let attn_acts: Vec<ActQ8> = attns.iter().map(|a| quantize(a)).collect();
+            let mut attn_out = self.mm_batch(&layer.wo, &attn_acts, mat_pool);
+            for i in 0..jobs.len() {
+                if let Some(l) = &self.lora {
+                    l.apply(li, "attn_output", &attns[i], &mut attn_out[i]);
+                }
+                for j in 0..c.n_embd {
+                    xs[i][j] += rs * attn_out[i][j];
+                }
+            }
+
+            let hs2: Vec<Vec<f32>> = xs
+                .iter()
+                .map(|x| rmsnorm(x, &layer.ffn_norm, c.eps))
+                .collect();
+            let acts2: Vec<ActQ8> = hs2.iter().map(|h| quantize(h)).collect();
+            let mut gu = self.mm_batch_shared(&[&layer.gate, &layer.up], &acts2, mat_pool);
+            let mut up = gu.pop().expect("up output");
+            let mut gate = gu.pop().expect("gate output");
+            let mut down_acts = Vec::with_capacity(jobs.len());
+            let mut down_raw = Vec::with_capacity(jobs.len());
+            for i in 0..jobs.len() {
+                if let Some(l) = &self.lora {
+                    l.apply(li, "ffn_gate", &hs2[i], &mut gate[i]);
+                    l.apply(li, "ffn_up", &hs2[i], &mut up[i]);
+                }
+                let act: Vec<f32> = gate[i]
+                    .iter()
+                    .zip(&up[i])
+                    .map(|(g, u)| silu(*g) * u)
+                    .collect();
+                down_acts.push(quantize(&act));
+                down_raw.push(act);
+            }
+            let mut down = self.mm_batch(&layer.down, &down_acts, mat_pool);
+            for i in 0..jobs.len() {
+                if let Some(l) = &self.lora {
+                    l.apply(li, "ffn_down", &down_raw[i], &mut down[i]);
+                }
+                for j in 0..c.n_embd {
+                    xs[i][j] += rs * down[i][j];
+                }
+            }
+        }
+
+        let norms: Vec<ActQ8> = xs
+            .iter()
+            .map(|x| quantize(&rmsnorm(x, &self.out_norm, c.eps)))
+            .collect();
+        Ok(self.mm_batch(self.lm(), &norms, mat_pool))
+    }
+
     pub fn forward_blocks(
         &self,
         token: u32,
