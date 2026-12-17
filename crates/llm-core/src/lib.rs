@@ -66,11 +66,7 @@ pub mod tensor_map;
 pub mod tokenizer;
 pub mod tokenizer_vn;
 pub mod train;
-<<<<<<< HEAD
 pub mod video;
-||||||| a86098a
-=======
 pub mod wav;
->>>>>>> origin/main
 
 pub use gguf::Gguf;
