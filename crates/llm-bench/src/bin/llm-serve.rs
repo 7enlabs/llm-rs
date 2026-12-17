@@ -47,13 +47,36 @@ fn main() {
         eprintln!("usage: llm-serve <model.gguf>");
         std::process::exit(2);
     }
-    let path = args[1].clone();
     // Loopback only, and not a knob: this binary is an engine with an endpoint, not a service
     // with an auth story. Putting it on a public interface is a decision for a proxy, not a
     // default a flag can set by accident.
     let port = llm_core::config::get().port;
+    let (mut engine, listener) = boot(&args[1], port);
 
-    let g = match Gguf::open(&path) {
+    // The engine owns a `RefCell` KV cache, so it cannot move off this thread. Connections are read
+    // on their own threads and handed here as jobs: a client that sends headers and then stops
+    // blocks only its own reader, never the queue.
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => spawn_reader(stream, tx.clone()),
+                Err(e) => eprintln!("accept failed: {e}"),
+            }
+        }
+    });
+    for job in rx {
+        let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
+        engine.metrics.requests += 1;
+        if code != 200 {
+            engine.metrics.errors += 1;
+        }
+        let _ = job.out.send((code, payload));
+    }
+}
+
+fn boot(path: &str, port: u16) -> (Engine, TcpListener) {
+    let g = match Gguf::open(path) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("open failed: {e}");
@@ -70,7 +93,7 @@ fn main() {
     drop(g);
 
     let t0 = Instant::now();
-    let model = match Model::load(&path, llm_core::config::get().force_raw) {
+    let model = match Model::load(path, llm_core::config::get().force_raw) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("load failed: {e}");
@@ -135,34 +158,21 @@ fn main() {
         None => None,
     };
 
-    let mut engine = Engine {
+    let i8 = if llm_core::config::get().i8_prefill {
+        Some(llm_core::model::I8Weights::build(&model))
+    } else {
+        None
+    };
+    let engine = Engine {
         model,
         tok,
         pool,
         ctx,
         cache,
+        i8,
         metrics: Metrics::default(),
     };
-    // The engine owns a `RefCell` KV cache, so it cannot move off this thread. Connections are read
-    // on their own threads and handed here as jobs: a client that sends headers and then stops
-    // blocks only its own reader, never the queue.
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                Ok(stream) => spawn_reader(stream, tx.clone()),
-                Err(e) => eprintln!("accept failed: {e}"),
-            }
-        }
-    });
-    for job in rx {
-        let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
-        engine.metrics.requests += 1;
-        if code != 200 {
-            engine.metrics.errors += 1;
-        }
-        let _ = job.out.send((code, payload));
-    }
+    (engine, listener)
 }
 
 #[derive(Default)]
@@ -249,6 +259,7 @@ struct Engine {
     pool: Option<Pool>,
     ctx: usize,
     cache: Option<PromptCache>,
+    i8: Option<llm_core::model::I8Weights>,
     metrics: Metrics,
 }
 
@@ -377,16 +388,18 @@ fn route(e: &mut Engine, method: &str, route_path: &str, body: &str) -> (u16, St
             ),
         ),
         ("GET", "/metrics") => (200, e.metrics.render(e.ctx)),
+        ("GET", "/v1/models") => (
+            200,
+            r#"{"object":"list","data":[{"id":"local","object":"model","created":0,"owned_by":"7enlabs"}]}"#.to_string(),
+        ),
         ("POST", "/v1/completions") => {
-            match completions(
-                &e.model,
-                &e.tok,
-                &e.pool,
-                e.ctx,
-                &mut e.cache,
-                &mut e.metrics,
-                body,
-            ) {
+            match completions(e, body) {
+                Ok(v) => (200, v),
+                Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
+            }
+        }
+        ("POST", "/v1/chat/completions") => {
+            match chat(e, body) {
                 Ok(v) => (200, v),
                 Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
             }
@@ -417,16 +430,17 @@ fn reply(s: &mut TcpStream, code: u16, payload: &str, text: bool) -> std::io::Re
     s.flush()
 }
 
-fn completions(
-    model: &Model,
-    tok: &Tokenizer,
-    pool: &Option<Pool>,
-    ctx: usize,
-    cache: &mut Option<PromptCache>,
-    metrics: &mut Metrics,
-    body: &str,
-) -> Result<String, String> {
-    let prompt = field_str(body, "prompt").ok_or("missing \"prompt\" string")?;
+struct Gen {
+    text: String,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    prefill_s: f64,
+    gen_s: f64,
+    tps: f64,
+}
+
+fn limits(body: &str, ctx: usize) -> Result<(usize, f32), String> {
     let max_tokens = field_num(body, "max_tokens").unwrap_or(64.0) as usize;
     let temp = field_num(body, "temperature").unwrap_or(0.0) as f32;
     if max_tokens == 0 || max_tokens > ctx {
@@ -435,20 +449,143 @@ fn completions(
     if !(0.0..=4.0).contains(&temp) {
         return Err("temperature must be between 0 and 4".into());
     }
-    let ids = tok.encode_prompt(&prompt);
+    Ok((max_tokens, temp))
+}
+
+fn completions(e: &mut Engine, body: &str) -> Result<String, String> {
+    let ctx = e.ctx;
+    let prompt = field_str(body, "prompt").ok_or("missing \"prompt\" string")?;
+    let (max_tokens, temp) = limits(body, ctx)?;
+    let ids = e.tok.encode_prompt(&prompt);
     if ids.is_empty() {
         return Err("empty prompt".into());
     }
     if ids.len() >= ctx {
         return Err(format!("prompt is {} tokens, context is {ctx}", ids.len()));
     }
+    let g = generate(e, &ids, max_tokens, temp)?;
+    Ok(format!(
+        "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
+        quote(&g.text),
+        g.prompt_tokens,
+        g.cached_tokens,
+        g.completion_tokens,
+        g.prefill_s,
+        g.gen_s,
+        g.tps
+    ))
+}
 
-    let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
+/// ChatML is the prompt format the tokenizer knows how to build; a model without the markers
+/// is refused by `chat_prompt`, not wrapped in a format it never saw.
+fn chat(e: &mut Engine, body: &str) -> Result<String, String> {
+    let ctx = e.ctx;
+    let (max_tokens, temp) = limits(body, ctx)?;
+    let msgs = messages(body).ok_or("missing \"messages\" array of {role, content} strings")?;
+    let turns: Vec<(&str, &str)> = msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
+    let ids = e
+        .tok
+        .chat_prompt(&turns)
+        .ok_or("this model has no <|im_start|>/<|im_end|> markers for ChatML")?;
+    if ids.len() >= ctx {
+        return Err(format!("prompt is {} tokens, context is {ctx}", ids.len()));
+    }
+    if msgs.iter().any(|(_, c)| c.is_empty()) {
+        return Err("empty message content".into());
+    }
+    let g = generate(e, &ids, max_tokens, temp)?;
+    Ok(format!(
+        "{{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"local\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        quote(&g.text),
+        g.prompt_tokens,
+        g.completion_tokens,
+        g.prompt_tokens + g.completion_tokens,
+        g.prefill_s,
+        g.gen_s,
+        g.tps
+    ))
+}
+
+/// Read the `messages` array as a flat list of {role, content} string pairs. The scanner skips
+/// strings so a brace inside a message cannot end the object early.
+fn messages(body: &str) -> Option<Vec<(String, String)>> {
+    let at = body.find("\"messages\"")?;
+    let rest = body[at + "\"messages\"".len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let mut rest = rest.strip_prefix('[')?;
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix(']') {
+            rest = r;
+            break;
+        }
+        let obj_rest = rest.strip_prefix('{')?;
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end = None;
+        for (i, ch) in obj_rest.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else if ch == '"' {
+                in_str = true;
+            } else if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+        }
+        let e = end?;
+        let obj = &obj_rest[..e];
+        let role = field_str(obj, "role")?;
+        let content = field_str(obj, "content")?;
+        out.push((role, content));
+        rest = obj_rest[e + 1..].trim_start();
+        if let Some(r) = rest.strip_prefix(',') {
+            rest = r;
+        } else if rest.starts_with(']') {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if out.is_empty()
+        || !rest.trim_start().is_empty()
+            && !rest.trim_start().starts_with(',')
+            && !rest.trim_start().starts_with('}')
+    {
+        return None;
+    }
+    Some(out)
+}
+
+fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result<Gen, String> {
+    let ids = ids.to_vec();
+    let ctx = e.ctx;
+    let kv_dim = e.model.cfg.n_head_kv * e.model.cfg.head_dim;
     // A client that resends the whole conversation every turn is the normal case, and the
     // expensive part of it is the prefix that did not change. Restore the longest saved prefix
     // and prefill only what follows. One token is always left to prefill: the KV file holds
     // positions, not the logits of the last one, and the sampler needs those logits.
-    let hit = cache
+    let hit = e
+        .cache
         .as_ref()
         .and_then(|c| c.lookup(&ids))
         .map(|(entry, shared)| (entry.path.clone(), shared.min(ids.len() - 1)));
@@ -465,23 +602,25 @@ fn completions(
                 cached_tokens = shared;
                 kv
             }
-            _ => Kv::half(model.cfg.n_layer, ctx, kv_dim, kv_dim),
+            _ => Kv::half(e.model.cfg.n_layer, ctx, kv_dim, kv_dim),
         },
-        None => Kv::half(model.cfg.n_layer, ctx, kv_dim, kv_dim),
+        None => Kv::half(e.model.cfg.n_layer, ctx, kv_dim, kv_dim),
     };
     let t1 = Instant::now();
-    let mut logits = model
-        .prefill(
+    let mut logits = e
+        .model
+        .prefill_best(
+            e.i8.as_ref(),
             &ids[cached_tokens..],
             &mut kv,
-            pool.as_ref(),
+            e.pool.as_ref(),
             llm_core::config::get().prefill_batch,
         )
         .map_err(|e| e.to_string())?;
     let prefill_s = t1.elapsed().as_secs_f64();
     // Store the prompt side only, before the first generated token extends it: the next turn
     // sends this same prompt again with more text after it, and that is the prefix worth keeping.
-    if let (Some(c), Some(half)) = (cache.as_mut(), kv.as_half()) {
+    if let (Some(c), Some(half)) = (e.cache.as_mut(), kv.as_half()) {
         match c.store(&ids, half) {
             Ok(0) => eprintln!(
                 "prompt cache: {} positions need more than the {} MB budget, not kept",
@@ -505,7 +644,7 @@ fn completions(
             rng ^= rng << 17;
             sample(&logits, temp, rng)
         };
-        if next == tok.eos {
+        if next == e.tok.eos {
             break;
         }
         out_ids.push(next);
@@ -513,26 +652,25 @@ fn completions(
         if pos >= ctx {
             break;
         }
-        logits = model.forward_pooled(next, pos, &mut kv, pool.as_ref());
+        logits = e.model.forward_pooled(next, pos, &mut kv, e.pool.as_ref());
     }
     let gen_s = t2.elapsed().as_secs_f64();
-    let text = tok.decode(&out_ids);
+    let text = e.tok.decode(&out_ids);
     let tps = out_ids.len() as f64 / gen_s.max(1e-9);
-    metrics.prompt_tokens += ids.len() as u64;
-    metrics.cached_prompt_tokens += cached_tokens as u64;
-    metrics.completion_tokens += out_ids.len() as u64;
-    metrics.prefill_seconds += prefill_s;
-    metrics.decode_seconds += gen_s;
-    Ok(format!(
-        "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
-        quote(&text),
-        ids.len(),
+    e.metrics.prompt_tokens += ids.len() as u64;
+    e.metrics.cached_prompt_tokens += cached_tokens as u64;
+    e.metrics.completion_tokens += out_ids.len() as u64;
+    e.metrics.prefill_seconds += prefill_s;
+    e.metrics.decode_seconds += gen_s;
+    Ok(Gen {
+        text,
+        prompt_tokens: ids.len(),
         cached_tokens,
-        out_ids.len(),
+        completion_tokens: out_ids.len(),
         prefill_s,
         gen_s,
-        tps
-    ))
+        tps,
+    })
 }
 
 /// The one JSON string field this endpoint needs. Not a parser; it refuses instead of guessing.
@@ -704,6 +842,28 @@ mod tests {
     #[test]
     fn escapes_what_it_writes() {
         assert_eq!(quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::messages;
+
+    #[test]
+    fn reads_two_turns_and_braces_inside_content() {
+        let body = r#">{"messages":[{"role":"system","content":"be {brief}"},{"role":"user","content":"hi } there"}],"max_tokens":4}"#;
+        let m = messages(body).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].0, "system");
+        assert_eq!(m[0].1, "be {brief}");
+        assert_eq!(m[1].1, "hi } there");
+    }
+
+    #[test]
+    fn refuses_empty_or_unterminated_messages() {
+        assert!(messages(r#"{"messages":[]}"#).is_none());
+        assert!(messages(r#"{"messages":[{"role":"user"}]}"#).is_none());
+        assert!(messages(r#"{"prompt":"x"}"#).is_none());
     }
 }
 
