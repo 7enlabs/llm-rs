@@ -43,6 +43,7 @@ pub mod model;
 pub mod mxfp4;
 pub mod nvfp4;
 pub mod opd;
+pub mod pack;
 pub mod packed;
 pub mod packed4;
 pub mod png;
