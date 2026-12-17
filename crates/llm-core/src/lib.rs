@@ -9,9 +9,11 @@
 //! - [`quant`]: f32 to int8 activation quantization, one scale per 32 values
 //! - [`gemv`]: int8 matrix-vector product, AVX2 with a scalar fallback
 
+pub mod agent_rl;
 pub mod audio;
 pub mod bpe;
 pub mod config;
+pub mod context;
 pub mod dequant;
 pub mod dpo;
 pub mod drafter;
@@ -70,6 +72,7 @@ pub mod state;
 pub mod tensor_map;
 pub mod tokenizer;
 pub mod tokenizer_vn;
+pub mod tool;
 pub mod train;
 pub mod video;
 #[cfg(unix)]
