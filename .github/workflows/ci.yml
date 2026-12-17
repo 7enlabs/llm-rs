@@ -53,6 +53,10 @@ jobs:
       - name: the changelog parser reads whole sections
         run: python3 scripts/test_release_notes.py
 
+      # A training manifest proves the checkpoint, dataset and eval set used in a run.
+      - name: training manifest and eval comparison
+        run: python3 scripts/test_train_manifest.py
+
       # Portability stops being a claim here. It was 17 build errors deep while the tree still read
       # as portable, and once it compiled, the first aarch64 run found a test that reached an
       # x86-only branch. So this job builds for aarch64 *and* runs the tests there under qemu:
