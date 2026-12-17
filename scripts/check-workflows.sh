@@ -30,6 +30,20 @@ for file in .github/workflows/*.yml scripts/*.sh; do
     [ -f "$file" ] && scan "$file"
 done
 
+# Instructions that tell a contributor which script to run must name a script that exists.
+# The issue form once pointed at `scripts/check.sh`; no such file existed, so the first check
+# every bug report was asked to run failed before it started.
+for file in AGENTS.md CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md \
+            .github/ISSUE_TEMPLATE/*.yml .github/ISSUE_TEMPLATE/*.md; do
+    [ -f "$file" ] || continue
+    while IFS= read -r ref; do
+        if [ ! -f "$ref" ]; then
+            printf '%s: names missing %s\n' "$file" "$ref" >&2
+            fail=1
+        fi
+    done < <(grep -oE 'scripts/[A-Za-z0-9._/-]+\.sh' "$file" | sort -u)
+done
+
 # The pre-push gate is .githooks/pre-push, because git reads hooks from .git/hooks, which no clone
 # has. That only works while the file keeps its exec bit and keeps calling the shared script; either
 # loss removes the gate silently, which is the same failure this whole check exists for.
