@@ -59,10 +59,8 @@ git fetch -q origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "main is not level with origin/main"
 git rev-parse -q --verify "refs/tags/v$version" >/dev/null && die "tag v$version already exists"
 
-# A release tag has to carry a signature, so check the machine can make one before the version
-# moves. Without this the failure lands after Cargo.toml is edited and the build has run.
-[ -n "$(git config --get user.signingkey)" ] \
-  || die "no signing key configured (git config user.signingkey <key.pub>, gpg.format=ssh); a release tag must be signed"
+# The bump only pushes a PR branch; tag release (`scripts/tag-release.sh`) is what
+# requires the signing key and creates the signed tag.
 
 echo "version $current -> $version"
 if [ "$dry" = 1 ]; then
