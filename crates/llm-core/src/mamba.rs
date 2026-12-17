@@ -152,6 +152,105 @@ pub fn step<'a>(
     Ok(y)
 }
 
+/// The causal depthwise convolution that sits in front of the SSM step (`ssm_conv1d`).
+///
+/// One tap vector per channel, applied over the last `kernel` inputs of that channel. It is
+/// depthwise: channel `i` only ever reads its own history, and the history shifts one token per
+/// call, which is why the state is the buffer itself and not a separate ring index.
+#[derive(Clone)]
+pub struct DepthwiseConv {
+    channels: usize,
+    kernel: usize,
+    /// `[channels][kernel]`, oldest tap first, the layout a GGUF `ssm_conv1d.weight` carries.
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+    /// `[channels][kernel]`, the last `kernel` inputs of each channel, oldest first.
+    hist: Vec<f32>,
+}
+
+impl DepthwiseConv {
+    /// `weight` is `channels * kernel` values, `bias` is `channels` values. A kernel of zero has
+    /// no tap to read and is refused instead of producing zeros.
+    pub fn new(
+        channels: usize,
+        kernel: usize,
+        weight: Vec<f32>,
+        bias: Vec<f32>,
+    ) -> Result<Self, String> {
+        if channels == 0 || kernel == 0 {
+            return Err(format!(
+                "mamba conv needs channels and kernel > 0 (got {channels}/{kernel})"
+            ));
+        }
+        if weight.len() != channels * kernel {
+            return Err(format!(
+                "mamba conv weight has {} values, expected {} ({} x {})",
+                weight.len(),
+                channels * kernel,
+                channels,
+                kernel
+            ));
+        }
+        if bias.len() != channels {
+            return Err(format!(
+                "mamba conv bias has {} values, expected {channels}",
+                bias.len()
+            ));
+        }
+        Ok(Self {
+            channels,
+            kernel,
+            weight,
+            bias,
+            hist: vec![0.0; channels * kernel],
+        })
+    }
+
+    /// Forgets the history. The next step sees the same zeros a fresh layer sees.
+    pub fn reset(&mut self) {
+        self.hist.fill(0.0);
+    }
+
+    pub fn hist(&self) -> &[f32] {
+        &self.hist
+    }
+
+    /// One token: shift the channel's history left, write `x[i]` as the newest input, then
+    /// `y[i] = bias[i] + sum_j weight[i][j] * hist[i][j]`. The sum is f64 for the same reason the
+    /// state sum is: a long kernel should not drift with the order of terms.
+    pub fn step(&mut self, x: &[f32], y: &mut [f32]) -> Result<(), String> {
+        if x.len() != self.channels || y.len() != self.channels {
+            return Err(format!(
+                "mamba conv step got x {} / y {} values, expected {} channels",
+                x.len(),
+                y.len(),
+                self.channels
+            ));
+        }
+        let k = self.kernel;
+        for i in 0..self.channels {
+            let row = &mut self.hist[i * k..(i + 1) * k];
+            row.copy_within(1.., 0);
+            row[k - 1] = x[i];
+            let w = &self.weight[i * k..(i + 1) * k];
+            let mut sum = self.bias[i] as f64;
+            for j in 0..k {
+                sum += w[j] as f64 * row[j] as f64;
+            }
+            y[i] = sum as f32;
+        }
+        Ok(())
+    }
+}
+
+/// SiLU, the activation a recorded Mamba block applies after the convolution:
+/// `v / (1 + exp(-v))`, written in place. Zero maps to zero exactly.
+pub fn silu_in_place(v: &mut [f32]) {
+    for x in v.iter_mut() {
+        *x = *x / (1.0 + (-*x).exp());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +441,73 @@ mod tests {
         step(&mut st, &c, &p, &mut y2).unwrap();
         assert_eq!(y1, [1.0, 1.0]);
         assert_eq!(y2, [2.0, 2.0]);
+    }
+
+    #[test]
+    fn conv_reads_the_last_kernel_inputs_oldest_first() {
+        // one channel, kernel 3, weight [1, 2, 3] oldest tap first, no bias
+        let mut c = DepthwiseConv::new(1, 3, vec![1.0, 2.0, 3.0], vec![0.0]).unwrap();
+        let mut y = [0.0; 1];
+        // t=0: hist [0,0,5] -> 15
+        c.step(&[5.0], &mut y).unwrap();
+        assert_eq!(y, [15.0]);
+        // t=1: hist [0,5,7] -> 2*5 + 3*7 = 31
+        c.step(&[7.0], &mut y).unwrap();
+        assert_eq!(y, [31.0]);
+        // t=2: hist [5,7,11] -> 5 + 14 + 33 = 52
+        c.step(&[11.0], &mut y).unwrap();
+        assert_eq!(y, [52.0]);
+        // the extra-old input (5) leaves after three steps: t=3 hist [7,11,2] -> 7+22+6
+        c.step(&[2.0], &mut y).unwrap();
+        assert_eq!(y, [35.0]);
+    }
+
+    #[test]
+    fn conv_channels_never_read_each_other() {
+        // two channels, kernel 2: channel 0 weight [1,0], channel 1 weight [0,10], no bias
+        let mut c = DepthwiseConv::new(2, 2, vec![1.0, 0.0, 0.0, 10.0], vec![0.0, 0.0]).unwrap();
+        let mut y = [0.0; 2];
+        c.step(&[3.0, 4.0], &mut y).unwrap();
+        // channel 0 reads its previous input (0) with tap 1; channel 1 reads its current input
+        assert_eq!(y, [0.0, 40.0]);
+        c.step(&[5.0, 6.0], &mut y).unwrap();
+        assert_eq!(y, [3.0, 60.0]);
+    }
+
+    #[test]
+    fn conv_adds_its_bias_and_reset_forgets_history() {
+        let mut c = DepthwiseConv::new(1, 2, vec![1.0, 1.0], vec![0.5]).unwrap();
+        let mut y = [0.0; 1];
+        c.step(&[2.0], &mut y).unwrap();
+        assert_eq!(y, [2.5]);
+        c.step(&[4.0], &mut y).unwrap();
+        assert_eq!(y, [6.5]);
+        c.reset();
+        assert_eq!(c.hist(), &[0.0, 0.0]);
+        c.step(&[4.0], &mut y).unwrap();
+        assert_eq!(y, [4.5]);
+    }
+
+    #[test]
+    fn conv_refuses_bad_shapes() {
+        assert!(DepthwiseConv::new(0, 2, vec![], vec![]).is_err());
+        assert!(DepthwiseConv::new(1, 0, vec![], vec![0.0]).is_err());
+        assert!(DepthwiseConv::new(2, 2, vec![1.0; 3], vec![0.0; 2]).is_err());
+        assert!(DepthwiseConv::new(2, 2, vec![1.0; 4], vec![0.0; 1]).is_err());
+        let mut c = DepthwiseConv::new(2, 2, vec![1.0; 4], vec![0.0; 2]).unwrap();
+        let mut y = [0.0; 2];
+        assert!(c.step(&[1.0], &mut y).is_err());
+        assert!(c.step(&[1.0, 2.0], &mut [0.0; 1]).is_err());
+    }
+
+    #[test]
+    fn silu_maps_zero_to_zero_and_matches_the_formula() {
+        let mut v = [0.0f32, 1.0, -1.0, 2.5];
+        silu_in_place(&mut v);
+        assert_eq!(v[0], 0.0);
+        assert!((v[1] - 0.731_058_6).abs() < 1e-6, "{}", v[1]);
+        assert!((v[2] - -0.268_941_4).abs() < 1e-6, "{}", v[2]);
+        let want = 2.5 / (1.0 + (-2.5f32).exp());
+        assert!((v[3] - want).abs() < 1e-6);
     }
 }
