@@ -5,6 +5,84 @@
 //! an adapter can map token ids or frame pixels into rows of `n_embd` and pass
 //! them through `Model::forward_vectors` without changing tokenizer ids.
 
+use crate::audio;
+use crate::wav;
+use std::path::Path;
+
+pub const CHECKPOINT_MAGIC: &[u8; 10] = b"LLMMEDIA1\n";
+
+pub struct MediaCheckpoint {
+    pub table: AudioTable,
+    pub frame_grid: usize,
+}
+
+impl MediaCheckpoint {
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CHECKPOINT_MAGIC);
+        out.extend_from_slice(&(self.table.vocab as u32).to_le_bytes());
+        out.extend_from_slice(&(self.table.dim as u32).to_le_bytes());
+        out.extend_from_slice(&(self.frame_grid as u32).to_le_bytes());
+        for w in &self.table.weights {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if bytes.len() < CHECKPOINT_MAGIC.len() + 12
+            || &bytes[..CHECKPOINT_MAGIC.len()] != CHECKPOINT_MAGIC
+        {
+            return Err("not a media checkpoint".into());
+        }
+        let mut at = CHECKPOINT_MAGIC.len();
+        let u32_at = |at: &mut usize| {
+            let s = &bytes[*at..*at + 4];
+            *at += 4;
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize
+        };
+        let vocab = u32_at(&mut at);
+        let dim = u32_at(&mut at);
+        let frame_grid = u32_at(&mut at);
+        if vocab == 0 || dim == 0 || frame_grid == 0 {
+            return Err("media checkpoint has zero dimension".into());
+        }
+        let need = vocab
+            .checked_mul(dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("media checkpoint size overflow")?;
+        if bytes.len() != at + need {
+            return Err("media checkpoint weight size mismatch".into());
+        }
+        let mut weights = Vec::with_capacity(vocab * dim);
+        for c in bytes[at..].as_chunks::<4>().0 {
+            let w = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if !w.is_finite() {
+                return Err("media checkpoint has non-finite weight".into());
+            }
+            weights.push(w);
+        }
+        Ok(Self {
+            table: AudioTable {
+                vocab,
+                dim,
+                weights,
+            },
+            frame_grid,
+        })
+    }
+}
+
+/// Decode a PCM16 WAV, extract log-mel token ids and look up encoder rows.
+pub fn encode_wav(table: &AudioTable, wav_bytes: &[u8]) -> Result<Vec<Vec<f32>>, String> {
+    let w = wav::decode(wav_bytes)?;
+    let samples = wav::resample_16k(&w);
+    let frames = audio::log_mel(&samples);
+    let ids = audio::token_ids(&frames);
+    table.encode(&ids)
+}
+
 pub struct AudioTable {
     pub vocab: usize,
     pub dim: usize,
