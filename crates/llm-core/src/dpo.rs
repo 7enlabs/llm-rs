@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn cache_round_trips() {
         let p = pair();
-        let bytes = encode(&[p.clone()]);
+        let bytes = encode(std::slice::from_ref(&p));
         assert_eq!(decode(&bytes).unwrap(), vec![p]);
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode(b"not-a-cache").is_err());
