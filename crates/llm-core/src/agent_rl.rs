@@ -188,6 +188,12 @@ pub fn parse_episodes(text: &str) -> Result<Vec<Episode>, String> {
                 done,
             });
         }
+        if steps.is_empty() && v.get("reward").and_then(Json::as_f64).is_none() {
+            return Err(format!(
+                "line {}: episode has no steps and no reward",
+                lineno + 1
+            ));
+        }
         let reward = match v.get("reward").and_then(Json::as_f64) {
             Some(r) => r as f32,
             None => sum as f32,
@@ -412,6 +418,7 @@ mod tests {
         assert!(adv[0] > 0.0 && adv[1] < 0.0);
         assert!(group_advantages(&eps, 2).is_err());
         assert!(parse_episodes("{\"task\":\"x\",\"steps\":[{\"action\":\"a\"}]}").is_err());
+        assert!(parse_episodes("{\"task\":\"x\",\"steps\":[]}").is_err());
     }
 
     #[test]

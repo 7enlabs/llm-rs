@@ -63,7 +63,7 @@ fn main() {
         "advantage" => {
             let cache = value(&args, "--cache").unwrap_or_else(|| die("--cache is required"));
             let group: usize = value(&args, "--group")
-                .unwrap_or_else(|| "1".into())
+                .unwrap_or_else(|| die("--group is required"))
                 .parse()
                 .unwrap_or_else(|_| die("--group is not an integer"));
             let eps = load(&cache);
