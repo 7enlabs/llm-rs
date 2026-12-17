@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer WQS { uint qs[]; };
+layout(std430, binding = 1) readonly buffer WSC { uint sc[]; };
+layout(std430, binding = 2) readonly buffer WMN { uint mn[]; };
+layout(std430, binding = 3) readonly buffer WD { float d[]; };
+layout(std430, binding = 4) readonly buffer WDMIN { float dmin[]; };
+layout(std430, binding = 5) readonly buffer AQ { uint a[]; };
+layout(std430, binding = 6) readonly buffer AD { float ad[]; };
+layout(std430, binding = 7) readonly buffer ABS { int bs[]; };
+layout(std430, binding = 8) buffer OUT { float outv[]; };
+layout(push_constant) uniform P { uint nrows; uint ncols; uint bpr; uint pad; } pc;
+shared float sh[32];
+
+int s8(uint b) { int x = int(b); return (x << 24) >> 24; }
+uint u8at(uint word, uint idx) { return (word >> (idx * 8u)) & 255u; }
+int i16at(uint word, uint idx) {
+    uint b = idx == 0u ? (word & 65535u) : (word >> 16u);
+    return int(b << 16) >> 16;
+}
+int nib(uint byte, uint high) { return int(high == 0u ? (byte & 15u) : (byte >> 4u)); }
+int dot4q(uint w, uint av, uint high) {
+    return nib(w & 255u, high) * s8(av & 255u)
+         + nib((w >> 8u) & 255u, high) * s8((av >> 8u) & 255u)
+         + nib((w >> 16u) & 255u, high) * s8((av >> 16u) & 255u)
+         + nib(w >> 24u, high) * s8(av >> 24u);
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.nrows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint g = lane & 7u;
+    uint c = g >> 1u;
+    uint high = g & 1u;
+    float acc = 0.0;
+    for (uint b = lane >> 3u; b < pc.bpr; b += 4u) {
+        uint bi = r * pc.bpr + b;
+        uint wi = (bi * 128u + c * 32u) >> 2u;
+        uint ai = (b * 256u + g * 32u) >> 2u;
+        int dot = 0;
+        for (uint k = 0u; k < 8u; k++) {
+            dot += dot4q(qs[wi + k], a[ai + k], high);
+        }
+        int scv = i16at(sc[(bi * 8u + g) >> 1u], (bi * 8u + g) & 1u);
+        int mnv = int(u8at(mn[(bi * 8u + g) >> 2u], (bi * 8u + g) & 3u));
+        int bsum = bs[b * 8u + g];
+        float factor = d[bi] * ad[b];
+        acc += factor * float(scv * dot) - dmin[bi] * ad[b] * float(mnv * bsum);
+    }
+    sh[lane] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) sh[lane] += sh[lane + s];
+        barrier();
+    }
+    if (lane == 0u) outv[r] = sh[0];
+}

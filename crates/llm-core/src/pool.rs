@@ -945,6 +945,11 @@ impl Pool {
     }
 
     fn dispatch_mat(&self, m: &Mat, act: &ActQ8) -> (Vec<f32>, usize) {
+        if crate::config::get().vulkan {
+            if let Some(out) = crate::vulkan::try_gemv(m, act) {
+                return (out, 0);
+            }
+        }
         match m {
             Mat::Q8(p) => self.split_begin(
                 Kind::Q8 {
