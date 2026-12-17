@@ -193,6 +193,9 @@ pub fn decode_episodes(bytes: &[u8]) -> Result<Vec<Episode>, String> {
     while at < body_end {
         let task = string_at(bytes, &mut at)?;
         let n = u32_at(bytes, &mut at)? as usize;
+        if n > body_end.saturating_sub(at) / 13 {
+            return Err("episode cache step count runs past footer".into());
+        }
         let mut steps = Vec::with_capacity(n);
         for _ in 0..n {
             let action = string_at(bytes, &mut at)?;
@@ -282,6 +285,12 @@ mod tests {
         assert_eq!(decode_episodes(&bytes).unwrap(), vec![ep]);
         assert!(decode_episodes(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode_episodes(b"garbage").is_err());
+        let mut huge = Vec::new();
+        huge.extend_from_slice(MAGIC);
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(&0u64.to_le_bytes());
+        assert!(decode_episodes(&huge).is_err());
     }
 
     #[test]
