@@ -29,6 +29,7 @@ pub mod hf_load;
 pub mod hf_model;
 pub mod json;
 pub mod kv4;
+pub mod kv_pool;
 pub mod lfm3;
 pub mod lfm3_chat;
 pub mod lfm3_image;
