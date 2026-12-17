@@ -4,13 +4,14 @@
 //! were already running by one token. When the pool runs dry the sequence that asked for the
 //! new block is preempted: its blocks go back to the pool and its request returns to the queue
 //! with the tokens produced so far appended to the prompt, so the work is recomputed instead
-//! of lost. The model still runs one token per call here; batching those calls is the next
-//! slice.
+//! of lost. Decode steps batch all running slots through one model call; attach a worker pool
+//! with [`Scheduler::with_compute`] so the matmuls run as batched GEMM.
 
 use std::collections::VecDeque;
 
 use crate::kv_pool::{BlockTable, KvPool};
 use crate::model::Model;
+use crate::pool::Pool;
 use crate::speculative::argmax;
 
 /// One generation request. `prompt` is never empty.
@@ -30,11 +31,6 @@ struct Slot {
     next: u32,
 }
 
-enum Advanced {
-    Token(u32),
-    Eos,
-}
-
 pub struct Scheduler {
     pool: KvPool,
     running: Vec<Slot>,
@@ -44,6 +40,7 @@ pub struct Scheduler {
     max_running: usize,
     eos: Option<u32>,
     preempted: usize,
+    compute: Option<Pool>,
 }
 
 impl Scheduler {
@@ -57,7 +54,14 @@ impl Scheduler {
             max_running,
             eos,
             preempted: 0,
+            compute: None,
         }
+    }
+
+    /// Use `pool` for the batched matmuls during decode.
+    pub fn with_compute(mut self, pool: Pool) -> Self {
+        self.compute = Some(pool);
+        self
     }
 
     pub fn submit(&mut self, req: Request) -> Result<(), String> {
@@ -130,48 +134,50 @@ impl Scheduler {
             });
         }
 
-        let mut live = self.running.len();
-        let mut i = 0;
-        while i < live {
-            match self.advance(model, i) {
-                Ok(Advanced::Token(tok)) => {
-                    let slot = &mut self.running[i];
-                    slot.output.push(tok);
-                    slot.next = tok;
-                    events.push((slot.id, tok));
-                    if slot.prefix.len() + slot.output.len() >= slot.target {
-                        self.finish(i);
-                        live -= 1;
-                    } else {
-                        i += 1;
-                    }
+        let n = self.running.len();
+        if n == 0 {
+            return events;
+        }
+        let jobs: Vec<(u32, usize)> = self
+            .running
+            .iter()
+            .map(|s| (s.next, s.table.len()))
+            .collect();
+        let logits = {
+            let mut tables: Vec<&mut BlockTable> =
+                self.running.iter_mut().map(|s| &mut s.table).collect();
+            model.forward_blocks_batch(&jobs, &mut self.pool, &mut tables, self.compute.as_ref())
+        };
+        let logits = match logits {
+            Ok(v) => v,
+            Err(_) => {
+                while !self.running.is_empty() {
+                    self.preempt(0);
                 }
-                Ok(Advanced::Eos) => {
-                    self.finish(i);
-                    live -= 1;
-                }
-                Err(()) => {
-                    self.preempt(i);
-                    break;
-                }
+                return events;
+            }
+        };
+        let mut done = vec![false; n];
+        for i in 0..n {
+            let tok = argmax(&logits[i]);
+            if self.eos == Some(tok) {
+                done[i] = true;
+                continue;
+            }
+            let slot = &mut self.running[i];
+            slot.output.push(tok);
+            slot.next = tok;
+            events.push((slot.id, tok));
+            if slot.prefix.len() + slot.output.len() >= slot.target {
+                done[i] = true;
+            }
+        }
+        for i in (0..n).rev() {
+            if done[i] {
+                self.finish(i);
             }
         }
         events
-    }
-
-    fn advance(&mut self, model: &Model, i: usize) -> Result<Advanced, ()> {
-        let eos = self.eos;
-        let slot = &mut self.running[i];
-        let pos = slot.table.len();
-        let logits = model
-            .forward_blocks(slot.next, pos, &mut self.pool, &mut slot.table)
-            .map_err(|_| ())?;
-        let tok = argmax(&logits);
-        if eos == Some(tok) {
-            Ok(Advanced::Eos)
-        } else {
-            Ok(Advanced::Token(tok))
-        }
     }
 
     fn finish(&mut self, i: usize) {
@@ -296,6 +302,40 @@ mod tests {
                 &sequential(&model, prompt, *max_new, 32),
                 "request {id} differs from sequential"
             );
+        }
+        assert_eq!(sched.blocks_in_use(), 0);
+    }
+
+    #[test]
+    fn batched_decode_with_workers_matches_sequential_generation() {
+        let model = model();
+        let reqs = [
+            (0usize, vec![3u32, 5, 7], 5usize),
+            (1, vec![1, 2], 4),
+            (2, vec![9, 4, 4, 4], 3),
+        ];
+        let mut sched = Scheduler::new(pools(&model, 32), 3, None).with_compute(Pool::new(2));
+        for (id, prompt, max_new) in &reqs {
+            sched
+                .submit(Request {
+                    id: *id,
+                    prompt: prompt.clone(),
+                    max_new: *max_new,
+                })
+                .unwrap();
+        }
+        let mut t = 0;
+        while sched.pending() > 0 {
+            sched.step(&model);
+            t += 1;
+            assert!(t < 200, "scheduler did not drain");
+        }
+        let mut got = sched.take_finished();
+        got.sort_by_key(|(id, _)| *id);
+        assert_eq!(got.len(), reqs.len());
+        for ((id, prompt, max_new), (gid, g)) in reqs.iter().zip(&got) {
+            assert_eq!(id, gid);
+            assert_eq!(g, &sequential(&model, prompt, *max_new, 32));
         }
         assert_eq!(sched.blocks_in_use(), 0);
     }
