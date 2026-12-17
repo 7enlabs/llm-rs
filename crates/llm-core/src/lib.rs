@@ -67,6 +67,7 @@ pub mod tensor_map;
 pub mod tokenizer;
 pub mod tokenizer_vn;
 pub mod train;
+pub mod video;
 pub mod wav;
 
 pub use gguf::Gguf;
