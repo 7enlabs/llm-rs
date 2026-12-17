@@ -104,6 +104,72 @@ pub fn inject_media(
     Ok(())
 }
 
+/// One held-out media question: prompt token ids, media embedding rows and the
+/// target token id expected as the model's argmax after the media prefix.
+pub struct MediaCase {
+    pub prompt: Vec<usize>,
+    pub media: Vec<Vec<f32>>,
+    pub target: usize,
+}
+
+pub struct MediaScore {
+    pub passed: usize,
+    pub total: usize,
+}
+
+/// Run each case through the training model stack and score the final argmax.
+pub fn score_cases(
+    model: &crate::train::Model<crate::train::Layer>,
+    cases: &[MediaCase],
+) -> Result<MediaScore, String> {
+    let mut passed = 0usize;
+    let d = model.d;
+    for (i, case) in cases.iter().enumerate() {
+        if case.prompt.is_empty() || case.media.is_empty() {
+            return Err(format!("case {i}: prompt and media must be non-empty"));
+        }
+        if case.target >= model.vocab {
+            return Err(format!(
+                "case {i}: target {} is outside vocab {}",
+                case.target, model.vocab
+            ));
+        }
+        let mut tokens = case.prompt.clone();
+        tokens.extend(std::iter::repeat_n(0usize, case.media.len()));
+        let mut embeds: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
+        for &id in &case.prompt {
+            if id >= model.vocab {
+                return Err(format!(
+                    "case {i}: prompt token {id} is outside vocab {}",
+                    model.vocab
+                ));
+            }
+            embeds.push(model.embed[id * d..(id + 1) * d].to_vec());
+        }
+        embeds.extend(std::iter::repeat_n(vec![0.0f32; d], case.media.len()));
+        inject_media(&mut embeds, case.prompt.len(), &case.media)
+            .map_err(|e| format!("case {i}: {e}"))?;
+        let cache = model.forward_vectors(&tokens, embeds);
+        let last = cache
+            .logits
+            .last()
+            .ok_or_else(|| format!("case {i}: model returned no logits"))?;
+        let best = last
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(id, _)| id)
+            .unwrap_or(0);
+        if best == case.target {
+            passed += 1;
+        }
+    }
+    Ok(MediaScore {
+        passed,
+        total: cases.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

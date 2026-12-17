@@ -28,6 +28,7 @@ step "build" cargo build --release
 step "test" cargo test --release
 step "eval audio" bash scripts/eval_audio.sh
 step "eval media" bash scripts/eval_media.sh
+step "eval media model" bash scripts/eval_media_model.sh
 step "hotpath" bash scripts/check-hotpath.sh
 step "workflows" bash scripts/check-workflows.sh
 step "docs" bash scripts/check-docs.sh
