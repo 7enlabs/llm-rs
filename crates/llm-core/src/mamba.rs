@@ -157,7 +157,7 @@ pub fn step<'a>(
 /// One tap vector per channel, applied over the last `kernel` inputs of that channel. It is
 /// depthwise: channel `i` only ever reads its own history, and the history shifts one token per
 /// call, which is why the state is the buffer itself and not a separate ring index.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DepthwiseConv {
     channels: usize,
     kernel: usize,
@@ -248,6 +248,120 @@ impl DepthwiseConv {
 pub fn silu_in_place(v: &mut [f32]) {
     for x in v.iter_mut() {
         *x = *x / (1.0 + (-*x).exp());
+    }
+}
+
+/// One block's SSM tensors, as a GGUF file carries them (`ssm_conv1d`, `ssm_dt`, `ssm_A`, `ssm_D`).
+#[derive(Clone, Debug)]
+pub struct SsmLayer {
+    pub conv: DepthwiseConv,
+    /// `ssm_dt.bias`, `inner` values.
+    pub dt_bias: Vec<f32>,
+    /// `ssm_A`, `inner` values. Carried as stored; `step` refuses a positive value.
+    pub a: Vec<f32>,
+    /// `ssm_D`, `inner` values.
+    pub d: Vec<f32>,
+}
+
+fn read_f32_flat(
+    g: &crate::gguf::Gguf,
+    path: &str,
+    name: &str,
+) -> std::io::Result<(Vec<f32>, Vec<u64>)> {
+    use std::io;
+    let info = g
+        .tensor(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {name}")))?;
+    if info.kind != "F32" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name}: type {} is not F32", info.kind),
+        ));
+    }
+    let raw = g.read_tensor(path, name)?;
+    let v = crate::formats::dequant_by_name("F32", &raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad tensor {name}")))?;
+    if v.len() as u64 != info.n_elements() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{name}: read {} values, tensor describes {}",
+                v.len(),
+                info.n_elements()
+            ),
+        ));
+    }
+    Ok((v, info.dims.clone()))
+}
+
+fn expect_values(name: &str, got: usize, want: usize) -> std::io::Result<()> {
+    if got != want {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{name}: expected {want} values, got {got}"),
+        ));
+    }
+    Ok(())
+}
+
+impl SsmLayer {
+    /// Reads the SSM tensors of `blk.{layer}`.
+    ///
+    /// `ssm_conv1d.weight` is accepted in both orders a file may store it in: `[kernel, inner]`
+    /// (the layout this module uses, tap fastest) and `[inner, kernel]`, which is transposed on
+    /// read. The two orders are not distinguishable from the name alone, so the dimensions decide
+    /// and anything else is refused rather than guessed.
+    ///
+    /// The sign of `ssm_A` is not checked here: a stored file may carry `A_log` and a loader that
+    /// negates it, and `step` refuses a positive decay at the point it is used.
+    pub fn load(
+        g: &crate::gguf::Gguf,
+        path: &str,
+        layer: usize,
+        inner: usize,
+        kernel: usize,
+    ) -> std::io::Result<Self> {
+        use std::io;
+        let n = |s: &str| format!("blk.{layer}.{s}");
+        let (w, dims) = read_f32_flat(g, path, &n("ssm_conv1d.weight"))?;
+        expect_values("ssm_conv1d.weight", w.len(), inner * kernel)?;
+        let weight = match dims.as_slice() {
+            [k, c] if *k == kernel as u64 && *c == inner as u64 => w,
+            [c, k] if *c == inner as u64 && *k == kernel as u64 => {
+                // stored channel-fastest: entry (c, j) sits at c + j * inner
+                let mut out = vec![0.0f32; inner * kernel];
+                for c in 0..inner {
+                    for j in 0..kernel {
+                        out[c * kernel + j] = w[c + j * inner];
+                    }
+                }
+                out
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ssm_conv1d.weight has dims {other:?}, expected [{kernel}, {inner}] or [{inner}, {kernel}]"
+                    ),
+                ))
+            }
+        };
+        let (bias, _) = read_f32_flat(g, path, &n("ssm_conv1d.bias"))?;
+        expect_values("ssm_conv1d.bias", bias.len(), inner)?;
+        let conv = DepthwiseConv::new(inner, kernel, weight, bias)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let (dt_bias, _) = read_f32_flat(g, path, &n("ssm_dt.bias"))?;
+        expect_values("ssm_dt.bias", dt_bias.len(), inner)?;
+        let (a, _) = read_f32_flat(g, path, &n("ssm_A"))?;
+        expect_values("ssm_A", a.len(), inner)?;
+        let (d, _) = read_f32_flat(g, path, &n("ssm_D"))?;
+        expect_values("ssm_D", d.len(), inner)?;
+        Ok(Self {
+            conv,
+            dt_bias,
+            a,
+            d,
+        })
     }
 }
 
@@ -509,5 +623,166 @@ mod tests {
         assert!((v[2] - -0.268_941_4).abs() < 1e-6, "{}", v[2]);
         let want = 2.5 / (1.0 + (-2.5f32).exp());
         assert!((v[3] - want).abs() < 1e-6);
+    }
+
+    fn scratch_gguf(name: &str) -> String {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("mamba-tests");
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(name).to_str().unwrap().to_string()
+    }
+
+    /// Writes a minimal Nemotron-H-like file with one SSM block (2 channels, kernel 3).
+    fn write_ssm_file(name: &str, transpose: bool) -> String {
+        use crate::gguf::Value;
+        use crate::gguf_write::{write, File_, Tensor};
+        let path = scratch_gguf(name);
+        // weight[channel][tap] = channel*10 + tap
+        let mut w = vec![0.0f32; 6];
+        for c in 0..2 {
+            for j in 0..3 {
+                w[c * 3 + j] = (c * 10 + j) as f32;
+            }
+        }
+        let w_data: Vec<f32> = if transpose {
+            // store channel-fastest: entry (c, j) at c + j*2
+            let mut out = vec![0.0f32; 6];
+            for c in 0..2 {
+                for j in 0..3 {
+                    out[c + j * 2] = w[c * 3 + j];
+                }
+            }
+            out
+        } else {
+            w
+        };
+        let dims: [u64; 2] = if transpose { [2, 3] } else { [3, 2] };
+        let bias = [1.0f32, 0.0];
+        let dt = [0.1f32, 0.2];
+        let a = [-1.0f32, -2.0];
+        let d = [0.0f32, 1.0];
+        let meta = [("general.architecture", Value::Str("nemotron_h".into()))];
+        let tensors = [
+            Tensor {
+                name: "blk.0.ssm_conv1d.weight",
+                dims: &dims,
+                data: &w_data,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_conv1d.bias",
+                dims: &[2],
+                data: &bias,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_dt.bias",
+                dims: &[2],
+                data: &dt,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_A",
+                dims: &[2],
+                data: &a,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_D",
+                dims: &[2],
+                data: &d,
+                quantised: None,
+            },
+        ];
+        write(
+            &path,
+            &File_ {
+                metadata: &meta,
+                tensors: &tensors,
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    fn conv_step3(c: &mut DepthwiseConv, x: [f32; 2]) -> [f32; 2] {
+        let mut y = [0.0; 2];
+        c.step(&x, &mut y).unwrap();
+        y
+    }
+
+    #[test]
+    fn a_file_with_ssm_tensors_loads_its_layer() {
+        let path = write_ssm_file("one.gguf", false);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let mut l = SsmLayer::load(&g, &path, 0, 2, 3).unwrap();
+        // weight[0] = [0,1,2], bias 1: hist [0,0,1] -> 2*1 + 1 = 3; channel 1 sees zeros -> 0
+        assert_eq!(conv_step3(&mut l.conv, [1.0, 0.0]), [3.0, 0.0]);
+        // c0 hist [0,1,0] -> 1*1 + bias 1 = 2; c1 hist [0,0,0] -> 0
+        assert_eq!(conv_step3(&mut l.conv, [0.0, 0.0]), [2.0, 0.0]);
+        assert_eq!(l.dt_bias, [0.1, 0.2]);
+        assert_eq!(l.a, [-1.0, -2.0]);
+        assert_eq!(l.d, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_transposed_conv_layout_lands_the_same_weights() {
+        let path = write_ssm_file("transposed.gguf", true);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let mut l = SsmLayer::load(&g, &path, 0, 2, 3).unwrap();
+        assert_eq!(conv_step3(&mut l.conv, [1.0, 0.0]), [3.0, 0.0]);
+        assert_eq!(conv_step3(&mut l.conv, [0.0, 0.0]), [2.0, 0.0]);
+    }
+
+    #[test]
+    fn a_missing_ssm_tensor_is_named() {
+        use crate::gguf::Value;
+        use crate::gguf_write::{write, File_, Tensor};
+        let path = scratch_gguf("missing.gguf");
+        let data = [1.0f32; 6];
+        let tensors = [Tensor {
+            name: "blk.0.ssm_conv1d.weight",
+            dims: &[3, 2],
+            data: &data,
+            quantised: None,
+        }];
+        write(
+            &path,
+            &File_ {
+                metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+                tensors: &tensors,
+            },
+        )
+        .unwrap();
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = SsmLayer::load(&g, &path, 0, 2, 3).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("ssm_conv1d.bias"), "{err}");
+    }
+
+    #[test]
+    fn a_conv_weight_with_the_wrong_dims_is_refused() {
+        use crate::gguf::Value;
+        use crate::gguf_write::{write, File_, Tensor};
+        let path = scratch_gguf("baddims.gguf");
+        let data = [1.0f32; 6];
+        let tensors = [Tensor {
+            name: "blk.0.ssm_conv1d.weight",
+            dims: &[6],
+            data: &data,
+            quantised: None,
+        }];
+        write(
+            &path,
+            &File_ {
+                metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+                tensors: &tensors,
+            },
+        )
+        .unwrap();
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = SsmLayer::load(&g, &path, 0, 2, 3).unwrap_err();
+        assert!(err.to_string().contains("dims"), "{err}");
     }
 }
