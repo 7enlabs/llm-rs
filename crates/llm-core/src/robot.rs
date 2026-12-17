@@ -5,6 +5,8 @@
 //! from `[state, action]`. Both expose gradients so a trainer can update them
 //! without adding a new autodiff dependency.
 
+use crate::json::Json;
+
 pub struct LinearHead {
     pub in_dim: usize,
     pub out_dim: usize,
@@ -102,6 +104,146 @@ impl WorldModel for LinearWorldModel {
     }
 }
 
+/// One robot transition: state -> action -> next state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transition {
+    pub state: Vec<f32>,
+    pub action: Vec<f32>,
+    pub next_state: Vec<f32>,
+}
+
+/// One supervised action-head sample: hidden vector -> target action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSample {
+    pub hidden: Vec<f32>,
+    pub target: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainReport {
+    pub steps: usize,
+    pub first_loss: f32,
+    pub last_loss: f32,
+}
+
+fn floats(v: &Json, field: &str) -> Result<Vec<f32>, String> {
+    let arr = v
+        .get(field)
+        .and_then(Json::as_arr)
+        .ok_or_else(|| format!("missing array {field}"))?;
+    if arr.is_empty() {
+        return Err(format!("empty array {field}"));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for x in arr {
+        let n = x
+            .as_f64()
+            .ok_or_else(|| format!("{field} must contain numbers"))? as f32;
+        if !n.is_finite() {
+            return Err(format!("{field} contains a non-finite number"));
+        }
+        out.push(n);
+    }
+    Ok(out)
+}
+
+/// Parse JSONL transitions: `{"state":[...],"action":[...],"next_state":[...]}`.
+pub fn parse_transitions(text: &str) -> Result<Vec<Transition>, String> {
+    let mut out = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let v = Json::parse(line).map_err(|e| format!("line {}: {e}", lineno + 1))?;
+        if v.as_obj().is_none() {
+            return Err(format!("line {}: expected object", lineno + 1));
+        }
+        out.push(Transition {
+            state: floats(&v, "state").map_err(|e| format!("line {}: {e}", lineno + 1))?,
+            action: floats(&v, "action").map_err(|e| format!("line {}: {e}", lineno + 1))?,
+            next_state: floats(&v, "next_state")
+                .map_err(|e| format!("line {}: {e}", lineno + 1))?,
+        });
+    }
+    if out.is_empty() {
+        return Err("no transitions".into());
+    }
+    Ok(out)
+}
+
+pub fn train_world_model(
+    model: &mut LinearWorldModel,
+    data: &[Transition],
+    epochs: usize,
+    lr: f32,
+) -> Result<TrainReport, String> {
+    if data.is_empty() || epochs == 0 || lr <= 0.0 || !lr.is_finite() {
+        return Err("need non-empty data, epochs > 0 and finite lr > 0".into());
+    }
+    let mut steps = 0usize;
+    let mut first = 0.0f32;
+    let mut last = 0.0f32;
+    for _ in 0..epochs {
+        for t in data {
+            if t.state.len() != model.state_dim
+                || t.action.len() != model.action_dim
+                || t.next_state.len() != model.state_dim
+            {
+                return Err("transition dimension does not match world model".into());
+            }
+            let mut input = Vec::with_capacity(t.state.len() + t.action.len());
+            input.extend_from_slice(&t.state);
+            input.extend_from_slice(&t.action);
+            let (loss, dw, db) = model.head.mse_loss_grad(&input, &t.next_state);
+            model.head.sgd_step(&dw, &db, lr);
+            if steps == 0 {
+                first = loss;
+            }
+            last = loss;
+            steps += 1;
+        }
+    }
+    Ok(TrainReport {
+        steps,
+        first_loss: first,
+        last_loss: last,
+    })
+}
+
+pub fn train_action_head(
+    head: &mut LinearHead,
+    data: &[ActionSample],
+    epochs: usize,
+    lr: f32,
+) -> Result<TrainReport, String> {
+    if data.is_empty() || epochs == 0 || lr <= 0.0 || !lr.is_finite() {
+        return Err("need non-empty data, epochs > 0 and finite lr > 0".into());
+    }
+    let mut steps = 0usize;
+    let mut first = 0.0f32;
+    let mut last = 0.0f32;
+    for _ in 0..epochs {
+        for s in data {
+            if s.hidden.len() != head.in_dim || s.target.len() != head.out_dim {
+                return Err("sample dimension does not match action head".into());
+            }
+            let (loss, dw, db) = head.mse_loss_grad(&s.hidden, &s.target);
+            head.sgd_step(&dw, &db, lr);
+            if steps == 0 {
+                first = loss;
+            }
+            last = loss;
+            steps += 1;
+        }
+    }
+    Ok(TrainReport {
+        steps,
+        first_loss: first,
+        last_loss: last,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +283,48 @@ mod tests {
         wm.head.weights = vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
         let next = wm.predict_next(&[0.5, -0.25], &[2.0]);
         assert_eq!(next, vec![2.5, -0.25]);
+    }
+
+    #[test]
+    fn parses_transitions_and_trains_world_model_and_action_head() {
+        let data = parse_transitions(
+            "{\"state\":[0.5,-0.25],\"action\":[2.0],\"next_state\":[2.5,-0.25]}\n{\"state\":[1.0,1.0],\"action\":[-1.0],\"next_state\":[0.0,1.0]}\n",
+        )
+        .unwrap();
+        assert_eq!(data.len(), 2);
+        assert!(parse_transitions("not-json").is_err());
+        assert!(parse_transitions("{\"state\":[],\"action\":[1],\"next_state\":[1]}").is_err());
+
+        let mut wm = LinearWorldModel::zeros(2, 1);
+        let r = train_world_model(&mut wm, &data, 200, 0.05).unwrap();
+        assert_eq!(r.steps, 400);
+        assert!(
+            r.last_loss < r.first_loss,
+            "world model loss {} -> {}",
+            r.first_loss,
+            r.last_loss
+        );
+
+        let mut head = LinearHead::zeros(2, 2);
+        let samples = vec![
+            ActionSample {
+                hidden: vec![1.0, 0.0],
+                target: vec![2.0, -1.0],
+            },
+            ActionSample {
+                hidden: vec![0.0, 1.0],
+                target: vec![-1.0, 2.0],
+            },
+        ];
+        let r = train_action_head(&mut head, &samples, 200, 0.05).unwrap();
+        assert_eq!(r.steps, 400);
+        assert!(
+            r.last_loss < r.first_loss,
+            "action head loss {} -> {}",
+            r.first_loss,
+            r.last_loss
+        );
+        assert!(train_action_head(&mut head, &[], 1, 0.1).is_err());
+        assert!(train_world_model(&mut wm, &data, 1, -0.1).is_err());
     }
 }
