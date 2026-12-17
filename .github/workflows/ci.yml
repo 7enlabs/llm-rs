@@ -21,17 +21,17 @@ jobs:
     name: linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The version is pinned in rust-toolchain.toml for the same reason the baseline exists:
       # a floating stable changes which lints clippy reports, and CI would then disagree with
       # the baseline for reasons that have nothing to do with the change under review.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-12-16
         with:
           toolchain: "1.99.0"
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
 
       # Every rule in AGENTS.md names what enforces it. These are those enforcers, in order of
       # cost: formatting, then the two scripts that read the tree, then the tests.
@@ -76,7 +76,7 @@ jobs:
       - name: docs are enforced, not prose
         run: bash scripts/check-docs.sh
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
 
@@ -108,11 +108,11 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-12-16
         with:
           toolchain: "1.99.0"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - name: it builds and runs on macOS
         run: cargo test --release --lib
       # The device log is what the A/B runs are read from, so the level it prints has to be the
@@ -128,11 +128,11 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-12-16
         with:
           toolchain: "1.99.0"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - name: it builds and runs on Windows
         run: cargo test --release --lib
       - name: the two release binaries link on Windows
