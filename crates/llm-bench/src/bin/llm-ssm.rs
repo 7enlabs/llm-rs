@@ -53,14 +53,14 @@ fn run(path: &str, arch: Option<&str>, layer: usize) -> Result<(), String> {
     let (cfg, kernel) =
         llm_core::mamba::MambaConfig::from_gguf(&g, &arch).map_err(|e| e.to_string())?;
     println!(
-        "arch {arch} inner {} state {} groups {} kernel {kernel}",
-        cfg.inner, cfg.state, cfg.groups
+        "arch {arch} inner {} state {} groups {} heads {} kernel {kernel}",
+        cfg.inner, cfg.state, cfg.groups, cfg.heads
     );
-    let l = llm_core::mamba::SsmLayer::load(&g, path, layer, cfg.inner, kernel)
+    let l = llm_core::mamba::SsmLayer::load(&g, path, layer, &cfg, kernel)
         .map_err(|e| e.to_string())?;
     println!(
-        "layer {layer}: ssm_conv1d {}x{kernel}, ssm_dt.bias {}, ssm_A {}, ssm_D {}",
-        cfg.inner,
+        "layer {layer}: ssm_conv1d {}x{kernel}, ssm_dt.bias {}, ssm_a {}, ssm_d {}",
+        cfg.conv_channels(),
         l.dt_bias.len(),
         l.a.len(),
         l.d.len()
