@@ -30,6 +30,11 @@ use llm_core::state;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+use sse::StreamItem;
+
+#[path = "llm-serve/sse.rs"]
+mod sse;
+
 #[path = "../usage.rs"]
 mod usage;
 
@@ -66,12 +71,29 @@ fn main() {
         }
     });
     for job in rx {
-        let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
-        engine.metrics.requests += 1;
-        if code != 200 {
-            engine.metrics.errors += 1;
+        match job.reply {
+            Reply::One(out) => {
+                let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
+                engine.metrics.requests += 1;
+                if code != 200 {
+                    engine.metrics.errors += 1;
+                }
+                let _ = out.send((code, payload));
+            }
+            Reply::Stream(out) => {
+                match sse::stream_request(&mut engine, &job.method, &job.route, &job.body, &out) {
+                    Ok(()) => engine.metrics.requests += 1,
+                    Err(err) => {
+                        engine.metrics.requests += 1;
+                        engine.metrics.errors += 1;
+                        let _ = out.send(StreamItem::Error(
+                            400,
+                            format!("{{\"error\":{}}}", quote(&err)),
+                        ));
+                    }
+                }
+            }
         }
-        let _ = job.out.send((code, payload));
     }
 }
 
@@ -268,7 +290,12 @@ struct Job {
     method: String,
     route: String,
     body: String,
-    out: std::sync::mpsc::Sender<(u16, String)>,
+    reply: Reply,
+}
+
+enum Reply {
+    One(std::sync::mpsc::Sender<(u16, String)>),
+    Stream(std::sync::mpsc::Sender<StreamItem>),
 }
 
 /// A parsed request: method, target, body.
@@ -291,12 +318,28 @@ fn spawn_reader(mut s: TcpStream, tx: std::sync::mpsc::Sender<Job>) {
                     .unwrap_or("/")
                     .trim_end_matches('/');
                 let is_metrics = route_path == "/metrics";
+                let wants_stream = matches!(route_path, "/v1/completions" | "/v1/chat/completions")
+                    && sse::field_bool(&body, "stream") == Some(true);
+                if wants_stream {
+                    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<StreamItem>();
+                    let job = Job {
+                        method,
+                        route: route_path.to_string(),
+                        body,
+                        reply: Reply::Stream(ev_tx),
+                    };
+                    if tx.send(job).is_err() {
+                        return;
+                    }
+                    sse::finish_stream(&mut s, ev_rx);
+                    return;
+                }
                 let (out_tx, out_rx) = std::sync::mpsc::channel();
                 let job = Job {
                     method,
                     route: route_path.to_string(),
                     body,
-                    out: out_tx,
+                    reply: Reply::One(out_tx),
                 };
                 if tx.send(job).is_err() {
                     return;
@@ -463,7 +506,7 @@ fn completions(e: &mut Engine, body: &str) -> Result<String, String> {
     if ids.len() >= ctx {
         return Err(format!("prompt is {} tokens, context is {ctx}", ids.len()));
     }
-    let g = generate(e, &ids, max_tokens, temp)?;
+    let g = generate(e, &ids, max_tokens, temp, None)?;
     Ok(format!(
         "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
         quote(&g.text),
@@ -493,7 +536,7 @@ fn chat(e: &mut Engine, body: &str) -> Result<String, String> {
     if msgs.iter().any(|(_, c)| c.is_empty()) {
         return Err("empty message content".into());
     }
-    let g = generate(e, &ids, max_tokens, temp)?;
+    let g = generate(e, &ids, max_tokens, temp, None)?;
     Ok(format!(
         "{{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"local\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
         std::time::SystemTime::now()
@@ -576,7 +619,13 @@ fn messages(body: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
-fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result<Gen, String> {
+fn generate(
+    e: &mut Engine,
+    ids: &[u32],
+    max_tokens: usize,
+    temp: f32,
+    mut on_token: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<Gen, String> {
     let ids = ids.to_vec();
     let ctx = e.ctx;
     let kv_dim = e.model.cfg.n_head_kv * e.model.cfg.head_dim;
@@ -633,6 +682,7 @@ fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result
     }
 
     let mut out_ids = Vec::new();
+    let mut sent_text = String::new();
     let mut rng = 0x9e3779b97f4a7c15u64;
     let t2 = Instant::now();
     for step in 0..max_tokens {
@@ -648,6 +698,19 @@ fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result
             break;
         }
         out_ids.push(next);
+        if let Some(cb) = on_token.as_deref_mut() {
+            let full = e.tok.decode(&out_ids);
+            let delta = match full.strip_prefix(&sent_text) {
+                Some(rest) => rest.to_string(),
+                None => full.clone(),
+            };
+            if !delta.is_empty() {
+                sent_text = full;
+                if !cb(&delta) {
+                    break;
+                }
+            }
+        }
         let pos = ids.len() + step;
         if pos >= ctx {
             break;
