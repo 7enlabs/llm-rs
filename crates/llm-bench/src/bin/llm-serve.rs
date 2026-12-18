@@ -30,6 +30,14 @@ use llm_core::state;
 use llm_core::tokenizer::Tokenizer;
 use llm_core::Gguf;
 
+use sse::StreamItem;
+
+#[path = "llm-serve/sse.rs"]
+mod sse;
+
+#[path = "llm-serve/batch.rs"]
+mod batch;
+
 #[path = "../usage.rs"]
 mod usage;
 
@@ -65,13 +73,55 @@ fn main() {
             }
         }
     });
-    for job in rx {
-        let (code, payload) = route(&mut engine, &job.method, &job.route, &job.body);
-        engine.metrics.requests += 1;
-        if code != 200 {
-            engine.metrics.errors += 1;
+    let mut batch = batch::Batcher::new(&mut engine);
+    loop {
+        let mut got = false;
+        loop {
+            match rx.try_recv() {
+                Ok(job) => {
+                    got = true;
+                    handle_job(&mut engine, &mut batch, job);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            }
         }
-        let _ = job.out.send((code, payload));
+        if !got && !batch.busy() {
+            match rx.recv() {
+                Ok(job) => handle_job(&mut engine, &mut batch, job),
+                Err(_) => return,
+            }
+        }
+        batch.step(&mut engine);
+    }
+}
+
+fn handle_job(e: &mut Engine, batch: &mut batch::Batcher, job: Job) {
+    e.metrics.requests += 1;
+    if job.method == "POST"
+        && matches!(
+            job.route.as_str(),
+            "/v1/completions" | "/v1/chat/completions"
+        )
+    {
+        batch.generation(e, job);
+        return;
+    }
+    match job.reply {
+        Reply::One(out) => {
+            let (code, payload) = route(e, &job.method, &job.route, &job.body);
+            if code != 200 {
+                e.metrics.errors += 1;
+            }
+            let _ = out.send((code, payload));
+        }
+        Reply::Stream(out) => {
+            e.metrics.errors += 1;
+            let _ = out.send(StreamItem::Error(
+                400,
+                "{\"error\":\"no such streaming route\"}".to_string(),
+            ));
+        }
     }
 }
 
@@ -171,6 +221,7 @@ fn boot(path: &str, port: u16) -> (Engine, TcpListener) {
         cache,
         i8,
         metrics: Metrics::default(),
+        workers: threads,
     };
     (engine, listener)
 }
@@ -261,6 +312,7 @@ struct Engine {
     cache: Option<PromptCache>,
     i8: Option<llm_core::model::I8Weights>,
     metrics: Metrics,
+    workers: usize,
 }
 
 /// One parsed request, handed to the engine thread with the channel its answer goes back on.
@@ -268,7 +320,12 @@ struct Job {
     method: String,
     route: String,
     body: String,
-    out: std::sync::mpsc::Sender<(u16, String)>,
+    reply: Reply,
+}
+
+enum Reply {
+    One(std::sync::mpsc::Sender<(u16, String)>),
+    Stream(std::sync::mpsc::Sender<StreamItem>),
 }
 
 /// A parsed request: method, target, body.
@@ -291,12 +348,28 @@ fn spawn_reader(mut s: TcpStream, tx: std::sync::mpsc::Sender<Job>) {
                     .unwrap_or("/")
                     .trim_end_matches('/');
                 let is_metrics = route_path == "/metrics";
+                let wants_stream = matches!(route_path, "/v1/completions" | "/v1/chat/completions")
+                    && sse::field_bool(&body, "stream") == Some(true);
+                if wants_stream {
+                    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<StreamItem>();
+                    let job = Job {
+                        method,
+                        route: route_path.to_string(),
+                        body,
+                        reply: Reply::Stream(ev_tx),
+                    };
+                    if tx.send(job).is_err() {
+                        return;
+                    }
+                    sse::finish_stream(&mut s, ev_rx);
+                    return;
+                }
                 let (out_tx, out_rx) = std::sync::mpsc::channel();
                 let job = Job {
                     method,
                     route: route_path.to_string(),
                     body,
-                    out: out_tx,
+                    reply: Reply::One(out_tx),
                 };
                 if tx.send(job).is_err() {
                     return;
@@ -376,14 +449,14 @@ fn health_json(n_embd: usize, simd: &str, workers: usize, ctx: usize) -> String 
     )
 }
 
-fn route(e: &mut Engine, method: &str, route_path: &str, body: &str) -> (u16, String) {
+fn route(e: &mut Engine, method: &str, route_path: &str, _body: &str) -> (u16, String) {
     match (method, route_path) {
         ("GET", "/health") | ("GET", "") => (
             200,
             health_json(
                 e.model.cfg.n_embd,
                 llm_core::pool::simd_level(),
-                e.pool.as_ref().map(|p| p.size()).unwrap_or(0) + 1,
+                e.workers,
                 e.ctx,
             ),
         ),
@@ -392,18 +465,6 @@ fn route(e: &mut Engine, method: &str, route_path: &str, body: &str) -> (u16, St
             200,
             r#"{"object":"list","data":[{"id":"local","object":"model","created":0,"owned_by":"7enlabs"}]}"#.to_string(),
         ),
-        ("POST", "/v1/completions") => {
-            match completions(e, body) {
-                Ok(v) => (200, v),
-                Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
-            }
-        }
-        ("POST", "/v1/chat/completions") => {
-            match chat(e, body) {
-                Ok(v) => (200, v),
-                Err(err) => (400, format!("{{\"error\":{}}}", quote(&err))),
-            }
-        }
         _ => (404, "{\"error\":\"no such route\"}".to_string()),
     }
 }
@@ -450,64 +511,6 @@ fn limits(body: &str, ctx: usize) -> Result<(usize, f32), String> {
         return Err("temperature must be between 0 and 4".into());
     }
     Ok((max_tokens, temp))
-}
-
-fn completions(e: &mut Engine, body: &str) -> Result<String, String> {
-    let ctx = e.ctx;
-    let prompt = field_str(body, "prompt").ok_or("missing \"prompt\" string")?;
-    let (max_tokens, temp) = limits(body, ctx)?;
-    let ids = e.tok.encode_prompt(&prompt);
-    if ids.is_empty() {
-        return Err("empty prompt".into());
-    }
-    if ids.len() >= ctx {
-        return Err(format!("prompt is {} tokens, context is {ctx}", ids.len()));
-    }
-    let g = generate(e, &ids, max_tokens, temp)?;
-    Ok(format!(
-        "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
-        quote(&g.text),
-        g.prompt_tokens,
-        g.cached_tokens,
-        g.completion_tokens,
-        g.prefill_s,
-        g.gen_s,
-        g.tps
-    ))
-}
-
-/// ChatML is the prompt format the tokenizer knows how to build; a model without the markers
-/// is refused by `chat_prompt`, not wrapped in a format it never saw.
-fn chat(e: &mut Engine, body: &str) -> Result<String, String> {
-    let ctx = e.ctx;
-    let (max_tokens, temp) = limits(body, ctx)?;
-    let msgs = messages(body).ok_or("missing \"messages\" array of {role, content} strings")?;
-    let turns: Vec<(&str, &str)> = msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-    let ids = e
-        .tok
-        .chat_prompt(&turns)
-        .ok_or("this model has no <|im_start|>/<|im_end|> markers for ChatML")?;
-    if ids.len() >= ctx {
-        return Err(format!("prompt is {} tokens, context is {ctx}", ids.len()));
-    }
-    if msgs.iter().any(|(_, c)| c.is_empty()) {
-        return Err("empty message content".into());
-    }
-    let g = generate(e, &ids, max_tokens, temp)?;
-    Ok(format!(
-        "{{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"local\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"prefill_seconds\":{:.3},\"seconds\":{:.3},\"tok_per_s\":{:.1}}}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        quote(&g.text),
-        g.prompt_tokens,
-        g.completion_tokens,
-        g.prompt_tokens + g.completion_tokens,
-        g.prefill_s,
-        g.gen_s,
-        g.tps
-    ))
 }
 
 /// Read the `messages` array as a flat list of {role, content} string pairs. The scanner skips
@@ -576,7 +579,13 @@ fn messages(body: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
-fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result<Gen, String> {
+fn generate(
+    e: &mut Engine,
+    ids: &[u32],
+    max_tokens: usize,
+    temp: f32,
+    mut on_token: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<Gen, String> {
     let ids = ids.to_vec();
     let ctx = e.ctx;
     let kv_dim = e.model.cfg.n_head_kv * e.model.cfg.head_dim;
@@ -633,6 +642,7 @@ fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result
     }
 
     let mut out_ids = Vec::new();
+    let mut sent_text = String::new();
     let mut rng = 0x9e3779b97f4a7c15u64;
     let t2 = Instant::now();
     for step in 0..max_tokens {
@@ -648,6 +658,19 @@ fn generate(e: &mut Engine, ids: &[u32], max_tokens: usize, temp: f32) -> Result
             break;
         }
         out_ids.push(next);
+        if let Some(cb) = on_token.as_deref_mut() {
+            let full = e.tok.decode(&out_ids);
+            let delta = match full.strip_prefix(&sent_text) {
+                Some(rest) => rest.to_string(),
+                None => full.clone(),
+            };
+            if !delta.is_empty() {
+                sent_text = full;
+                if !cb(&delta) {
+                    break;
+                }
+            }
+        }
         let pos = ids.len() + step;
         if pos >= ctx {
             break;

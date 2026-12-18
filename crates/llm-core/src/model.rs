@@ -3720,45 +3720,25 @@ impl Model {
         let mut out = Vec::with_capacity(n);
         let mut i = 0;
         while i < n {
-            let end = (i + 4).min(n);
-            let mut done = false;
-            if end - i >= 2 {
-                if let Some(p) = pool {
-                    // This is where the two biggest matmuls of a layer are dispatched: q, k and v
-                    // together, and gate with up. They were the last unnamed wait in the pass, and
-                    // they were sitting in `rest` because only `mm_batch` had a timer.
-                    let t0 = phase::enabled().then(std::time::Instant::now);
-                    let got = p.gemm_batch(m, &wide[i..end]);
-                    if let Some(t) = t0 {
-                        phase::add(&phase::BATCH, t.elapsed().as_nanos());
-                    }
-                    if let Some(v) = got {
-                        out.extend(v);
-                        done = true;
-                    }
+            let rem = n - i;
+            // Q4_K single-thread fused rows cover 2..=4 and 8 or 16; the 8/16 kernels are the
+            // only wide ones with a lane-correct body, other widths fall back.
+            if let Mat::Q4KV2(pack) = m {
+                let mut len = rem.min(16);
+                if len != 16 && len != 8 && rem > 8 {
+                    len = 8;
+                }
+                if (2..=4).contains(&len) || len == 8 || len == 16 {
+                    out.extend(crate::q4k_v2::gemm(pack, &wide[i..i + len]));
+                    i += len;
+                    continue;
                 }
             }
-            if !done {
-                // A tail of one row cannot use the four-wide kernel, and one serial matvec over the whole
-                // matrix costs more than the three padded rows that replace it: a batch of five ran 68 tok/s
-                // against 88 for a batch of three, and the only difference between them is that lone row.
-                let mut filled = false;
-                if end - i == 1 {
-                    if let Some(p) = pool {
-                        let two = [wide[i].clone(), wide[i].clone()];
-                        if let Some(v) = p.gemm_batch(m, &two) {
-                            out.push(v.into_iter().next().expect("one row"));
-                            filled = true;
-                        }
-                    }
-                }
-                if !filled {
-                    for a in &acts[i..end] {
-                        out.push(self.mm1(m, a, pool));
-                    }
-                }
+            let len = rem.min(4);
+            for a in &acts[i..i + len] {
+                out.push(self.mm1(m, a, pool));
             }
-            i = end;
+            i += len;
         }
         out
     }
