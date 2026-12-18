@@ -310,11 +310,11 @@ impl DepthwiseConv {
             row.copy_within(1.., 0);
             row[k - 1] = x[i];
             let w = &self.weight[i * k..(i + 1) * k];
-            let mut sum = self.bias[i] as f64;
+            let mut sum = 0.0f32;
             for j in 0..k {
-                sum += w[j] as f64 * row[j] as f64;
+                sum += w[j] * row[j];
             }
-            y[i] = sum as f32;
+            y[i] = sum + self.bias[i];
         }
         Ok(())
     }
