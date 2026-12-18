@@ -6080,7 +6080,10 @@ impl Model {
         #[cfg(target_arch = "x86_64")]
         if self.lora.is_none() {
             if let (Some(w), Kv::Half(c)) = (i8, &mut *kv) {
-                return self.prefill_i8(w, tokens, c, batch);
+                let t = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4);
+                return self.prefill_i8(w, tokens, c, t);
             }
         }
         self.prefill(tokens, kv, pool, batch)
