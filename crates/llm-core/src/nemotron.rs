@@ -14,7 +14,7 @@ use std::io;
 
 use crate::gguf::{Gguf, Value};
 use crate::mamba::{MambaConfig, MambaState, SsmLayer};
-use crate::model::{mat_from_tensor, rmsnorm, Mat};
+use crate::model::{mat_from_tensor, Mat};
 
 /// What runs inside one layer of a Nemotron-H stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,18 @@ impl LayerKind {
             LayerKind::Mlp => '-',
         }
     }
+}
+
+/// RMS norm with ggml's arithmetic: squares in f32, sum in double, mean rounded to
+/// f32, scale = 1/sqrt(mean + eps).
+fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mut sum = 0f64;
+    for v in x {
+        sum += (v * v) as f64;
+    }
+    let mean = (sum / x.len() as f64) as f32;
+    let scale = 1.0 / (mean + eps).sqrt();
+    x.iter().zip(w).map(|(a, b)| a * scale * b).collect()
 }
 
 fn invalid(msg: String) -> io::Error {

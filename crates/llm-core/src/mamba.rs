@@ -684,11 +684,12 @@ impl SsmLayer {
             let rows = &mut y[g * group..(g + 1) * group];
             let mut sum = 0f64;
             for &v in rows.iter() {
-                sum += v as f64 * v as f64;
+                sum += (v * v) as f64;
             }
-            let rms = (sum / group as f64 + eps as f64).sqrt() as f32;
+            let mean = (sum / group as f64) as f32;
+            let scale = 1.0 / (mean + eps).sqrt();
             for (j, v) in rows.iter_mut().enumerate() {
-                *v = *v / rms * self.norm[g * group + j];
+                *v = *v * scale * self.norm[g * group + j];
             }
         }
         Ok(())
