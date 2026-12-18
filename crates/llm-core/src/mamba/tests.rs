@@ -963,3 +963,74 @@ fn out_proj_dots_each_row_and_forward_composes_the_block() {
     assert_eq!(st1.h(), st2.h());
     assert_eq!(got.len(), 3);
 }
+
+#[test]
+fn project_keeps_the_input_projection_type_when_the_norm_tensor_is_f32() {
+    use crate::gguf::Value;
+    use crate::gguf_write::{write, File_, Tensor};
+    let path = scratch_gguf("q8proj.gguf");
+    let w = [1.0f32; 18];
+    let b = [0.0f32; 6];
+    let dt = [0.0f32; 2];
+    let a = [-1.0f32; 2];
+    let d = [1.0f32; 2];
+    let norm_w = [1.0f32, 1.0];
+    // The GGUF writer emits type 12 (Q4_K) for a quantised payload: 256 values in 144 zero bytes.
+    let proj = vec![0u8; 10 * 144];
+    let tensors = [
+        Tensor {
+            name: "blk.0.ssm_conv1d.weight",
+            dims: &[3, 6],
+            data: &w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_conv1d.bias",
+            dims: &[6],
+            data: &b,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_dt.bias",
+            dims: &[2],
+            data: &dt,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_a",
+            dims: &[2],
+            data: &a,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_d",
+            dims: &[2],
+            data: &d,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_in.weight",
+            dims: &[256, 10],
+            data: &[],
+            quantised: Some(&proj),
+        },
+        Tensor {
+            name: "blk.0.ssm_norm.weight",
+            dims: &[1, 2],
+            data: &norm_w,
+            quantised: None,
+        },
+    ];
+    write(
+        &path,
+        &File_ {
+            metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+            tensors: &tensors,
+        },
+    )
+    .unwrap();
+    let g = crate::gguf::Gguf::open(&path).unwrap();
+    let layer = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
+    let p = layer.project(&ssm_cfg(), &[0.0f32; 256]).unwrap();
+    assert_eq!((p.z.len(), p.xbc.len(), p.dt_raw.len()), (2, 6, 2));
+}

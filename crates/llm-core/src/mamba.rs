@@ -476,11 +476,11 @@ impl SsmLayer {
         // Nemotron3-Nano-4B records [3136, 17504] = 7680 + 9728 + 96, which is the split a block
         // forward pass will slice along.
         let proj = n("ssm_in.weight");
-        let info = g.tensor(&proj).ok_or_else(|| {
+        let proj_info = g.tensor(&proj).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {proj}"))
         })?;
         let want = cfg.inner + cfg.conv_channels() + cfg.heads;
-        let in_cols = match info.dims.as_slice() {
+        let in_cols = match proj_info.dims.as_slice() {
             [cols, w] if *w as usize == want => *cols as usize,
             [w, cols] if *w as usize == want => *cols as usize,
             other => {
@@ -490,19 +490,19 @@ impl SsmLayer {
                 ))
             }
         };
-        if !crate::formats::decodable(info.kind) {
+        if !crate::formats::decodable(proj_info.kind) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{proj}: type {} is not decodable", info.kind),
+                format!("{proj}: type {} is not decodable", proj_info.kind),
             ));
         }
-        let block_bytes = crate::formats::block_size(info.kind).ok_or_else(|| {
+        let block_bytes = crate::formats::block_size(proj_info.kind).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("bad kind {}", info.kind),
+                format!("bad kind {}", proj_info.kind),
             )
         })?;
-        let block_vals = crate::formats::block_values(info.kind);
+        let block_vals = crate::formats::block_values(proj_info.kind);
         if in_cols % block_vals != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -524,16 +524,16 @@ impl SsmLayer {
             ));
         }
         let norm = n("ssm_norm.weight");
-        let info = g.tensor(&norm).ok_or_else(|| {
+        let norm_info = g.tensor(&norm).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {norm}"))
         })?;
-        let n_elem: usize = info.dims.iter().map(|&d| d as usize).product();
+        let n_elem: usize = norm_info.dims.iter().map(|&d| d as usize).product();
         if n_elem != cfg.inner {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{norm} has dims {:?} ({n_elem} values), expected inner {}",
-                    info.dims, cfg.inner
+                    norm_info.dims, cfg.inner
                 ),
             ));
         }
@@ -593,7 +593,7 @@ impl SsmLayer {
             dt_bias,
             a,
             d,
-            in_kind: info.kind.to_string(),
+            in_kind: proj_info.kind.to_string(),
             in_weight: raw,
             in_cols,
             in_rows: want,
