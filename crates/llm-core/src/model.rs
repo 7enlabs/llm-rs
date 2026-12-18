@@ -665,9 +665,20 @@ impl Mat {
                 row_bytes,
             } => {
                 let xq = crate::quant::act_for_weight(kind, x);
+                let exact = if kind == "IQ4_NL" {
+                    Some(crate::quant::quantize_q8_0_ggml(x))
+                } else {
+                    None
+                };
                 let mut out = vec![0f32; *rows];
                 for r in 0..*rows {
                     let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                    if let Some(aq) = &exact {
+                        if let Some(v) = crate::quant::dot_iq4_nl_q8_0(bytes, aq) {
+                            out[r] = v;
+                            continue;
+                        }
+                    }
                     let w = crate::formats::dequant_by_name(kind, bytes)
                         .unwrap_or_else(|| vec![0f32; *cols]);
                     let mut s = 0f32;
