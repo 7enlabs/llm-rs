@@ -308,7 +308,8 @@ impl Batcher {
     fn sync_stream(&mut self, e: &mut Engine, req: GenReq, tx: Sender<StreamItem>) {
         let fmt = Fmt::new(req.chat);
         let _ = tx.send(StreamItem::Start);
-        let mut send = |delta: &str| -> bool { tx.send(StreamItem::Data(fmt.delta(delta))).is_ok() };
+        let mut send =
+            |delta: &str| -> bool { tx.send(StreamItem::Data(fmt.delta(delta))).is_ok() };
         match generate(e, &req.ids, req.max_tokens, req.temp, Some(&mut send)) {
             Ok(g) => {
                 let _ = tx.send(StreamItem::Data(fmt.final_event(&g)));
