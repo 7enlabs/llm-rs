@@ -219,10 +219,43 @@ pub fn step<'a>(
         let b = &p.b[g * dim..(g + 1) * dim];
         let c = &p.c[g * dim..(g + 1) * dim];
         let mut sum = 0f32;
-        for s in 0..dim {
-            let v = e * rows[s] + bx * b[s];
-            rows[s] = v;
-            sum += c[s] * v;
+        if dim == 128 {
+            // ggml AVX-512 scan: four independent 16-lane accumulators, four
+            // vectors per 64-state step, then its tree reduction order.
+            let mut acc = [[0.0f32; 16]; 4];
+            for base in (0..dim).step_by(64) {
+                for (j, lanes) in acc.iter_mut().enumerate() {
+                    for (lane, sum) in lanes.iter_mut().enumerate() {
+                        let s = base + j * 16 + lane;
+                        let v = e * rows[s] + bx * b[s];
+                        rows[s] = v;
+                        *sum = v.mul_add(c[s], *sum);
+                    }
+                }
+            }
+            for lane in 0..16 {
+                let a = acc[0][lane] + acc[2][lane];
+                let b = acc[1][lane] + acc[3][lane];
+                acc[0][lane] = a + b;
+            }
+            // _mm512_reduce_add_ps: 512->256->128->64->32-bit pair tree.
+            let mut v = [0.0f32; 8];
+            for lane in 0..8 {
+                v[lane] = acc[0][lane] + acc[0][lane + 8];
+            }
+            let mut w = [0.0f32; 4];
+            for lane in 0..4 {
+                w[lane] = v[lane] + v[lane + 4];
+            }
+            let a = w[0] + w[2];
+            let b = w[1] + w[3];
+            sum = a + b;
+        } else {
+            for s in 0..dim {
+                let v = e * rows[s] + bx * b[s];
+                rows[s] = v;
+                sum += c[s] * v;
+            }
         }
         y[i] = sum + d * p.x[i];
     }
@@ -330,11 +363,35 @@ pub fn softplus(v: f32) -> f32 {
     }
 }
 
+/// ggml's vectorised `ggml_v_expf` (AVX-512 path in `vec.h`), emulated with
+/// the same f32 FMA sequence so `silu` matches bit for bit.
+fn expf_ggml(x: f32) -> f32 {
+    let r = f32::from_bits(0x4b40_0000);
+    let z = x.mul_add(f32::from_bits(0x3fb8_aa3b), r);
+    let n = z - r;
+    if n < -126.0 || n > 127.0 {
+        return x.exp();
+    }
+    let b = (-n).mul_add(f32::from_bits(0x3f31_7200), x);
+    let b = (-n).mul_add(f32::from_bits(0x35bf_be8e), b);
+    let u = b * b;
+    let j = f32::from_bits(0x3c07_2010).mul_add(b, f32::from_bits(0x3d2b_9f17));
+    let j = j.mul_add(
+        u,
+        f32::from_bits(0x3e2a_af33).mul_add(b, f32::from_bits(0x3eff_fedb)),
+    );
+    let j = j.mul_add(u, f32::from_bits(0x3f7f_fff6).mul_add(b, 1.0));
+    j * f32::from_bits(((127 + n as i32) as u32) << 23)
+}
+pub(crate) fn silu_ggml(x: f32) -> f32 {
+    x / (1.0 + expf_ggml(-x))
+}
+
 /// SiLU, the activation a recorded Mamba block applies after the convolution:
 /// `v / (1 + exp(-v))`, written in place. Zero maps to zero exactly.
 pub fn silu_in_place(v: &mut [f32]) {
     for x in v.iter_mut() {
-        *x = *x / (1.0 + (-*x).exp());
+        *x = silu_ggml(*x);
     }
 }
 
@@ -688,7 +745,7 @@ impl SsmLayer {
             ));
         }
         for (v, &g) in y.iter_mut().zip(z.iter()) {
-            *v *= g / (1.0 + (-g).exp());
+            *v *= silu_ggml(g);
         }
         let group = cfg.inner / cfg.groups;
         for g in 0..cfg.groups {
