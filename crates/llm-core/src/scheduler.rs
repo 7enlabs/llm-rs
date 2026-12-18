@@ -208,6 +208,21 @@ impl Scheduler {
         self.preempted += 1;
     }
 
+    /// Drop a request that is still running or waiting and hand its blocks back. Returns false
+    /// when the id is unknown or already finished (the caller then still has its result).
+    pub fn cancel(&mut self, id: usize) -> bool {
+        if let Some(i) = self.waiting.iter().position(|(r, _)| r.id == id) {
+            self.waiting.remove(i);
+            return true;
+        }
+        if let Some(i) = self.running.iter().position(|s| s.id == id) {
+            let mut slot = self.running.swap_remove(i);
+            slot.table.clear(&mut self.pool);
+            return true;
+        }
+        false
+    }
+
     pub fn blocks_in_use(&self) -> usize {
         self.pool.blocks_in_use()
     }
@@ -371,6 +386,30 @@ mod tests {
         }
         assert_eq!(sched.blocks_in_use(), 0);
         assert_eq!(sched.preemptions(), 0);
+    }
+
+    #[test]
+    fn cancel_frees_blocks_for_running_and_waiting_requests() {
+        let model = model();
+        let mut sched = Scheduler::new(pools(&model, 8), 1, None);
+        for id in 0..2 {
+            sched
+                .submit(Request {
+                    id,
+                    prompt: vec![3, 5, 7],
+                    max_new: 40,
+                })
+                .unwrap();
+        }
+        sched.step(&model);
+        assert_eq!(sched.pending(), 2);
+        assert!(sched.blocks_in_use() > 0);
+        assert!(sched.cancel(0));
+        assert_eq!(sched.pending(), 1);
+        assert!(sched.cancel(1));
+        assert_eq!(sched.pending(), 0);
+        assert_eq!(sched.blocks_in_use(), 0);
+        assert!(!sched.cancel(1));
     }
 
     #[test]
