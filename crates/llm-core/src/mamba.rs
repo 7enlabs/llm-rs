@@ -355,6 +355,8 @@ pub struct SsmLayer {
     in_weight: Vec<u8>,
     in_cols: usize,
     in_rows: usize,
+    /// `ssm_norm.weight`, `inner` values laid out `[inner / groups, groups]` (960 x 8 in the 4B).
+    norm: Vec<f32>,
 }
 
 /// The three pieces of the input projection a Mamba-2 block needs, after `project`.
@@ -529,6 +531,8 @@ impl SsmLayer {
                 ),
             ));
         }
+        let (norm_w, _) = read_f32_flat(g, path, &norm)?;
+        expect_values("ssm_norm.weight", norm_w.len(), cfg.inner)?;
         Ok(Self {
             conv,
             dt_bias,
@@ -538,6 +542,7 @@ impl SsmLayer {
             in_weight: raw,
             in_cols,
             in_rows: want,
+            norm: norm_w,
         })
     }
 
@@ -581,6 +586,52 @@ impl SsmLayer {
             xbc: xbc.to_vec(),
             dt_raw: dt_raw.to_vec(),
         })
+    }
+
+    /// The tail of a Mamba-2 block: gate the SSM output with `silu(z)`, then a grouped RMS norm
+    /// over `inner / groups` values per group, scaled by `ssm_norm.weight`.
+    ///
+    /// Matches llama.cpp `build_mamba2_layer` (mamba-base.cpp): `ggml_swiglu_split(z, y)` is
+    /// `silu(z) * y`, then `ggml_rms_norm` on the `[inner / groups, groups]` reshape with
+    /// `ssm_norm_eps` (falling back to the model's RMS epsilon; 1e-5 in the 4B file).
+    pub fn finish(
+        &self,
+        cfg: &MambaConfig,
+        y: &mut [f32],
+        z: &[f32],
+        eps: f32,
+    ) -> Result<(), String> {
+        if y.len() != cfg.inner || z.len() != cfg.inner {
+            return Err(format!(
+                "mamba finish got y {} / z {} values, expected {}",
+                y.len(),
+                z.len(),
+                cfg.inner
+            ));
+        }
+        if self.norm.len() != cfg.inner {
+            return Err(format!(
+                "mamba finish has {} norm values, expected {}",
+                self.norm.len(),
+                cfg.inner
+            ));
+        }
+        for (v, &g) in y.iter_mut().zip(z.iter()) {
+            *v *= g / (1.0 + (-g).exp());
+        }
+        let group = cfg.inner / cfg.groups;
+        for g in 0..cfg.groups {
+            let rows = &mut y[g * group..(g + 1) * group];
+            let mut sum = 0f64;
+            for &v in rows.iter() {
+                sum += v as f64 * v as f64;
+            }
+            let rms = (sum / group as f64 + eps as f64).sqrt() as f32;
+            for (j, v) in rows.iter_mut().enumerate() {
+                *v = *v / rms * self.norm[g * group + j];
+            }
+        }
+        Ok(())
     }
 
     /// One token through the layer: depthwise conv over `xbc` (the `inner + 2*groups*state`
