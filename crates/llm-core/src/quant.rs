@@ -183,6 +183,107 @@ pub fn quantize(x: &[f32]) -> ActQ8 {
     }
 }
 
+/// ggml `quantize_row_q8_0` then dequantize: f16 scale, multiply by 127/amax,
+/// round to nearest even. This is the activation quantisation ggml applies before
+/// an `IQ4_NL` or `Q8_0` matmul.
+pub fn dequant_q8_0_ggml(x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for (b, chunk) in x.chunks(QK).enumerate() {
+        let mut amax = 0f32;
+        for v in chunk {
+            amax = amax.max(v.abs());
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let d = amax / 127.0;
+        let d = crate::dequant::f16_to_f32(crate::model::f32_to_f16(d));
+        let id = 127.0 / amax;
+        for (i, v) in chunk.iter().enumerate() {
+            let q = (*v * id).round_ties_even().clamp(-127.0, 127.0);
+            out[b * QK + i] = d * q;
+        }
+    }
+    out
+}
+
+/// ggml `quantize_row_q8_K` then dequantize: one f32 scale per 256 values, the scale
+/// taken from the signed largest-magnitude element (`-127/max`). ggml uses this
+/// activation type for the K-quants and for `IQ2_S` / `IQ3_S` matmuls.
+pub fn dequant_q8_k(x: &[f32]) -> Vec<f32> {
+    let mut out = x.to_vec();
+    for b in (0..x.len()).step_by(256) {
+        let end = (b + 256).min(x.len());
+        let mut amax = 0f32;
+        let mut max = 0f32;
+        for &v in &x[b..end] {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            for v in out[b..end].iter_mut() {
+                *v = 0.0;
+            }
+            continue;
+        }
+        let iscale = -127.0 / max;
+        let d = 1.0 / iscale;
+        for i in b..end {
+            let v = (iscale * x[i]).round_ties_even().min(127.0);
+            out[i] = d * v;
+        }
+    }
+    out
+}
+
+/// Same as [`quantize`] but with ggml's `quantize_row_q8_0` rounding: f16 scale,
+/// multiply by `127/amax`, round to nearest even.
+pub fn quantize_q8_0_ggml(x: &[f32]) -> ActQ8 {
+    let nb = x.len().div_ceil(QK);
+    let mut q = vec![0i8; nb * QK];
+    let mut d = vec![0f32; nb];
+    let mut sum = vec![0i32; nb];
+    for b in 0..nb {
+        let start = b * QK;
+        let end = (start + QK).min(x.len());
+        let mut amax = 0f32;
+        for v in &x[start..end] {
+            amax = amax.max(v.abs());
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        d[b] = crate::dequant::f16_to_f32(crate::model::f32_to_f16(amax / 127.0));
+        let id = 127.0 / amax;
+        let mut s = 0i32;
+        for i in start..end {
+            let v = (x[i] * id).round_ties_even().clamp(-127.0, 127.0) as i8;
+            q[i] = v;
+            s += v as i32;
+        }
+        sum[b] = s;
+    }
+    ActQ8 {
+        q,
+        d,
+        sum,
+        wide: std::sync::OnceLock::new(),
+    }
+}
+
+/// Activation vector as the given weight type sees it in ggml: Q8_K for the K-quants
+/// and IQ2_S/IQ3_S, Q8_0 for IQ4_NL/Q8_0, unchanged for F32/F16.
+pub fn act_for_weight(kind: &str, x: &[f32]) -> Vec<f32> {
+    match kind {
+        "Q2_K" | "Q3_K" | "Q4_K" | "Q5_K" | "Q6_K" | "IQ2_S" | "IQ3_S" => dequant_q8_k(x),
+        "Q8_0" | "IQ4_NL" => dequant_q8_0_ggml(x),
+        _ => x.to_vec(),
+    }
+}
+
 /// Dequantize back to f32, used by tests and by fallback paths.
 pub fn dequantize(a: &ActQ8) -> Vec<f32> {
     let mut out = vec![0f32; a.q.len()];
@@ -235,5 +336,40 @@ mod tests {
         let a = quantize(&[1.0, 2.0, 3.0, 4.0, 5.0]);
         let want: i32 = a.q.iter().map(|&v| v as i32).sum();
         assert_eq!(a.sum[0], want, "sum {} vs values {}", a.sum[0], want);
+    }
+}
+#[cfg(test)]
+mod ggml_act_tests {
+    use super::*;
+
+    #[test]
+    fn q8_0_ggml_keeps_a_full_scale_value_and_zeroes_an_empty_block() {
+        let mut x = vec![0f32; 32];
+        x[0] = 1.0;
+        let y = dequant_q8_0_ggml(&x);
+        assert!((y[0] - 1.0).abs() < 3e-4, "{}", y[0]);
+        assert!(y[1..].iter().all(|v| *v == 0.0));
+        assert!(dequant_q8_0_ggml(&[0f32; 32]).iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn q8_k_uses_the_signed_max_and_one_scale_per_256() {
+        let mut x = vec![0f32; 256];
+        x[0] = 2.0;
+        x[1] = -1.0;
+        let y = dequant_q8_k(&x);
+        assert!((y[0] - 2.0).abs() < 1e-5, "{}", y[0]);
+        // -127/2 * -1 = 63.5 -> nearest even 64, d = 1/(-63.5)
+        assert!((y[1] + 1.007874).abs() < 1e-4, "{}", y[1]);
+        assert!(y[2..].iter().all(|v| *v == 0.0));
+        assert!(dequant_q8_k(&[0f32; 256]).iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn a_weight_kind_picks_the_matching_activation_type() {
+        let x = vec![1.0f32, -2.0];
+        assert_eq!(act_for_weight("F32", &x), x);
+        assert_eq!(act_for_weight("IQ4_NL", &x).len(), 2);
+        assert_eq!(act_for_weight("IQ3_S", &x).len(), 2);
     }
 }

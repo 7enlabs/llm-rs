@@ -652,6 +652,36 @@ impl Mat {
         }
     }
 
+    /// Matvec with the activation quantisation ggml uses for this weight type:
+    /// Q8_0 (f16 scale, nearest even) for `IQ4_NL`/`Q8_0`, Q8_K (one scale per 256)
+    /// for the K-quants and `IQ2_S`/`IQ3_S`. F32/F16 weights keep the f32 activation.
+    pub fn gemv_ggml(&self, x: &[f32]) -> Vec<f32> {
+        match self {
+            Mat::Raw {
+                raw,
+                kind,
+                rows,
+                cols,
+                row_bytes,
+            } => {
+                let xq = crate::quant::act_for_weight(kind, x);
+                let mut out = vec![0f32; *rows];
+                for r in 0..*rows {
+                    let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
+                    let w = crate::formats::dequant_by_name(kind, bytes)
+                        .unwrap_or_else(|| vec![0f32; *cols]);
+                    let mut s = 0f32;
+                    for i in 0..*cols {
+                        s += w[i] * xq[i];
+                    }
+                    out[r] = s;
+                }
+                out
+            }
+            _ => self.gemv(&crate::quant::quantize_q8_0_ggml(x)),
+        }
+    }
+
     /// `W^T y`: the gradient of `y = W x` with respect to `x`.
     ///
     /// This exists for the backward pass (#99). It walks rows rather than columns because every layout

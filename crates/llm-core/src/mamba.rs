@@ -619,6 +619,7 @@ impl SsmLayer {
             return Err("mamba project config does not match the loaded layer".into());
         }
         let row_bytes = self.in_weight.len() / self.in_rows;
+        let xq = crate::quant::act_for_weight(&self.in_kind, x);
         let inner = self.in_rows - self.conv.channels - self.d.len();
         let mut out = Vec::with_capacity(self.in_rows);
         for r in 0..self.in_rows {
@@ -634,7 +635,7 @@ impl SsmLayer {
             }
             let mut sum = 0.0f64;
             for (i, &v) in dv.iter().enumerate() {
-                sum += v as f64 * x[i] as f64;
+                sum += v as f64 * xq[i] as f64;
             }
             out.push(sum as f32);
         }
@@ -713,6 +714,7 @@ impl SsmLayer {
             ));
         }
         let row_bytes = self.out_weight.len() / self.out_rows;
+        let yq = crate::quant::act_for_weight(&self.out_kind, y);
         let mut out = Vec::with_capacity(self.out_rows);
         for r in 0..self.out_rows {
             let bytes = &self.out_weight[r * row_bytes..(r + 1) * row_bytes];
@@ -720,7 +722,7 @@ impl SsmLayer {
                 .ok_or_else(|| format!("mamba out_proj: bad tensor {}", self.out_kind))?;
             let mut sum = 0.0f64;
             for (i, &v) in dv.iter().enumerate() {
-                sum += v as f64 * y[i] as f64;
+                sum += v as f64 * yq[i] as f64;
             }
             out.push(sum as f32);
         }
