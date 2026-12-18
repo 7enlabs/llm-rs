@@ -10,15 +10,30 @@
 //! step in a real file come after the step itself has an independent check, the way the ViT work
 //! in #218 did arithmetic, then a measured block, then the model wiring.
 
-/// Shapes of one SSM layer. `groups` divides `inner`; each group shares one B/C vector.
+/// Shapes of one SSM layer. `groups` divides `inner`, `heads` divides `inner`, and each group
+/// shares one B/C vector. `heads` is the GGUF `ssm.time_step_rank` (96 in Nemotron 3 Nano 4B),
+/// the number of `ssm_a` / `ssm_d` entries and the number of decay rates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MambaConfig {
     pub inner: usize,
     pub state: usize,
     pub groups: usize,
+    pub heads: usize,
 }
 
 impl MambaConfig {
+    /// Channels the depthwise convolution runs over: `inner + 2 * groups * state`, because in a
+    /// recorded file the convolution covers x, B and C together. Nemotron 3 Nano 4B records
+    /// `[4, 9728]` = 7680 + 2 * 8 * 128.
+    pub fn conv_channels(&self) -> usize {
+        self.inner + 2 * self.groups * self.state
+    }
+
+    /// Width of one head: `inner / heads` (80 for the 4B file).
+    pub fn head_dim(&self) -> usize {
+        self.inner / self.heads
+    }
+
     /// Reads the SSM shapes a GGUF file records under `{arch}.ssm.*`, plus the convolution
     /// kernel, which is not part of the recurrence and so stays outside this struct.
     ///
@@ -49,6 +64,7 @@ impl MambaConfig {
             inner: get("ssm.inner_size")?,
             state: get("ssm.state_size")?,
             groups: get("ssm.group_count")?,
+            heads: get("ssm.time_step_rank")?,
         };
         cfg.check()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -58,16 +74,22 @@ impl MambaConfig {
     /// Refuses a configuration whose groups do not divide `inner`, or a zero dimension: both
     /// would quietly index the wrong group instead of failing.
     pub fn check(&self) -> Result<(), String> {
-        if self.inner == 0 || self.state == 0 || self.groups == 0 {
+        if self.inner == 0 || self.state == 0 || self.groups == 0 || self.heads == 0 {
             return Err(format!(
-                "mamba config needs inner, state and groups > 0 (got {}/{}/{})",
-                self.inner, self.state, self.groups
+                "mamba config needs inner, state, groups and heads > 0 (got {}/{}/{}/{})",
+                self.inner, self.state, self.groups, self.heads
             ));
         }
         if !self.inner.is_multiple_of(self.groups) {
             return Err(format!(
                 "mamba groups {} do not divide inner {}",
                 self.groups, self.inner
+            ));
+        }
+        if !self.inner.is_multiple_of(self.heads) {
+            return Err(format!(
+                "mamba heads {} do not divide inner {}",
+                self.heads, self.inner
             ));
         }
         Ok(())
@@ -341,34 +363,36 @@ fn expect_values(name: &str, got: usize, want: usize) -> std::io::Result<()> {
 }
 
 impl SsmLayer {
-    /// Reads the SSM tensors of `blk.{layer}`.
+    /// Reads the SSM tensors of `blk.{layer}` with the shapes a recorded Nemotron 3 file uses.
     ///
-    /// `ssm_conv1d.weight` is accepted in both orders a file may store it in: `[kernel, inner]`
-    /// (the layout this module uses, tap fastest) and `[inner, kernel]`, which is transposed on
-    /// read. The two orders are not distinguishable from the name alone, so the dimensions decide
-    /// and anything else is refused rather than guessed.
+    /// Confirmed against Nemotron3-Nano-4B (IQ2_M, 263 tensors): `ssm_conv1d.weight` is
+    /// `[kernel, inner + 2 * groups * state]` (here `[4, 9728]`), `ssm_dt.bias`, `ssm_a` and
+    /// `ssm_d` have one value per head (`ssm.time_step_rank` = 96), not per channel. `ssm_a` and
+    /// `ssm_d` are stored lowercase in that file.
     ///
-    /// The sign of `ssm_A` is not checked here: a stored file may carry `A_log` and a loader that
-    /// negates it, and `step` refuses a positive decay at the point it is used.
+    /// `ssm_conv1d.weight` is accepted in both orders: `[kernel, channels]` (tap fastest, the
+    /// layout `DepthwiseConv` uses) and `[channels, kernel]`, transposed on read. Any other shape
+    /// is refused with the dims in the message.
     pub fn load(
         g: &crate::gguf::Gguf,
         path: &str,
         layer: usize,
-        inner: usize,
+        cfg: &MambaConfig,
         kernel: usize,
     ) -> std::io::Result<Self> {
         use std::io;
         let n = |s: &str| format!("blk.{layer}.{s}");
+        let channels = cfg.conv_channels();
         let (w, dims) = read_f32_flat(g, path, &n("ssm_conv1d.weight"))?;
-        expect_values("ssm_conv1d.weight", w.len(), inner * kernel)?;
+        expect_values("ssm_conv1d.weight", w.len(), channels * kernel)?;
         let weight = match dims.as_slice() {
-            [k, c] if *k == kernel as u64 && *c == inner as u64 => w,
-            [c, k] if *c == inner as u64 && *k == kernel as u64 => {
-                // stored channel-fastest: entry (c, j) sits at c + j * inner
-                let mut out = vec![0.0f32; inner * kernel];
-                for c in 0..inner {
+            [k, c] if *k == kernel as u64 && *c == channels as u64 => w,
+            [c, k] if *c == channels as u64 && *k == kernel as u64 => {
+                // stored channel-fastest: entry (c, j) sits at c + j * channels
+                let mut out = vec![0.0f32; channels * kernel];
+                for c in 0..channels {
                     for j in 0..kernel {
-                        out[c * kernel + j] = w[c + j * inner];
+                        out[c * kernel + j] = w[c + j * channels];
                     }
                 }
                 out
@@ -377,21 +401,21 @@ impl SsmLayer {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "ssm_conv1d.weight has dims {other:?}, expected [{kernel}, {inner}] or [{inner}, {kernel}]"
+                        "ssm_conv1d.weight has dims {other:?}, expected [{kernel}, {channels}] or [{channels}, {kernel}]"
                     ),
                 ))
             }
         };
         let (bias, _) = read_f32_flat(g, path, &n("ssm_conv1d.bias"))?;
-        expect_values("ssm_conv1d.bias", bias.len(), inner)?;
-        let conv = DepthwiseConv::new(inner, kernel, weight, bias)
+        expect_values("ssm_conv1d.bias", bias.len(), channels)?;
+        let conv = DepthwiseConv::new(channels, kernel, weight, bias)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let (dt_bias, _) = read_f32_flat(g, path, &n("ssm_dt.bias"))?;
-        expect_values("ssm_dt.bias", dt_bias.len(), inner)?;
-        let (a, _) = read_f32_flat(g, path, &n("ssm_A"))?;
-        expect_values("ssm_A", a.len(), inner)?;
-        let (d, _) = read_f32_flat(g, path, &n("ssm_D"))?;
-        expect_values("ssm_D", d.len(), inner)?;
+        expect_values("ssm_dt.bias", dt_bias.len(), cfg.heads)?;
+        let (a, _) = read_f32_flat(g, path, &n("ssm_a"))?;
+        expect_values("ssm_a", a.len(), cfg.heads)?;
+        let (d, _) = read_f32_flat(g, path, &n("ssm_d"))?;
+        expect_values("ssm_d", d.len(), cfg.heads)?;
         Ok(Self {
             conv,
             dt_bias,
@@ -410,6 +434,7 @@ mod tests {
             inner: 2,
             state: 2,
             groups: 1,
+            heads: 2,
         }
     }
 
@@ -481,6 +506,7 @@ mod tests {
             inner: 4,
             state: 1,
             groups: 2,
+            heads: 4,
         };
         let mut st = MambaState::new(&c);
         let x = [1.0, 1.0, 1.0, 1.0];
@@ -563,6 +589,7 @@ mod tests {
             inner: 3,
             state: 2,
             groups: 2,
+            heads: 1,
         };
         assert!(bad_cfg.check().is_err());
     }
@@ -669,32 +696,50 @@ mod tests {
         d.join(name).to_str().unwrap().to_string()
     }
 
-    /// Writes a minimal Nemotron-H-like file with one SSM block (2 channels, kernel 3).
+    /// Shapes of the fixture: inner 2, state 2, groups 1 -> 6 conv channels; 2 heads.
+    fn ssm_cfg() -> MambaConfig {
+        MambaConfig {
+            inner: 2,
+            state: 2,
+            groups: 1,
+            heads: 2,
+        }
+    }
+
+    /// Writes a minimal Nemotron-H-like file with one SSM block, using the shapes the real
+    /// Nemotron3-Nano-4B file records: conv channels = inner + 2 * groups * state (6 here), and
+    /// ssm_a / ssm_d / ssm_dt.bias sized per head (2 here).
     fn write_ssm_file(name: &str, transpose: bool) -> String {
         use crate::gguf::Value;
         use crate::gguf_write::{write, File_, Tensor};
         let path = scratch_gguf(name);
+        let (channels, kernel, heads) = (6usize, 3usize, 2usize);
         // weight[channel][tap] = channel*10 + tap
-        let mut w = vec![0.0f32; 6];
-        for c in 0..2 {
-            for j in 0..3 {
-                w[c * 3 + j] = (c * 10 + j) as f32;
+        let mut w = vec![0.0f32; channels * kernel];
+        for c in 0..channels {
+            for j in 0..kernel {
+                w[c * kernel + j] = (c * 10 + j) as f32;
             }
         }
         let w_data: Vec<f32> = if transpose {
-            // store channel-fastest: entry (c, j) at c + j*2
-            let mut out = vec![0.0f32; 6];
-            for c in 0..2 {
-                for j in 0..3 {
-                    out[c + j * 2] = w[c * 3 + j];
+            // store channel-fastest: entry (c, j) at c + j*channels
+            let mut out = vec![0.0f32; channels * kernel];
+            for c in 0..channels {
+                for j in 0..kernel {
+                    out[c + j * channels] = w[c * kernel + j];
                 }
             }
             out
         } else {
             w
         };
-        let dims: [u64; 2] = if transpose { [2, 3] } else { [3, 2] };
-        let bias = [1.0f32, 0.0];
+        let dims: [u64; 2] = if transpose {
+            [channels as u64, kernel as u64]
+        } else {
+            [kernel as u64, channels as u64]
+        };
+        let mut bias = vec![0.0f32; channels];
+        bias[0] = 1.0;
         let dt = [0.1f32, 0.2];
         let a = [-1.0f32, -2.0];
         let d = [0.0f32, 1.0];
@@ -708,25 +753,25 @@ mod tests {
             },
             Tensor {
                 name: "blk.0.ssm_conv1d.bias",
-                dims: &[2],
+                dims: &[channels as u64],
                 data: &bias,
                 quantised: None,
             },
             Tensor {
                 name: "blk.0.ssm_dt.bias",
-                dims: &[2],
+                dims: &[heads as u64],
                 data: &dt,
                 quantised: None,
             },
             Tensor {
-                name: "blk.0.ssm_A",
-                dims: &[2],
+                name: "blk.0.ssm_a",
+                dims: &[1, heads as u64],
                 data: &a,
                 quantised: None,
             },
             Tensor {
-                name: "blk.0.ssm_D",
-                dims: &[2],
+                name: "blk.0.ssm_d",
+                dims: &[1, heads as u64],
                 data: &d,
                 quantised: None,
             },
@@ -742,8 +787,8 @@ mod tests {
         path
     }
 
-    fn conv_step3(c: &mut DepthwiseConv, x: [f32; 2]) -> [f32; 2] {
-        let mut y = [0.0; 2];
+    fn conv_step(c: &mut DepthwiseConv, x: [f32; 6]) -> [f32; 6] {
+        let mut y = [0.0; 6];
         c.step(&x, &mut y).unwrap();
         y
     }
@@ -752,11 +797,17 @@ mod tests {
     fn a_file_with_ssm_tensors_loads_its_layer() {
         let path = write_ssm_file("one.gguf", false);
         let g = crate::gguf::Gguf::open(&path).unwrap();
-        let mut l = SsmLayer::load(&g, &path, 0, 2, 3).unwrap();
-        // weight[0] = [0,1,2], bias 1: hist [0,0,1] -> 2*1 + 1 = 3; channel 1 sees zeros -> 0
-        assert_eq!(conv_step3(&mut l.conv, [1.0, 0.0]), [3.0, 0.0]);
-        // c0 hist [0,1,0] -> 1*1 + bias 1 = 2; c1 hist [0,0,0] -> 0
-        assert_eq!(conv_step3(&mut l.conv, [0.0, 0.0]), [2.0, 0.0]);
+        let mut l = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
+        // channel 0 weight [0,1,2], bias 1: hist [0,0,1] -> 2*1 + 1 = 3; other channels see zeros
+        assert_eq!(
+            conv_step(&mut l.conv, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        // c0 hist [0,1,0] -> 1*1 + bias 1 = 2
+        assert_eq!(
+            conv_step(&mut l.conv, [0.0; 6]),
+            [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
         assert_eq!(l.dt_bias, [0.1, 0.2]);
         assert_eq!(l.a, [-1.0, -2.0]);
         assert_eq!(l.d, [0.0, 1.0]);
@@ -766,9 +817,15 @@ mod tests {
     fn the_transposed_conv_layout_lands_the_same_weights() {
         let path = write_ssm_file("transposed.gguf", true);
         let g = crate::gguf::Gguf::open(&path).unwrap();
-        let mut l = SsmLayer::load(&g, &path, 0, 2, 3).unwrap();
-        assert_eq!(conv_step3(&mut l.conv, [1.0, 0.0]), [3.0, 0.0]);
-        assert_eq!(conv_step3(&mut l.conv, [0.0, 0.0]), [2.0, 0.0]);
+        let mut l = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
+        assert_eq!(
+            conv_step(&mut l.conv, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            conv_step(&mut l.conv, [0.0; 6]),
+            [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
     }
 
     #[test]
@@ -776,10 +833,10 @@ mod tests {
         use crate::gguf::Value;
         use crate::gguf_write::{write, File_, Tensor};
         let path = scratch_gguf("missing.gguf");
-        let data = [1.0f32; 6];
+        let data = [1.0f32; 18];
         let tensors = [Tensor {
             name: "blk.0.ssm_conv1d.weight",
-            dims: &[3, 2],
+            dims: &[3, 6],
             data: &data,
             quantised: None,
         }];
@@ -792,7 +849,7 @@ mod tests {
         )
         .unwrap();
         let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = SsmLayer::load(&g, &path, 0, 2, 3).unwrap_err();
+        let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(err.to_string().contains("ssm_conv1d.bias"), "{err}");
     }
@@ -802,10 +859,10 @@ mod tests {
         use crate::gguf::Value;
         use crate::gguf_write::{write, File_, Tensor};
         let path = scratch_gguf("baddims.gguf");
-        let data = [1.0f32; 6];
+        let data = [1.0f32; 18];
         let tensors = [Tensor {
             name: "blk.0.ssm_conv1d.weight",
-            dims: &[6],
+            dims: &[18],
             data: &data,
             quantised: None,
         }];
@@ -818,7 +875,7 @@ mod tests {
         )
         .unwrap();
         let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = SsmLayer::load(&g, &path, 0, 2, 3).unwrap_err();
+        let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
         assert!(err.to_string().contains("dims"), "{err}");
     }
 
@@ -847,6 +904,7 @@ mod tests {
                 ("nemotron_h.ssm.inner_size", Value::U(16)),
                 ("nemotron_h.ssm.state_size", Value::U(8)),
                 ("nemotron_h.ssm.group_count", Value::U(2)),
+                ("nemotron_h.ssm.time_step_rank", Value::U(8)),
             ],
         );
         let g = crate::gguf::Gguf::open(&path).unwrap();
@@ -856,7 +914,8 @@ mod tests {
             MambaConfig {
                 inner: 16,
                 state: 8,
-                groups: 2
+                groups: 2,
+                heads: 8
             }
         );
         assert_eq!(kernel, 4);
@@ -884,6 +943,7 @@ mod tests {
                 ("nemotron_h.ssm.inner_size", Value::U(7)),
                 ("nemotron_h.ssm.state_size", Value::U(8)),
                 ("nemotron_h.ssm.group_count", Value::U(2)),
+                ("nemotron_h.ssm.time_step_rank", Value::U(1)),
             ],
         );
         let g = crate::gguf::Gguf::open(&path).unwrap();

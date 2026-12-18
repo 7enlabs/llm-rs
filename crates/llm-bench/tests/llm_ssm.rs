@@ -3,9 +3,10 @@
 //! `std::env` appears here only to locate the binary under test (`current_exe`) and a scratch
 //! directory (`temp_dir`), the same allowance `llm_gen.rs` uses.
 //!
-//! The fixture is a metadata-only Nemotron-H-like GGUF with one SSM block written by
-//! `gguf_write`, read back through the real reader and the real binary. It proves the probe names
-//! what it found and fails with the tensor name when one is missing.
+//! The fixture follows the shapes a real Nemotron3-Nano-4B file records: conv channels =
+//! inner + 2 * groups * state, and ssm_a / ssm_d / ssm_dt.bias sized per head
+//! (`ssm.time_step_rank`). It is metadata plus one F32 SSM block written by `gguf_write`, read
+//! back through the real reader and the real binary.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,46 +29,49 @@ fn ssm_bin() -> PathBuf {
 
 fn fixture(dir: &Path, with_tensors: bool) -> PathBuf {
     let path = dir.join("ssm.gguf");
+    let (inner, state, groups, heads, kernel) = (2usize, 2usize, 1usize, 2usize, 3usize);
+    let channels = inner + 2 * groups * state;
     let meta = [
         ("general.architecture", Value::Str("nemotron_h".into())),
-        ("nemotron_h.ssm.conv_kernel", Value::U(3)),
-        ("nemotron_h.ssm.inner_size", Value::U(2)),
-        ("nemotron_h.ssm.state_size", Value::U(2)),
-        ("nemotron_h.ssm.group_count", Value::U(1)),
+        ("nemotron_h.ssm.conv_kernel", Value::U(kernel as u64)),
+        ("nemotron_h.ssm.inner_size", Value::U(inner as u64)),
+        ("nemotron_h.ssm.state_size", Value::U(state as u64)),
+        ("nemotron_h.ssm.group_count", Value::U(groups as u64)),
+        ("nemotron_h.ssm.time_step_rank", Value::U(heads as u64)),
     ];
-    let w = [0.0f32; 6];
-    let b = [0.0f32; 2];
-    let dt = [0.0f32; 2];
-    let a = [-1.0f32; 2];
-    let d = [1.0f32; 2];
+    let w = vec![0.0f32; channels * kernel];
+    let b = vec![0.0f32; channels];
+    let dt = vec![0.0f32; heads];
+    let a = vec![-1.0f32; heads];
+    let d = vec![1.0f32; heads];
     let tensors = [
         Tensor {
             name: "blk.0.ssm_conv1d.weight",
-            dims: &[3, 2],
+            dims: &[kernel as u64, channels as u64],
             data: &w,
             quantised: None,
         },
         Tensor {
             name: "blk.0.ssm_conv1d.bias",
-            dims: &[2],
+            dims: &[channels as u64],
             data: &b,
             quantised: None,
         },
         Tensor {
             name: "blk.0.ssm_dt.bias",
-            dims: &[2],
+            dims: &[heads as u64],
             data: &dt,
             quantised: None,
         },
         Tensor {
-            name: "blk.0.ssm_A",
-            dims: &[2],
+            name: "blk.0.ssm_a",
+            dims: &[1, heads as u64],
             data: &a,
             quantised: None,
         },
         Tensor {
-            name: "blk.0.ssm_D",
-            dims: &[2],
+            name: "blk.0.ssm_d",
+            dims: &[1, heads as u64],
             data: &d,
             quantised: None,
         },
@@ -106,11 +110,11 @@ fn the_probe_prints_the_shapes_and_the_tensors_it_found() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("arch nemotron_h inner 2 state 2 groups 1 kernel 3"),
+        stdout.contains("arch nemotron_h inner 2 state 2 groups 1 heads 2 kernel 3"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("layer 0: ssm_conv1d 2x3, ssm_dt.bias 2, ssm_A 2, ssm_D 2"),
+        stdout.contains("layer 0: ssm_conv1d 6x3, ssm_dt.bias 2, ssm_a 2, ssm_d 2"),
         "{stdout}"
     );
     let _ = std::fs::remove_dir_all(&dir);
