@@ -48,6 +48,7 @@ pub mod media;
 pub mod mmap;
 pub mod model;
 pub mod mxfp4;
+pub mod nemotron;
 pub mod nvfp4;
 pub mod opd;
 pub mod pack;
