@@ -326,7 +326,7 @@ pub fn softplus(v: f32) -> f32 {
     if v > 20.0 {
         v
     } else {
-        (1.0 + v.exp()).ln()
+        v.exp().ln_1p()
     }
 }
 
@@ -726,10 +726,20 @@ impl SsmLayer {
             ));
         }
         let row_bytes = self.out_weight.len() / self.out_rows;
+        let (q8k, d8k) = if self.out_kind == "IQ2_S" {
+            let (q, d) = crate::quant::quantize_q8_k(y);
+            (Some(q), Some(d))
+        } else {
+            (None, None)
+        };
         let yq = crate::quant::act_for_weight(&self.out_kind, y);
         let mut out = Vec::with_capacity(self.out_rows);
         for r in 0..self.out_rows {
             let bytes = &self.out_weight[r * row_bytes..(r + 1) * row_bytes];
+            if let (Some(q), Some(d)) = (&q8k, &d8k) {
+                out.push(crate::iq2s::dot_iq2_s_q8_k(bytes, q, d));
+                continue;
+            }
             let dv = crate::formats::dequant_by_name(&self.out_kind, bytes)
                 .ok_or_else(|| format!("mamba out_proj: bad tensor {}", self.out_kind))?;
             let mut sum = 0.0f64;

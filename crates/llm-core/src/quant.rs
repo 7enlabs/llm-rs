@@ -239,6 +239,36 @@ pub fn dequant_q8_k(x: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Quantise `x` into ggml's `block_q8_K` layout: one f32 scale per 256 values,
+/// signed scale `iscale = -127 / max` where `max` is the signed maximum, and
+/// `qs = round_ties_even(iscale * x)`. Returns the int8 values and block scales.
+pub fn quantize_q8_k(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
+    let mut q = vec![0i8; x.len()];
+    let mut d = vec![0f32; x.len().div_ceil(256)];
+    for (bi, b) in (0..x.len()).step_by(256).enumerate() {
+        let end = (b + 256).min(x.len());
+        let mut amax = 0f32;
+        let mut max = 0f32;
+        for &v in &x[b..end] {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let iscale = -127.0 / max;
+        d[bi] = 1.0 / iscale;
+        for i in b..end {
+            let v = (iscale * x[i]).round_ties_even().clamp(-127.0, 127.0);
+            q[i] = v as i8;
+        }
+    }
+    (q, d)
+}
+
 /// Same as [`quantize`] but with ggml's `quantize_row_q8_0` rounding: f16 scale,
 /// multiply by `127/amax`, round to nearest even.
 pub fn quantize_q8_0_ggml(x: &[f32]) -> ActQ8 {
