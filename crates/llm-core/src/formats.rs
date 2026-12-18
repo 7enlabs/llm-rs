@@ -17,6 +17,7 @@ pub const Q5_1_SIZE: usize = 24;
 pub const Q8_1_SIZE: usize = 36;
 pub const Q8_K_SIZE: usize = 292;
 pub const IQ2_S_SIZE: usize = crate::iq2s::IQ2_S_SIZE;
+pub const IQ3_S_SIZE: usize = crate::iq3s::IQ3_S_SIZE;
 
 fn f16(b: &[u8], off: usize) -> f32 {
     f16_to_f32(u16::from_le_bytes([b[off], b[off + 1]]))
@@ -306,6 +307,7 @@ pub fn block_size(kind: &str) -> Option<usize> {
         "Q6_K" => Q6_K_SIZE,
         "Q8_K" => Q8_K_SIZE,
         "IQ2_S" => IQ2_S_SIZE,
+        "IQ3_S" => IQ3_S_SIZE,
         // 17 bytes: one unsigned exponent scale plus 16 packed nibbles. See `crate::mxfp4`.
         "MXFP4" => crate::mxfp4::BLOCK_SIZE,
         // 36 bytes: four unsigned E4M3 scales plus 32 packed nibbles, 64 values. See `crate::nvfp4`.
@@ -318,7 +320,7 @@ pub fn block_size(kind: &str) -> Option<usize> {
 pub fn block_values(kind: &str) -> usize {
     match kind {
         "F32" | "F16" => 1,
-        "Q2_K" | "Q3_K" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_K" | "IQ2_S" => QK_K,
+        "Q2_K" | "Q3_K" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_K" | "IQ2_S" | "IQ3_S" => QK_K,
         "MXFP4" => crate::mxfp4::QK,
         "NVFP4" => crate::nvfp4::QK,
         _ => QK_SMALL,
@@ -348,6 +350,7 @@ pub fn decodable(kind: &str) -> bool {
             | "Q5_K"
             | "Q6_K"
             | "IQ2_S"
+            | "IQ3_S"
             | "MXFP4"
             | "NVFP4"
     )
@@ -385,6 +388,7 @@ pub fn dequant_by_name(kind: &str, data: &[u8]) -> Option<Vec<f32>> {
         "Q5_K" => Some(dequant_q5_k(data)),
         "Q6_K" => Some(crate::dequant::dequant_q6_k(data)),
         "IQ2_S" => Some(crate::iq2s::dequantize(data)),
+        "IQ3_S" => Some(crate::iq3s::dequantize(data)),
         _ => None,
     }
 }
@@ -413,6 +417,7 @@ mod tests {
             ("Q5_1", Q5_1_SIZE, 32),
             ("Q8_1", Q8_1_SIZE, 32),
             ("IQ2_S", IQ2_S_SIZE, 256),
+            ("IQ3_S", IQ3_S_SIZE, 256),
         ]
     }
 
