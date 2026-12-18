@@ -218,13 +218,13 @@ pub fn step<'a>(
         let rows = &mut state.h[i * dim..(i + 1) * dim];
         let b = &p.b[g * dim..(g + 1) * dim];
         let c = &p.c[g * dim..(g + 1) * dim];
-        let mut sum = 0f64;
+        let mut sum = 0f32;
         for s in 0..dim {
             let v = e * rows[s] + bx * b[s];
             rows[s] = v;
-            sum += c[s] as f64 * v as f64;
+            sum += c[s] * v;
         }
-        y[i] = sum as f32 + d * p.x[i];
+        y[i] = sum + d * p.x[i];
     }
     Ok(y)
 }
@@ -620,10 +620,21 @@ impl SsmLayer {
         }
         let row_bytes = self.in_weight.len() / self.in_rows;
         let xq = crate::quant::act_for_weight(&self.in_kind, x);
+        let exact_iq4 = if self.in_kind == "IQ4_NL" {
+            Some(crate::quant::quantize_q8_0_ggml(x))
+        } else {
+            None
+        };
         let inner = self.in_rows - self.conv.channels - self.d.len();
         let mut out = Vec::with_capacity(self.in_rows);
         for r in 0..self.in_rows {
             let bytes = &self.in_weight[r * row_bytes..(r + 1) * row_bytes];
+            if let Some(aq) = &exact_iq4 {
+                if let Some(v) = crate::quant::dot_iq4_nl_q8_0(bytes, aq) {
+                    out.push(v);
+                    continue;
+                }
+            }
             let dv = crate::formats::dequant_by_name(&self.in_kind, bytes)
                 .ok_or_else(|| format!("mamba project: bad tensor {}", self.in_kind))?;
             if dv.len() != self.in_cols {
@@ -684,11 +695,12 @@ impl SsmLayer {
             let rows = &mut y[g * group..(g + 1) * group];
             let mut sum = 0f64;
             for &v in rows.iter() {
-                sum += v as f64 * v as f64;
+                sum += (v * v) as f64;
             }
-            let rms = (sum / group as f64 + eps as f64).sqrt() as f32;
+            let mean = (sum / group as f64) as f32;
+            let scale = 1.0 / (mean + eps).sqrt();
             for (j, v) in rows.iter_mut().enumerate() {
-                *v = *v / rms * self.norm[g * group + j];
+                *v = *v * scale * self.norm[g * group + j];
             }
         }
         Ok(())
