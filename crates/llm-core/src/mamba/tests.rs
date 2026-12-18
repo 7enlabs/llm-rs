@@ -790,3 +790,81 @@ fn project_does_the_row_dot_and_splits_z_xbc_dt() {
     let err = layer.project(&ssm_cfg(), &[1.0]).unwrap_err();
     assert!(err.contains("input features"), "{err}");
 }
+
+#[test]
+fn finish_gates_with_silu_z_then_applies_the_grouped_rms_norm() {
+    use crate::gguf::Value;
+    use crate::gguf_write::{write, File_, Tensor};
+    let path = scratch_gguf("finish.gguf");
+    let w = [1.0f32; 18];
+    let b = [0.0f32; 6];
+    let dt = [0.0f32; 2];
+    let a = [-1.0f32; 2];
+    let d = [1.0f32; 2];
+    let proj_w = [0.0f32; 30];
+    let norm_w = [2.0f32, 3.0];
+    let tensors = [
+        Tensor {
+            name: "blk.0.ssm_conv1d.weight",
+            dims: &[3, 6],
+            data: &w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_conv1d.bias",
+            dims: &[6],
+            data: &b,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_dt.bias",
+            dims: &[2],
+            data: &dt,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_a",
+            dims: &[2],
+            data: &a,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_d",
+            dims: &[2],
+            data: &d,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_in.weight",
+            dims: &[3, 10],
+            data: &proj_w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_norm.weight",
+            dims: &[1, 2],
+            data: &norm_w,
+            quantised: None,
+        },
+    ];
+    write(
+        &path,
+        &File_ {
+            metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+            tensors: &tensors,
+        },
+    )
+    .unwrap();
+    let g = crate::gguf::Gguf::open(&path).unwrap();
+    let layer = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
+    let mut y = [1.0f32, 2.0];
+    let z = [1.0f32, 1.0];
+    layer.finish(&ssm_cfg(), &mut y, &z, 1e-5).unwrap();
+    // silu(1) = 0.7310586; rms of [0.7310586, 1.4621172] with eps 1e-5 = 1.155909
+    assert!((y[0] - 1.26494).abs() < 5e-4, "{}", y[0]);
+    assert!((y[1] - 3.79472).abs() < 5e-4, "{}", y[1]);
+    assert!(layer
+        .finish(&ssm_cfg(), &mut y[..1], &z, 1e-5)
+        .unwrap_err()
+        .contains("expected 2"));
+}
