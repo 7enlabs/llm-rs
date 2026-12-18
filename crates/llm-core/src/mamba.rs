@@ -357,6 +357,12 @@ pub struct SsmLayer {
     in_rows: usize,
     /// `ssm_norm.weight`, `inner` values laid out `[inner / groups, groups]` (960 x 8 in the 4B).
     norm: Vec<f32>,
+    /// `ssm_out.weight`, kept in its stored type when the file has it (IQ2_S in the 4B, which is
+    /// not decodable yet, so `out_proj` refuses it by name).
+    out_kind: String,
+    out_weight: Vec<u8>,
+    out_cols: usize,
+    out_rows: usize,
 }
 
 /// The three pieces of the input projection a Mamba-2 block needs, after `project`.
@@ -533,6 +539,55 @@ impl SsmLayer {
         }
         let (norm_w, _) = read_f32_flat(g, path, &norm)?;
         expect_values("ssm_norm.weight", norm_w.len(), cfg.inner)?;
+        let out = n("ssm_out.weight");
+        let (out_kind, out_weight, out_cols, out_rows) = match g.tensor(&out) {
+            None => (String::new(), Vec::new(), 0, 0),
+            Some(info) => {
+                let (cols, rows) = match info.dims.as_slice() {
+                    [c, r] if *c as usize == cfg.inner => (*c as usize, *r as usize),
+                    [r, c] if *c as usize == cfg.inner => (*c as usize, *r as usize),
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{out} has dims {other:?}, expected one of them to be inner {}",
+                                cfg.inner
+                            ),
+                        ))
+                    }
+                };
+                if !crate::formats::decodable(info.kind) {
+                    (info.kind.to_string(), Vec::new(), cols, rows)
+                } else {
+                    let bs = crate::formats::block_size(info.kind).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("bad kind {}", info.kind),
+                        )
+                    })?;
+                    let bv = crate::formats::block_values(info.kind);
+                    if cols % bv != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{out}: inner {cols} is not a multiple of block size {bv}"),
+                        ));
+                    }
+                    let row_bytes = bs * (cols / bv);
+                    let raw = g.read_tensor(path, &out)?;
+                    if raw.len() != rows * row_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{out}: read {} bytes, expected {}",
+                                raw.len(),
+                                rows * row_bytes
+                            ),
+                        ));
+                    }
+                    (info.kind.to_string(), raw, cols, rows)
+                }
+            }
+        };
         Ok(Self {
             conv,
             dt_bias,
@@ -543,6 +598,10 @@ impl SsmLayer {
             in_cols,
             in_rows: want,
             norm: norm_w,
+            out_kind,
+            out_weight,
+            out_cols,
+            out_rows,
         })
     }
 
@@ -632,6 +691,55 @@ impl SsmLayer {
             }
         }
         Ok(())
+    }
+
+    /// `ssm_out @ y`: the block's output projection. Refuses a type that is not decodable
+    /// (IQ2_S in the 4B file) and a file without `ssm_out.weight`.
+    pub fn out_proj(&self, y: &[f32]) -> Result<Vec<f32>, String> {
+        if self.out_rows == 0 {
+            return Err("mamba out_proj: the file has no ssm_out.weight".into());
+        }
+        if !crate::formats::decodable(&self.out_kind) {
+            return Err(format!(
+                "mamba out_proj: ssm_out type {} is not decodable",
+                self.out_kind
+            ));
+        }
+        if y.len() != self.out_cols {
+            return Err(format!(
+                "mamba out_proj got y {} values, expected {}",
+                y.len(),
+                self.out_cols
+            ));
+        }
+        let row_bytes = self.out_weight.len() / self.out_rows;
+        let mut out = Vec::with_capacity(self.out_rows);
+        for r in 0..self.out_rows {
+            let bytes = &self.out_weight[r * row_bytes..(r + 1) * row_bytes];
+            let dv = crate::formats::dequant_by_name(&self.out_kind, bytes)
+                .ok_or_else(|| format!("mamba out_proj: bad tensor {}", self.out_kind))?;
+            let mut sum = 0.0f64;
+            for (i, &v) in dv.iter().enumerate() {
+                sum += v as f64 * y[i] as f64;
+            }
+            out.push(sum as f32);
+        }
+        Ok(out)
+    }
+
+    /// One token through the whole block: `project`, `step_token`, `finish`, `out_proj`.
+    pub fn forward(
+        &mut self,
+        cfg: &MambaConfig,
+        state: &mut MambaState,
+        x: &[f32],
+        eps: f32,
+    ) -> Result<Vec<f32>, String> {
+        let p = self.project(cfg, x)?;
+        let mut y = vec![0.0f32; cfg.inner];
+        self.step_token(state, cfg, &p.xbc, &p.dt_raw, &mut y)?;
+        self.finish(cfg, &mut y, &p.z, eps)?;
+        self.out_proj(&y)
     }
 
     /// One token through the layer: depthwise conv over `xbc` (the `inner + 2*groups*state`
