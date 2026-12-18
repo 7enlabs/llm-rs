@@ -132,7 +132,10 @@ impl Batcher {
         // The scheduler decodes on the caller's thread: the worker pool on this 4-vCPU box
         // measured slower than one thread for these small matmuls, and the fused Q4_K rows and
         // the single-thread Q6_K path both run without it.
-        let sched = Scheduler::new(kv, MAX_RUNNING, eos);
+        let mut sched = Scheduler::new(kv, MAX_RUNNING, eos);
+        if e.workers > 1 {
+            sched = sched.with_compute(llm_core::pool::Pool::new(e.workers));
+        }
         let enabled = e.model.gemma.is_none() && e.model.phi2.is_none() && e.model.ds2.is_none();
         Batcher {
             sched,
