@@ -114,6 +114,21 @@ pub struct Config {
     pub mem_available: Option<u64>,
 }
 
+fn avx512_for_i8() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 fn read() -> Config {
     Config {
         threads: std::env::var("LLM_RS_THREADS")
@@ -159,9 +174,10 @@ fn read() -> Config {
         embd_f32: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("f32"),
         embd_q4: std::env::var("LLM_RS_EMBD_KIND").ok().as_deref() == Some("q4"),
         down_q5: std::env::var("LLM_RS_DOWN_Q5").ok().as_deref() == Some("1"),
-        i8_prefill: std::env::var("LLM_RS_I8")
-            .map(|v| v == "1")
-            .unwrap_or(false),
+        i8_prefill: match std::env::var("LLM_RS_I8") {
+            Ok(v) => v == "1",
+            Err(_) => avx512_for_i8(),
+        },
         kv_packed: std::env::var("LLM_RS_KV").ok().as_deref() == Some("k8v4"),
         pipe: std::env::var("LLM_RS_PIPE").ok().as_deref() == Some("1"),
         q6_to_q4: match std::env::var("LLM_RS_Q6_TO_Q4").ok().as_deref() {
