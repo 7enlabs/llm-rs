@@ -218,13 +218,13 @@ pub fn step<'a>(
         let rows = &mut state.h[i * dim..(i + 1) * dim];
         let b = &p.b[g * dim..(g + 1) * dim];
         let c = &p.c[g * dim..(g + 1) * dim];
-        let mut sum = 0f64;
+        let mut sum = 0f32;
         for s in 0..dim {
             let v = e * rows[s] + bx * b[s];
             rows[s] = v;
-            sum += c[s] as f64 * v as f64;
+            sum += c[s] * v;
         }
-        y[i] = sum as f32 + d * p.x[i];
+        y[i] = sum + d * p.x[i];
     }
     Ok(y)
 }
