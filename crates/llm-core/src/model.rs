@@ -3732,6 +3732,16 @@ impl Model {
         let mut i = 0;
         while i < n {
             let rem = n - i;
+            if let Some(p) = pool {
+                let len = rem.min(4);
+                if len >= 2 {
+                    if let Some(v) = p.gemm_batch(m, &wide[i..i + len]) {
+                        out.extend(v);
+                        i += len;
+                        continue;
+                    }
+                }
+            }
             // Q4_K single-thread fused rows cover 2..=4 and 8 or 16; the 8/16 kernels are the
             // only wide ones with a lane-correct body, other widths fall back.
             if let Mat::Q4KV2(pack) = m {
