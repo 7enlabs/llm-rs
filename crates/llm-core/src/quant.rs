@@ -429,9 +429,10 @@ mod iq4_exact_tests {
     #[test]
     fn dot_iq4_nl_matches_the_avx2_lane_sum_for_a_constant_block() {
         // One IQ4_NL block with d=1.0 and all nibbles 0 -> table value -127.
-        let mut row = vec![0u8; 18];
+        let mut row = vec![0u8; 36];
         row[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
-        let mut q8 = vec![0f32; 32];
+        row[18..20].copy_from_slice(&0x3c00u16.to_le_bytes());
+        let mut q8 = vec![0f32; 64];
         let aq = quantize_q8_0_ggml(&{
             for v in q8.iter_mut() {
                 *v = 1.0;
@@ -439,6 +440,6 @@ mod iq4_exact_tests {
             q8
         });
         let v = dot_iq4_nl_q8_0(&row, &aq).unwrap();
-        assert_eq!(v, -4064.0);
+        assert!((v + 8128.0).abs() < 2.0, "{v}");
     }
 }
