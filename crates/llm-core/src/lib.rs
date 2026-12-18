@@ -42,6 +42,7 @@ pub mod lfm3_chat;
 pub mod lfm3_image;
 pub mod lfm3_vl;
 pub mod lora;
+pub mod mamba;
 pub mod media;
 pub mod mmap;
 pub mod model;
