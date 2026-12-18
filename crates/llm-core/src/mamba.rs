@@ -320,6 +320,16 @@ impl DepthwiseConv {
     }
 }
 
+/// Softplus, the transform a recorded Mamba block applies to the head step input:
+/// `ln(1 + exp(v))`, linear above 20 so it cannot overflow.
+pub fn softplus(v: f32) -> f32 {
+    if v > 20.0 {
+        v
+    } else {
+        (1.0 + v.exp()).ln()
+    }
+}
+
 /// SiLU, the activation a recorded Mamba block applies after the convolution:
 /// `v / (1 + exp(-v))`, written in place. Zero maps to zero exactly.
 pub fn silu_in_place(v: &mut [f32]) {
@@ -470,6 +480,56 @@ impl SsmLayer {
             a,
             d,
         })
+    }
+
+    /// One token through the layer: depthwise conv over `xbc` (the `inner + 2*groups*state`
+    /// channels), SiLU, split into x / B / C, `dt = softplus(dt_raw + dt_bias)` per head, then
+    /// `step`. `xbc` is the token's input to the conv (before it), already projected; `dt_raw`
+    /// is the head projection before its bias. Writes `inner` outputs to `y`.
+    ///
+    /// The x / B / C order inside the conv channels is the Mamba-2 layout (x first, then B,
+    /// then C); the 4B file's widths (7680 + 1024 + 1024 = 9728) agree with it, but no forward
+    /// pass against another implementation has checked the order yet.
+    pub fn step_token(
+        &mut self,
+        state: &mut MambaState,
+        cfg: &MambaConfig,
+        xbc: &[f32],
+        dt_raw: &[f32],
+        y: &mut [f32],
+    ) -> Result<(), String> {
+        let channels = self.conv.channels;
+        if xbc.len() != channels {
+            return Err(format!(
+                "mamba step_token got xbc {} values, expected {channels}",
+                xbc.len()
+            ));
+        }
+        if dt_raw.len() != cfg.heads {
+            return Err(format!(
+                "mamba step_token got dt_raw {} values, expected {} heads",
+                dt_raw.len(),
+                cfg.heads
+            ));
+        }
+        let mut conv_out = vec![0.0f32; channels];
+        self.conv.step(xbc, &mut conv_out)?;
+        silu_in_place(&mut conv_out);
+        let inner = cfg.inner;
+        let gs = cfg.groups * cfg.state;
+        let dt: Vec<f32> = (0..cfg.heads)
+            .map(|h| softplus(dt_raw[h] + self.dt_bias[h]))
+            .collect();
+        let p = Step {
+            x: &conv_out[..inner],
+            dt: &dt,
+            a: &self.a,
+            b: &conv_out[inner..inner + gs],
+            c: &conv_out[inner + gs..],
+            d: &self.d,
+        };
+        step(state, cfg, &p, y)?;
+        Ok(())
     }
 }
 

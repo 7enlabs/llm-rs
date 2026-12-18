@@ -659,3 +659,53 @@ fn a_missing_ssm_shape_key_is_named_and_bad_shapes_are_refused() {
     let g = crate::gguf::Gguf::open(&path).unwrap();
     assert!(MambaConfig::from_gguf(&g, "nemotron_h").is_err());
 }
+
+#[test]
+fn step_token_runs_conv_silu_split_and_per_head_dt() {
+    let path = write_ssm_file("token.gguf", false);
+    let g = crate::gguf::Gguf::open(&path).unwrap();
+    let cfg = ssm_cfg();
+    let mut layer = SsmLayer::load(&g, &path, 0, &cfg, 3).unwrap();
+    let mut st1 = MambaState::new(&cfg);
+    let xbc = [1.0f32; 6];
+    let dt_raw = [0.0f32, 0.0];
+    let mut y1 = [0.0f32; 2];
+    layer
+        .step_token(&mut st1, &cfg, &xbc, &dt_raw, &mut y1)
+        .unwrap();
+
+    // same token spelled out with the pieces step_token is built from
+    let mut conv_out = [0.0f32; 6];
+    layer.conv.reset();
+    let mut layer2 = SsmLayer::load(&g, &path, 0, &cfg, 3).unwrap();
+    layer2.conv.step(&xbc, &mut conv_out).unwrap();
+    silu_in_place(&mut conv_out);
+    let dt = [
+        softplus(dt_raw[0] + layer.dt_bias[0]),
+        softplus(dt_raw[1] + layer.dt_bias[1]),
+    ];
+    let p = Step {
+        x: &conv_out[..2],
+        dt: &dt,
+        a: &layer.a,
+        b: &conv_out[2..4],
+        c: &conv_out[4..6],
+        d: &layer.d,
+    };
+    let mut st2 = MambaState::new(&cfg);
+    let mut y2 = [0.0f32; 2];
+    step(&mut st2, &cfg, &p, &mut y2).unwrap();
+    assert_eq!(y1, y2);
+    assert_eq!(st1.h(), st2.h());
+    assert!(y1.iter().any(|v| v.abs() > 1e-3), "{y1:?}");
+
+    // shapes are checked before indexing
+    assert!(layer
+        .step_token(&mut st1, &cfg, &xbc[..5], &dt_raw, &mut y1)
+        .unwrap_err()
+        .contains("xbc"));
+    assert!(layer
+        .step_token(&mut st1, &cfg, &xbc, &dt_raw[..1], &mut y1)
+        .unwrap_err()
+        .contains("dt_raw"));
+}
