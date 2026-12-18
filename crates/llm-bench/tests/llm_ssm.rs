@@ -75,6 +75,18 @@ fn fixture(dir: &Path, with_tensors: bool) -> PathBuf {
             data: &d,
             quantised: None,
         },
+        Tensor {
+            name: "blk.0.ssm_in.weight",
+            dims: &[3, (inner + channels + heads) as u64],
+            data: &vec![0.0f32; 3 * (inner + channels + heads)],
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_norm.weight",
+            dims: &[groups as u64, (inner / groups) as u64],
+            data: &vec![0.0f32; inner],
+            quantised: None,
+        },
     ];
     let list: &[Tensor] = if with_tensors { &tensors } else { &[] };
     write(

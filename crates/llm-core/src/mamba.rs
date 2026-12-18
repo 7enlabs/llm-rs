@@ -416,6 +416,35 @@ impl SsmLayer {
         expect_values("ssm_a", a.len(), cfg.heads)?;
         let (d, _) = read_f32_flat(g, path, &n("ssm_d"))?;
         expect_values("ssm_d", d.len(), cfg.heads)?;
+        // The input projection is quantised in a real file (IQ4_NL in the 4B), so its dims are
+        // checked without decoding it. Its output width is z + xBC + dt = inner + conv + heads;
+        // Nemotron3-Nano-4B records [3136, 17504] = 7680 + 9728 + 96, which is the split a block
+        // forward pass will slice along.
+        let proj = n("ssm_in.weight");
+        let info = g.tensor(&proj).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {proj}"))
+        })?;
+        let want = cfg.inner + cfg.conv_channels() + cfg.heads;
+        if !info.dims.iter().any(|&d| d as usize == want) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{proj} has dims {:?}, expected one of them to be {want} (inner + conv + heads)", info.dims),
+            ));
+        }
+        let norm = n("ssm_norm.weight");
+        let info = g.tensor(&norm).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {norm}"))
+        })?;
+        let n_elem: usize = info.dims.iter().map(|&d| d as usize).product();
+        if n_elem != cfg.inner {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{norm} has dims {:?} ({n_elem} values), expected inner {}",
+                    info.dims, cfg.inner
+                ),
+            ));
+        }
         Ok(Self {
             conv,
             dt_bias,
@@ -775,6 +804,18 @@ mod tests {
                 data: &d,
                 quantised: None,
             },
+            Tensor {
+                name: "blk.0.ssm_in.weight",
+                dims: &[3, 10],
+                data: &[0.0f32; 30],
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_norm.weight",
+                dims: &[1, 2],
+                data: &[0.0f32; 2],
+                quantised: None,
+            },
         ];
         write(
             &path,
@@ -877,6 +918,73 @@ mod tests {
         let g = crate::gguf::Gguf::open(&path).unwrap();
         let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
         assert!(err.to_string().contains("dims"), "{err}");
+    }
+
+    #[test]
+    fn a_projection_without_the_z_xbc_dt_width_is_refused() {
+        use crate::gguf::Value;
+        use crate::gguf_write::{write, File_, Tensor};
+        let path = scratch_gguf("badproj.gguf");
+        let w = [0.0f32; 18];
+        let b = [0.0f32; 6];
+        let dt = [0.0f32; 2];
+        let a = [-1.0f32; 2];
+        let d = [1.0f32; 2];
+        let tensors = [
+            Tensor {
+                name: "blk.0.ssm_conv1d.weight",
+                dims: &[3, 6],
+                data: &w,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_conv1d.bias",
+                dims: &[6],
+                data: &b,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_dt.bias",
+                dims: &[2],
+                data: &dt,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_a",
+                dims: &[2],
+                data: &a,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_d",
+                dims: &[2],
+                data: &d,
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_in.weight",
+                dims: &[3, 9],
+                data: &[0.0f32; 27],
+                quantised: None,
+            },
+            Tensor {
+                name: "blk.0.ssm_norm.weight",
+                dims: &[1, 2],
+                data: &[0.0f32; 2],
+                quantised: None,
+            },
+        ];
+        write(
+            &path,
+            &File_ {
+                metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+                tensors: &tensors,
+            },
+        )
+        .unwrap();
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
+        assert!(err.to_string().contains("inner + conv + heads"), "{err}");
     }
 
     fn write_meta_file(name: &str, meta: &[(&str, crate::gguf::Value)]) -> String {
