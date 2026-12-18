@@ -652,6 +652,19 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ4KV2 {
     p
 }
 
+/// Whether the CPU can run the AVX-512BW four-activation kernel. One cached probe: the model
+/// calls `row4_raw` once per row.
+#[cfg(target_arch = "x86_64")]
+fn has_avx512bw() -> bool {
+    use std::sync::OnceLock;
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+    })
+}
+
 /// Four activations through one row of weights, for prompt processing.
 ///
 /// A token at a time reads the whole matrix per token: 418 MB per token whatever the batch
@@ -668,9 +681,29 @@ pub fn pack_f32(data: &[f32], rows: usize, cols: usize) -> PackedQ4KV2 {
 /// signed bytes, `d` at `bpr` floats, `bsum` at `bpr * 8` integers. `out` must hold
 /// `acts.len()` floats and `acts` may not be longer than four.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn row4_raw(
+    qs: *const u8,
+    sc: *const i16,
+    mn: *const u8,
+    d: *const f32,
+    dmin: *const f32,
+    bpr: usize,
+    r: usize,
+    acts: &[ActView],
+    out: &mut [f32],
+) {
+    if has_avx512bw() {
+        row4_avx512_raw(qs, sc, mn, d, dmin, bpr, r, acts, out)
+    } else {
+        row4_avx2_raw(qs, sc, mn, d, dmin, bpr, r, acts, out)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn row4_avx2_raw(
     qs: *const u8,
     sc: *const i16,
     mn: *const u8,
@@ -715,6 +748,87 @@ pub unsafe fn row4_raw(
             let act = &acts[k];
             let factor = _mm256_set1_ps(dv * *act.d.add(b));
             acc[k] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
+            let sumv =
+                _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
+            acc[k] = _mm256_fnmadd_ps(
+                _mm256_set1_ps(dminv * *act.d.add(b)),
+                _mm256_mul_ps(mnv, sumv),
+                acc[k],
+            );
+        }
+        q = q.add(128);
+        s = s.add(8);
+        mn = mn.add(8);
+        d = d.add(1);
+        dmin = dmin.add(1);
+    }
+
+    for k in 0..n {
+        let lo = _mm256_castps256_ps128(acc[k]);
+        let hi = _mm256_extractf128_ps(acc[k], 1);
+        let v = _mm_add_ps(lo, hi);
+        let v = _mm_hadd_ps(v, v);
+        let v = _mm_hadd_ps(v, v);
+        out[k] = _mm_cvtss_f32(v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn row4_avx512_raw(
+    qs: *const u8,
+    sc: *const i16,
+    mn: *const u8,
+    d: *const f32,
+    dmin: *const f32,
+    bpr: usize,
+    r: usize,
+    acts: &[ActView],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let m4 = _mm256_set1_epi8(0x0f);
+    let mut q = qs.add(r * bpr * 128);
+    let mut s = sc.add(r * bpr * 8);
+    let mut mn = mn.add(r * bpr * 8);
+    let mut d = d.add(r * bpr);
+    let mut dmin = dmin.add(r * bpr);
+    let n = acts.len();
+    let mut acc = [_mm256_setzero_ps(); 4];
+
+    for b in 0..bpr {
+        let mut iacc = [_mm256_setzero_si256(); 4];
+        for c in 0..4 {
+            let raw = _mm256_loadu_si256(q.add(c * 32) as *const __m256i);
+            let lo = _mm256_and_si256(raw, m4);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
+            let w = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            let slo = _mm256_set1_epi16(*s.add(c * 2));
+            let shi = _mm256_set1_epi16(*s.add(c * 2 + 1));
+            let scz = _mm512_inserti64x4(_mm512_castsi256_si512(slo), shi, 1);
+            for k in 0..n {
+                let a = acts[k].q.add(b * 256 + c * 64);
+                let av = _mm512_loadu_si512(a as *const __m512i);
+                let p16 = _mm512_maddubs_epi16(w, av);
+                let p32 = _mm512_madd_epi16(p16, scz);
+                let lanes = _mm256_add_epi32(
+                    _mm512_castsi512_si256(p32),
+                    _mm512_extracti64x4_epi64(p32, 1),
+                );
+                iacc[k] = _mm256_add_epi32(iacc[k], lanes);
+            }
+        }
+        let mnv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(mn as *const __m128i)));
+        let dv = *d;
+        let dminv = *dmin;
+        for k in 0..n {
+            let act = &acts[k];
+            acc[k] = _mm256_fmadd_ps(
+                _mm256_set1_ps(dv * *act.d.add(b)),
+                _mm256_cvtepi32_ps(iacc[k]),
+                acc[k],
+            );
             let sumv =
                 _mm256_cvtepi32_ps(_mm256_loadu_si256(act.bsum.add(b * 8) as *const __m256i));
             acc[k] = _mm256_fnmadd_ps(
