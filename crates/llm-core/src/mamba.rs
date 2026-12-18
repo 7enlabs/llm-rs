@@ -348,6 +348,24 @@ pub struct SsmLayer {
     pub a: Vec<f32>,
     /// `ssm_D`, `inner` values.
     pub d: Vec<f32>,
+    /// `ssm_in.weight`, left in its stored type (IQ4_NL in the 4B file). Dims are checked at
+    /// load as `[in_features, out_width]` (or transposed); bytes are dequantised per row in
+    /// `project`, so a model does not have to hold the whole matrix as f32.
+    in_kind: String,
+    in_weight: Vec<u8>,
+    in_cols: usize,
+    in_rows: usize,
+}
+
+/// The three pieces of the input projection a Mamba-2 block needs, after `project`.
+///
+/// The order (z, xBC, dt) is the layout the 4B width arithmetic agrees with (7680 + 9728 + 96 =
+/// 17504); it is not confirmed by a forward pass against another implementation.
+#[derive(Clone, Debug)]
+pub struct Projection {
+    pub z: Vec<f32>,
+    pub xbc: Vec<f32>,
+    pub dt_raw: Vec<f32>,
 }
 
 fn read_f32_flat(
@@ -454,10 +472,47 @@ impl SsmLayer {
             io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {proj}"))
         })?;
         let want = cfg.inner + cfg.conv_channels() + cfg.heads;
-        if !info.dims.iter().any(|&d| d as usize == want) {
+        let in_cols = match info.dims.as_slice() {
+            [cols, w] if *w as usize == want => *cols as usize,
+            [w, cols] if *w as usize == want => *cols as usize,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{proj} has dims {other:?}, expected one of them to be {want} (inner + conv + heads)"),
+                ))
+            }
+        };
+        if !crate::formats::decodable(info.kind) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{proj} has dims {:?}, expected one of them to be {want} (inner + conv + heads)", info.dims),
+                format!("{proj}: type {} is not decodable", info.kind),
+            ));
+        }
+        let block_bytes = crate::formats::block_size(info.kind).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad kind {}", info.kind),
+            )
+        })?;
+        let block_vals = crate::formats::block_values(info.kind);
+        if in_cols % block_vals != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{proj}: in_features {in_cols} is not a multiple of block size {block_vals}"
+                ),
+            ));
+        }
+        let row_bytes = block_bytes * (in_cols / block_vals);
+        let raw = g.read_tensor(path, &proj)?;
+        if raw.len() != want * row_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{proj}: read {} bytes, expected {} ({want} rows x {row_bytes} bytes)",
+                    raw.len(),
+                    want * row_bytes
+                ),
             ));
         }
         let norm = n("ssm_norm.weight");
@@ -479,6 +534,52 @@ impl SsmLayer {
             dt_bias,
             a,
             d,
+            in_kind: info.kind.to_string(),
+            in_weight: raw,
+            in_cols,
+            in_rows: want,
+        })
+    }
+
+    /// Computes `ssm_in @ x` and returns the split. Kept quantised on disk: each output row is
+    /// dequantised just long enough to dot with `x`.
+    pub fn project(&self, cfg: &MambaConfig, x: &[f32]) -> Result<Projection, String> {
+        if x.len() != self.in_cols {
+            return Err(format!(
+                "mamba project got x {} values, expected {} input features",
+                x.len(),
+                self.in_cols
+            ));
+        }
+        if cfg.conv_channels() != self.conv.channels || cfg.heads != self.d.len() {
+            return Err("mamba project config does not match the loaded layer".into());
+        }
+        let row_bytes = self.in_weight.len() / self.in_rows;
+        let inner = self.in_rows - self.conv.channels - self.d.len();
+        let mut out = Vec::with_capacity(self.in_rows);
+        for r in 0..self.in_rows {
+            let bytes = &self.in_weight[r * row_bytes..(r + 1) * row_bytes];
+            let dv = crate::formats::dequant_by_name(&self.in_kind, bytes)
+                .ok_or_else(|| format!("mamba project: bad tensor {}", self.in_kind))?;
+            if dv.len() != self.in_cols {
+                return Err(format!(
+                    "mamba project: row {r} dequantises to {} values, expected {}",
+                    dv.len(),
+                    self.in_cols
+                ));
+            }
+            let mut sum = 0.0f64;
+            for (i, &v) in dv.iter().enumerate() {
+                sum += v as f64 * x[i] as f64;
+            }
+            out.push(sum as f32);
+        }
+        let (z, rest) = out.split_at(inner);
+        let (xbc, dt_raw) = rest.split_at(self.conv.channels);
+        Ok(Projection {
+            z: z.to_vec(),
+            xbc: xbc.to_vec(),
+            dt_raw: dt_raw.to_vec(),
         })
     }
 
