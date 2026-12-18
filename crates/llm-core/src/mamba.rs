@@ -100,6 +100,13 @@ impl MambaConfig {
     pub fn group_of(&self, channel: usize) -> usize {
         channel * self.groups / self.inner
     }
+
+    /// The head a channel belongs to. A recorded file stores `ssm_a`, `ssm_d` and the dt
+    /// projection per head (`heads` values), and each head's value applies to all its
+    /// `head_dim` channels.
+    pub fn head_of(&self, channel: usize) -> usize {
+        channel / self.head_dim()
+    }
 }
 
 /// The recurrent state of one layer: `inner * state` floats, laid out `[inner][state]`.
@@ -132,16 +139,17 @@ impl MambaState {
 pub struct Step<'a> {
     /// `inner` values: the projected token.
     pub x: &'a [f32],
-    /// `inner` values: the step size of each channel, after its bias.
+    /// `inner` values (one per channel) or `heads` values (one per head, repeated over its
+    /// channels): the step size, after its bias.
     pub dt: &'a [f32],
-    /// `inner` values: the decay of each channel. Negative by construction (`-exp(A_log)`);
-    /// a positive value is refused, because a decay above one grows the state every token.
+    /// Same lengths as `dt`: the decay. Negative by construction (`-exp(A_log)`); a positive
+    /// value is refused, because a decay above one grows the state every token.
     pub a: &'a [f32],
     /// `groups * state` values: the input projection, one vector per group.
     pub b: &'a [f32],
     /// `groups * state` values: the output projection, one vector per group.
     pub c: &'a [f32],
-    /// `inner` values: the skip term.
+    /// Same lengths as `dt`: the skip term.
     pub d: &'a [f32],
 }
 
@@ -164,18 +172,24 @@ pub fn step<'a>(
             state.inner, state.state
         ));
     }
-    let want = [
+    let groups_len = cfg.groups * dim;
+    let per_channel = [
         ("x", p.x.len(), inner),
-        ("dt", p.dt.len(), inner),
-        ("a", p.a.len(), inner),
-        ("d", p.d.len(), inner),
-        ("b", p.b.len(), cfg.groups * dim),
-        ("c", p.c.len(), cfg.groups * dim),
+        ("b", p.b.len(), groups_len),
+        ("c", p.c.len(), groups_len),
         ("y", y.len(), inner),
     ];
-    for (name, got, len) in want {
+    for (name, got, len) in per_channel {
         if got != len {
             return Err(format!("mamba {name} has {got} values, expected {len}"));
+        }
+    }
+    for (name, got) in [("dt", p.dt.len()), ("a", p.a.len()), ("d", p.d.len())] {
+        if got != inner && got != cfg.heads {
+            return Err(format!(
+                "mamba {name} has {got} values, expected {inner} (per channel) or {} (per head)",
+                cfg.heads
+            ));
         }
     }
     for (i, &a) in p.a.iter().enumerate() {
@@ -194,8 +208,13 @@ pub fn step<'a>(
     }
     for i in 0..inner {
         let g = cfg.group_of(i);
-        let e = (p.dt[i] * p.a[i]).exp();
-        let bx = p.dt[i] * p.x[i];
+        // per-channel arrays index by channel; per-head arrays index by head
+        let h = |len: usize| if len == inner { i } else { cfg.head_of(i) };
+        let dt = p.dt[h(p.dt.len())];
+        let a = p.a[h(p.a.len())];
+        let d = p.d[h(p.d.len())];
+        let e = (dt * a).exp();
+        let bx = dt * p.x[i];
         let rows = &mut state.h[i * dim..(i + 1) * dim];
         let b = &p.b[g * dim..(g + 1) * dim];
         let c = &p.c[g * dim..(g + 1) * dim];
@@ -205,7 +224,7 @@ pub fn step<'a>(
             rows[s] = v;
             sum += c[s] as f64 * v as f64;
         }
-        y[i] = sum as f32 + p.d[i] * p.x[i];
+        y[i] = sum as f32 + d * p.x[i];
     }
     Ok(y)
 }
@@ -455,614 +474,4 @@ impl SsmLayer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cfg() -> MambaConfig {
-        MambaConfig {
-            inner: 2,
-            state: 2,
-            groups: 1,
-            heads: 2,
-        }
-    }
-
-    #[test]
-    fn first_step_matches_hand_arithmetic() {
-        let c = cfg();
-        let mut st = MambaState::new(&c);
-        let x = [2.0, -1.0];
-        let dt = [0.5, 1.0];
-        let a = [-1.0, -2.0];
-        let b = [1.0, 2.0];
-        let cc = [3.0, 0.5];
-        let d = [0.25, 0.0];
-        let mut y = [0.0; 2];
-        let p = Step {
-            x: &x,
-            dt: &dt,
-            a: &a,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        step(&mut st, &c, &p, &mut y).unwrap();
-        // channel 0: decay e=exp(-0.5), h = 0 + 0.5*2*b = b, y = 3*1 + 0.5*2*0.25
-        let want0 = 0.5 * 2.0;
-        assert!((st.h()[0] - want0 * b[0]).abs() < 1e-6);
-        assert!((st.h()[1] - want0 * b[1]).abs() < 1e-6);
-        let want_y0 = 3.0 * want0 * b[0] + 0.5 * want0 * b[1] + 0.25 * 2.0;
-        assert!((y[0] - want_y0).abs() < 1e-5, "{} {}", y[0], want_y0);
-        // channel 1: decay e=exp(-2), h = 0 + 1*(-1)*b
-        let want1 = -1.0;
-        assert!((st.h()[2] - want1 * b[0]).abs() < 1e-6);
-        let want_y1 = 3.0 * want1 * b[0] + 0.5 * want1 * b[1];
-        assert!((y[1] - want_y1).abs() < 1e-5);
-    }
-
-    #[test]
-    fn zero_input_decays_the_state_without_adding() {
-        let c = cfg();
-        let mut st = MambaState::new(&c);
-        st.h[0] = 1.0;
-        st.h[1] = 2.0;
-        st.h[2] = 3.0;
-        st.h[3] = 4.0;
-        let x = [0.0, 0.0];
-        let dt = [0.5, 1.0];
-        let a = [-1.0, -1.0];
-        let b = [0.0, 0.0];
-        let cc = [0.0, 0.0];
-        let d = [0.0, 0.0];
-        let mut y = [9.0; 2];
-        let p = Step {
-            x: &x,
-            dt: &dt,
-            a: &a,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        step(&mut st, &c, &p, &mut y).unwrap();
-        assert!((st.h()[0] - (-0.5f32).exp()).abs() < 1e-6);
-        assert!((st.h()[2] - 3.0 * (-1.0f32).exp()).abs() < 1e-6);
-        assert_eq!(y, [0.0, 0.0]);
-    }
-
-    #[test]
-    fn a_group_shares_its_b_and_c_vectors() {
-        let c = MambaConfig {
-            inner: 4,
-            state: 1,
-            groups: 2,
-            heads: 4,
-        };
-        let mut st = MambaState::new(&c);
-        let x = [1.0, 1.0, 1.0, 1.0];
-        let dt = [1.0; 4];
-        let a = [0.0; 4];
-        let b = [1.0, 10.0];
-        let cc = [1.0, 2.0];
-        let d = [0.0; 4];
-        let mut y = [0.0; 4];
-        let p = Step {
-            x: &x,
-            dt: &dt,
-            a: &a,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        step(&mut st, &c, &p, &mut y).unwrap();
-        // channels 0,1 are group 0; channels 2,3 are group 1
-        assert_eq!(y, [1.0, 1.0, 20.0, 20.0]);
-    }
-
-    #[test]
-    fn the_skip_term_passes_the_input_through() {
-        let c = cfg();
-        let mut st = MambaState::new(&c);
-        let x = [3.0, 4.0];
-        let dt = [0.0; 2];
-        let a = [-1.0; 2];
-        let b = [0.0; 2];
-        let cc = [0.0; 2];
-        let d = [2.0, -1.0];
-        let mut y = [0.0; 2];
-        let p = Step {
-            x: &x,
-            dt: &dt,
-            a: &a,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        step(&mut st, &c, &p, &mut y).unwrap();
-        assert_eq!(y, [6.0, -4.0]);
-    }
-
-    #[test]
-    fn shapes_and_signs_are_refused() {
-        let c = cfg();
-        let mut st = MambaState::new(&c);
-        let mut y = [0.0; 2];
-        let (x, dt, a, b, cc, d) = (
-            [0.0f32; 2],
-            [0.5f32; 2],
-            [-1.0f32; 2],
-            [1.0f32; 2],
-            [1.0f32; 2],
-            [0.0f32; 2],
-        );
-        let bad = Step {
-            x: &x[..1],
-            dt: &dt,
-            a: &a,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        assert!(step(&mut st, &c, &bad, &mut y).is_err());
-        let positive = [0.1f32, -1.0];
-        let p = Step {
-            x: &x,
-            dt: &dt,
-            a: &positive,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        let err = step(&mut st, &c, &p, &mut y).unwrap_err();
-        assert!(err.contains("decay"), "{err}");
-        let bad_cfg = MambaConfig {
-            inner: 3,
-            state: 2,
-            groups: 2,
-            heads: 1,
-        };
-        assert!(bad_cfg.check().is_err());
-    }
-
-    #[test]
-    fn a_second_token_builds_on_the_first() {
-        let c = cfg();
-        let mut st = MambaState::new(&c);
-        let x = [1.0, 1.0];
-        let dt = [1.0, 1.0];
-        let a = [0.0, 0.0];
-        let b = [1.0, 1.0];
-        let cc = [1.0, 0.0];
-        let d = [0.0, 0.0];
-        let mut y1 = [0.0; 2];
-        let mut y2 = [0.0; 2];
-        let p = Step {
-            x: &x,
-            dt: &dt,
-            a: &a,
-            b: &b,
-            c: &cc,
-            d: &d,
-        };
-        step(&mut st, &c, &p, &mut y1).unwrap();
-        step(&mut st, &c, &p, &mut y2).unwrap();
-        assert_eq!(y1, [1.0, 1.0]);
-        assert_eq!(y2, [2.0, 2.0]);
-    }
-
-    #[test]
-    fn conv_reads_the_last_kernel_inputs_oldest_first() {
-        // one channel, kernel 3, weight [1, 2, 3] oldest tap first, no bias
-        let mut c = DepthwiseConv::new(1, 3, vec![1.0, 2.0, 3.0], vec![0.0]).unwrap();
-        let mut y = [0.0; 1];
-        // t=0: hist [0,0,5] -> 15
-        c.step(&[5.0], &mut y).unwrap();
-        assert_eq!(y, [15.0]);
-        // t=1: hist [0,5,7] -> 2*5 + 3*7 = 31
-        c.step(&[7.0], &mut y).unwrap();
-        assert_eq!(y, [31.0]);
-        // t=2: hist [5,7,11] -> 5 + 14 + 33 = 52
-        c.step(&[11.0], &mut y).unwrap();
-        assert_eq!(y, [52.0]);
-        // the extra-old input (5) leaves after three steps: t=3 hist [7,11,2] -> 7+22+6
-        c.step(&[2.0], &mut y).unwrap();
-        assert_eq!(y, [35.0]);
-    }
-
-    #[test]
-    fn conv_channels_never_read_each_other() {
-        // two channels, kernel 2: channel 0 weight [1,0], channel 1 weight [0,10], no bias
-        let mut c = DepthwiseConv::new(2, 2, vec![1.0, 0.0, 0.0, 10.0], vec![0.0, 0.0]).unwrap();
-        let mut y = [0.0; 2];
-        c.step(&[3.0, 4.0], &mut y).unwrap();
-        // channel 0 reads its previous input (0) with tap 1; channel 1 reads its current input
-        assert_eq!(y, [0.0, 40.0]);
-        c.step(&[5.0, 6.0], &mut y).unwrap();
-        assert_eq!(y, [3.0, 60.0]);
-    }
-
-    #[test]
-    fn conv_adds_its_bias_and_reset_forgets_history() {
-        let mut c = DepthwiseConv::new(1, 2, vec![1.0, 1.0], vec![0.5]).unwrap();
-        let mut y = [0.0; 1];
-        c.step(&[2.0], &mut y).unwrap();
-        assert_eq!(y, [2.5]);
-        c.step(&[4.0], &mut y).unwrap();
-        assert_eq!(y, [6.5]);
-        c.reset();
-        assert_eq!(c.hist(), &[0.0, 0.0]);
-        c.step(&[4.0], &mut y).unwrap();
-        assert_eq!(y, [4.5]);
-    }
-
-    #[test]
-    fn conv_refuses_bad_shapes() {
-        assert!(DepthwiseConv::new(0, 2, vec![], vec![]).is_err());
-        assert!(DepthwiseConv::new(1, 0, vec![], vec![0.0]).is_err());
-        assert!(DepthwiseConv::new(2, 2, vec![1.0; 3], vec![0.0; 2]).is_err());
-        assert!(DepthwiseConv::new(2, 2, vec![1.0; 4], vec![0.0; 1]).is_err());
-        let mut c = DepthwiseConv::new(2, 2, vec![1.0; 4], vec![0.0; 2]).unwrap();
-        let mut y = [0.0; 2];
-        assert!(c.step(&[1.0], &mut y).is_err());
-        assert!(c.step(&[1.0, 2.0], &mut [0.0; 1]).is_err());
-    }
-
-    #[test]
-    fn silu_maps_zero_to_zero_and_matches_the_formula() {
-        let mut v = [0.0f32, 1.0, -1.0, 2.5];
-        silu_in_place(&mut v);
-        assert_eq!(v[0], 0.0);
-        assert!((v[1] - 0.731_058_6).abs() < 1e-6, "{}", v[1]);
-        assert!((v[2] - -0.268_941_4).abs() < 1e-6, "{}", v[2]);
-        let want = 2.5 / (1.0 + (-2.5f32).exp());
-        assert!((v[3] - want).abs() < 1e-6);
-    }
-
-    fn scratch_gguf(name: &str) -> String {
-        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("mamba-tests");
-        std::fs::create_dir_all(&d).unwrap();
-        d.join(name).to_str().unwrap().to_string()
-    }
-
-    /// Shapes of the fixture: inner 2, state 2, groups 1 -> 6 conv channels; 2 heads.
-    fn ssm_cfg() -> MambaConfig {
-        MambaConfig {
-            inner: 2,
-            state: 2,
-            groups: 1,
-            heads: 2,
-        }
-    }
-
-    /// Writes a minimal Nemotron-H-like file with one SSM block, using the shapes the real
-    /// Nemotron3-Nano-4B file records: conv channels = inner + 2 * groups * state (6 here), and
-    /// ssm_a / ssm_d / ssm_dt.bias sized per head (2 here).
-    fn write_ssm_file(name: &str, transpose: bool) -> String {
-        use crate::gguf::Value;
-        use crate::gguf_write::{write, File_, Tensor};
-        let path = scratch_gguf(name);
-        let (channels, kernel, heads) = (6usize, 3usize, 2usize);
-        // weight[channel][tap] = channel*10 + tap
-        let mut w = vec![0.0f32; channels * kernel];
-        for c in 0..channels {
-            for j in 0..kernel {
-                w[c * kernel + j] = (c * 10 + j) as f32;
-            }
-        }
-        let w_data: Vec<f32> = if transpose {
-            // store channel-fastest: entry (c, j) at c + j*channels
-            let mut out = vec![0.0f32; channels * kernel];
-            for c in 0..channels {
-                for j in 0..kernel {
-                    out[c + j * channels] = w[c * kernel + j];
-                }
-            }
-            out
-        } else {
-            w
-        };
-        let dims: [u64; 2] = if transpose {
-            [channels as u64, kernel as u64]
-        } else {
-            [kernel as u64, channels as u64]
-        };
-        let mut bias = vec![0.0f32; channels];
-        bias[0] = 1.0;
-        let dt = [0.1f32, 0.2];
-        let a = [-1.0f32, -2.0];
-        let d = [0.0f32, 1.0];
-        let meta = [("general.architecture", Value::Str("nemotron_h".into()))];
-        let tensors = [
-            Tensor {
-                name: "blk.0.ssm_conv1d.weight",
-                dims: &dims,
-                data: &w_data,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_conv1d.bias",
-                dims: &[channels as u64],
-                data: &bias,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_dt.bias",
-                dims: &[heads as u64],
-                data: &dt,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_a",
-                dims: &[1, heads as u64],
-                data: &a,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_d",
-                dims: &[1, heads as u64],
-                data: &d,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_in.weight",
-                dims: &[3, 10],
-                data: &[0.0f32; 30],
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_norm.weight",
-                dims: &[1, 2],
-                data: &[0.0f32; 2],
-                quantised: None,
-            },
-        ];
-        write(
-            &path,
-            &File_ {
-                metadata: &meta,
-                tensors: &tensors,
-            },
-        )
-        .unwrap();
-        path
-    }
-
-    fn conv_step(c: &mut DepthwiseConv, x: [f32; 6]) -> [f32; 6] {
-        let mut y = [0.0; 6];
-        c.step(&x, &mut y).unwrap();
-        y
-    }
-
-    #[test]
-    fn a_file_with_ssm_tensors_loads_its_layer() {
-        let path = write_ssm_file("one.gguf", false);
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let mut l = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
-        // channel 0 weight [0,1,2], bias 1: hist [0,0,1] -> 2*1 + 1 = 3; other channels see zeros
-        assert_eq!(
-            conv_step(&mut l.conv, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        );
-        // c0 hist [0,1,0] -> 1*1 + bias 1 = 2
-        assert_eq!(
-            conv_step(&mut l.conv, [0.0; 6]),
-            [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        );
-        assert_eq!(l.dt_bias, [0.1, 0.2]);
-        assert_eq!(l.a, [-1.0, -2.0]);
-        assert_eq!(l.d, [0.0, 1.0]);
-    }
-
-    #[test]
-    fn the_transposed_conv_layout_lands_the_same_weights() {
-        let path = write_ssm_file("transposed.gguf", true);
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let mut l = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
-        assert_eq!(
-            conv_step(&mut l.conv, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        );
-        assert_eq!(
-            conv_step(&mut l.conv, [0.0; 6]),
-            [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        );
-    }
-
-    #[test]
-    fn a_missing_ssm_tensor_is_named() {
-        use crate::gguf::Value;
-        use crate::gguf_write::{write, File_, Tensor};
-        let path = scratch_gguf("missing.gguf");
-        let data = [1.0f32; 18];
-        let tensors = [Tensor {
-            name: "blk.0.ssm_conv1d.weight",
-            dims: &[3, 6],
-            data: &data,
-            quantised: None,
-        }];
-        write(
-            &path,
-            &File_ {
-                metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
-                tensors: &tensors,
-            },
-        )
-        .unwrap();
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        assert!(err.to_string().contains("ssm_conv1d.bias"), "{err}");
-    }
-
-    #[test]
-    fn a_conv_weight_with_the_wrong_dims_is_refused() {
-        use crate::gguf::Value;
-        use crate::gguf_write::{write, File_, Tensor};
-        let path = scratch_gguf("baddims.gguf");
-        let data = [1.0f32; 18];
-        let tensors = [Tensor {
-            name: "blk.0.ssm_conv1d.weight",
-            dims: &[18],
-            data: &data,
-            quantised: None,
-        }];
-        write(
-            &path,
-            &File_ {
-                metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
-                tensors: &tensors,
-            },
-        )
-        .unwrap();
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
-        assert!(err.to_string().contains("dims"), "{err}");
-    }
-
-    #[test]
-    fn a_projection_without_the_z_xbc_dt_width_is_refused() {
-        use crate::gguf::Value;
-        use crate::gguf_write::{write, File_, Tensor};
-        let path = scratch_gguf("badproj.gguf");
-        let w = [0.0f32; 18];
-        let b = [0.0f32; 6];
-        let dt = [0.0f32; 2];
-        let a = [-1.0f32; 2];
-        let d = [1.0f32; 2];
-        let tensors = [
-            Tensor {
-                name: "blk.0.ssm_conv1d.weight",
-                dims: &[3, 6],
-                data: &w,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_conv1d.bias",
-                dims: &[6],
-                data: &b,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_dt.bias",
-                dims: &[2],
-                data: &dt,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_a",
-                dims: &[2],
-                data: &a,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_d",
-                dims: &[2],
-                data: &d,
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_in.weight",
-                dims: &[3, 9],
-                data: &[0.0f32; 27],
-                quantised: None,
-            },
-            Tensor {
-                name: "blk.0.ssm_norm.weight",
-                dims: &[1, 2],
-                data: &[0.0f32; 2],
-                quantised: None,
-            },
-        ];
-        write(
-            &path,
-            &File_ {
-                metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
-                tensors: &tensors,
-            },
-        )
-        .unwrap();
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap_err();
-        assert!(err.to_string().contains("inner + conv + heads"), "{err}");
-    }
-
-    fn write_meta_file(name: &str, meta: &[(&str, crate::gguf::Value)]) -> String {
-        use crate::gguf_write::{write, File_};
-        let path = scratch_gguf(name);
-        write(
-            &path,
-            &File_ {
-                metadata: meta,
-                tensors: &[],
-            },
-        )
-        .unwrap();
-        path
-    }
-
-    #[test]
-    fn the_ssm_shapes_come_from_the_metadata() {
-        use crate::gguf::Value;
-        let path = write_meta_file(
-            "meta.gguf",
-            &[
-                ("general.architecture", Value::Str("nemotron_h".into())),
-                ("nemotron_h.ssm.conv_kernel", Value::U(4)),
-                ("nemotron_h.ssm.inner_size", Value::U(16)),
-                ("nemotron_h.ssm.state_size", Value::U(8)),
-                ("nemotron_h.ssm.group_count", Value::U(2)),
-                ("nemotron_h.ssm.time_step_rank", Value::U(8)),
-            ],
-        );
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let (cfg, kernel) = MambaConfig::from_gguf(&g, "nemotron_h").unwrap();
-        assert_eq!(
-            cfg,
-            MambaConfig {
-                inner: 16,
-                state: 8,
-                groups: 2,
-                heads: 8
-            }
-        );
-        assert_eq!(kernel, 4);
-    }
-
-    #[test]
-    fn a_missing_ssm_shape_key_is_named_and_bad_shapes_are_refused() {
-        use crate::gguf::Value;
-        let path = write_meta_file(
-            "meta-missing.gguf",
-            &[
-                ("nemotron_h.ssm.conv_kernel", Value::U(4)),
-                ("nemotron_h.ssm.inner_size", Value::U(16)),
-                ("nemotron_h.ssm.state_size", Value::U(8)),
-            ],
-        );
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = MambaConfig::from_gguf(&g, "nemotron_h").unwrap_err();
-        assert!(err.to_string().contains("ssm.group_count"), "{err}");
-
-        let path = write_meta_file(
-            "meta-bad.gguf",
-            &[
-                ("nemotron_h.ssm.conv_kernel", Value::U(4)),
-                ("nemotron_h.ssm.inner_size", Value::U(7)),
-                ("nemotron_h.ssm.state_size", Value::U(8)),
-                ("nemotron_h.ssm.group_count", Value::U(2)),
-                ("nemotron_h.ssm.time_step_rank", Value::U(1)),
-            ],
-        );
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        let err = MambaConfig::from_gguf(&g, "nemotron_h").unwrap_err();
-        assert!(err.to_string().contains("do not divide"), "{err}");
-
-        let path = write_meta_file(
-            "meta-zero.gguf",
-            &[("nemotron_h.ssm.conv_kernel", Value::U(0))],
-        );
-        let g = crate::gguf::Gguf::open(&path).unwrap();
-        assert!(MambaConfig::from_gguf(&g, "nemotron_h").is_err());
-    }
-}
+mod tests;
