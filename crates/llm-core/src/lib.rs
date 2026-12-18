@@ -34,6 +34,7 @@ pub mod grpo;
 pub mod hf_config;
 pub mod hf_load;
 pub mod hf_model;
+pub mod iq2s;
 pub mod json;
 pub mod kv4;
 pub mod kv_pool;

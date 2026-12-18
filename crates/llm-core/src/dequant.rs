@@ -264,7 +264,7 @@ mod tests {
         }
         // 13 was the count before IQ4_NL; the number is pinned so that adding a decodable type is a
         // decision someone makes here, not a side effect of adding a kernel.
-        assert_eq!(decodable_ids, 16, "the number of types formats can decode");
+        assert_eq!(decodable_ids, 17, "the number of types formats can decode");
         assert_eq!(nbytes(13, 256), Some(176), "Q5_K");
         assert_eq!(nbytes(10, 256), Some(84), "Q2_K");
         assert_eq!(nbytes(9, 256), Some(288), "Q8_1");
