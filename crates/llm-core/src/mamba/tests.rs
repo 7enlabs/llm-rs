@@ -709,3 +709,84 @@ fn step_token_runs_conv_silu_split_and_per_head_dt() {
         .unwrap_err()
         .contains("dt_raw"));
 }
+
+#[test]
+fn project_does_the_row_dot_and_splits_z_xbc_dt() {
+    use crate::gguf::Value;
+    use crate::gguf_write::{write, File_, Tensor};
+    let path = scratch_gguf("projdot.gguf");
+    let w = [1.0f32; 18];
+    let b = [0.0f32; 6];
+    let dt = [0.0f32; 2];
+    let a = [-1.0f32; 2];
+    let d = [1.0f32; 2];
+    // 10 output rows x 3 input features, weight(c) = r*3 + c + 1, stored as rows of F32
+    let mut proj_w = Vec::new();
+    for r in 0..10 {
+        for c in 0..3 {
+            proj_w.push((r * 3 + c) as f32 + 1.0);
+        }
+    }
+    let tensors = [
+        Tensor {
+            name: "blk.0.ssm_conv1d.weight",
+            dims: &[3, 6],
+            data: &w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_conv1d.bias",
+            dims: &[6],
+            data: &b,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_dt.bias",
+            dims: &[2],
+            data: &dt,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_a",
+            dims: &[2],
+            data: &a,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_d",
+            dims: &[2],
+            data: &d,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_in.weight",
+            dims: &[3, 10],
+            data: &proj_w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_norm.weight",
+            dims: &[1, 2],
+            data: &[0.0f32; 2],
+            quantised: None,
+        },
+    ];
+    write(
+        &path,
+        &File_ {
+            metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+            tensors: &tensors,
+        },
+    )
+    .unwrap();
+    let g = crate::gguf::Gguf::open(&path).unwrap();
+    let layer = SsmLayer::load(&g, &path, 0, &ssm_cfg(), 3).unwrap();
+    let p = layer.project(&ssm_cfg(), &[1.0, 1.0, 1.0]).unwrap();
+    // row r of ssm_in is [3r+1, 3r+2, 3r+3], so y[r] = 9r + 6
+    assert_eq!(p.z, [6.0, 15.0]);
+    assert_eq!(p.xbc, [24.0, 33.0, 42.0, 51.0, 60.0, 69.0]);
+    assert_eq!(p.dt_raw, [78.0, 87.0]);
+    // wrong input length is refused before reading the tensor
+    let err = layer.project(&ssm_cfg(), &[1.0]).unwrap_err();
+    assert!(err.contains("input features"), "{err}");
+}
