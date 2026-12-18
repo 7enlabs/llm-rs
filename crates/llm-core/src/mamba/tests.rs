@@ -1034,3 +1034,5 @@ fn project_keeps_the_input_projection_type_when_the_norm_tensor_is_f32() {
     let p = layer.project(&ssm_cfg(), &[0.0f32; 256]).unwrap();
     assert_eq!((p.z.len(), p.xbc.len(), p.dt_raw.len()), (2, 6, 2));
 }
+
+mod tail_tests;
