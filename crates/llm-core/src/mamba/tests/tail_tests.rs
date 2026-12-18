@@ -362,3 +362,16 @@ fn the_mamba2_multi_token_conv_and_scan_match_llama_cpp_ggml_numbers() {
         assert!((got - want).abs() < 1e-7, "state got {got}, ggml {want}");
     }
 }
+
+#[test]
+fn silu_matches_the_ggml_avx512_float_bits() {
+    for (x, want) in [
+        (-1.5f32, 0xbe8c_1a52u32),
+        (-0.25, 0xbde0_2a65),
+        (0.1, 0x3d57_080fu32),
+        (2.3, 0x4005_c965),
+    ] {
+        let got = crate::mamba::silu_ggml(x).to_bits();
+        assert_eq!(got, want, "silu({x}) got {got:#x}, ggml {want:#x}");
+    }
+}
