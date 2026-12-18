@@ -19,6 +19,42 @@ pub struct MambaConfig {
 }
 
 impl MambaConfig {
+    /// Reads the SSM shapes a GGUF file records under `{arch}.ssm.*`, plus the convolution
+    /// kernel, which is not part of the recurrence and so stays outside this struct.
+    ///
+    /// The key names follow llama.cpp's mamba2 metadata (`ssm.inner_size`, `ssm.state_size`,
+    /// `ssm.group_count`, `ssm.conv_kernel`); a missing key is reported by name rather than
+    /// defaulted, because a wrong default would run the recurrence over the wrong number of
+    /// channels. A zero kernel is refused for the same reason `DepthwiseConv::new` refuses it.
+    pub fn from_gguf(g: &crate::gguf::Gguf, arch: &str) -> std::io::Result<(MambaConfig, usize)> {
+        use std::io;
+        let get = |key: &str| -> io::Result<usize> {
+            let full = format!("{arch}.{key}");
+            match g.kv.get(&full) {
+                Some(crate::gguf::Value::U(n)) => Ok(*n as usize),
+                other => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing or non-numeric {full}: {other:?}"),
+                )),
+            }
+        };
+        let kernel = get("ssm.conv_kernel")?;
+        if kernel == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{arch}.ssm.conv_kernel is 0"),
+            ));
+        }
+        let cfg = MambaConfig {
+            inner: get("ssm.inner_size")?,
+            state: get("ssm.state_size")?,
+            groups: get("ssm.group_count")?,
+        };
+        cfg.check()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((cfg, kernel))
+    }
+
     /// Refuses a configuration whose groups do not divide `inner`, or a zero dimension: both
     /// would quietly index the wrong group instead of failing.
     pub fn check(&self) -> Result<(), String> {
@@ -784,5 +820,81 @@ mod tests {
         let g = crate::gguf::Gguf::open(&path).unwrap();
         let err = SsmLayer::load(&g, &path, 0, 2, 3).unwrap_err();
         assert!(err.to_string().contains("dims"), "{err}");
+    }
+
+    fn write_meta_file(name: &str, meta: &[(&str, crate::gguf::Value)]) -> String {
+        use crate::gguf_write::{write, File_};
+        let path = scratch_gguf(name);
+        write(
+            &path,
+            &File_ {
+                metadata: meta,
+                tensors: &[],
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn the_ssm_shapes_come_from_the_metadata() {
+        use crate::gguf::Value;
+        let path = write_meta_file(
+            "meta.gguf",
+            &[
+                ("general.architecture", Value::Str("nemotron_h".into())),
+                ("nemotron_h.ssm.conv_kernel", Value::U(4)),
+                ("nemotron_h.ssm.inner_size", Value::U(16)),
+                ("nemotron_h.ssm.state_size", Value::U(8)),
+                ("nemotron_h.ssm.group_count", Value::U(2)),
+            ],
+        );
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let (cfg, kernel) = MambaConfig::from_gguf(&g, "nemotron_h").unwrap();
+        assert_eq!(
+            cfg,
+            MambaConfig {
+                inner: 16,
+                state: 8,
+                groups: 2
+            }
+        );
+        assert_eq!(kernel, 4);
+    }
+
+    #[test]
+    fn a_missing_ssm_shape_key_is_named_and_bad_shapes_are_refused() {
+        use crate::gguf::Value;
+        let path = write_meta_file(
+            "meta-missing.gguf",
+            &[
+                ("nemotron_h.ssm.conv_kernel", Value::U(4)),
+                ("nemotron_h.ssm.inner_size", Value::U(16)),
+                ("nemotron_h.ssm.state_size", Value::U(8)),
+            ],
+        );
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = MambaConfig::from_gguf(&g, "nemotron_h").unwrap_err();
+        assert!(err.to_string().contains("ssm.group_count"), "{err}");
+
+        let path = write_meta_file(
+            "meta-bad.gguf",
+            &[
+                ("nemotron_h.ssm.conv_kernel", Value::U(4)),
+                ("nemotron_h.ssm.inner_size", Value::U(7)),
+                ("nemotron_h.ssm.state_size", Value::U(8)),
+                ("nemotron_h.ssm.group_count", Value::U(2)),
+            ],
+        );
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let err = MambaConfig::from_gguf(&g, "nemotron_h").unwrap_err();
+        assert!(err.to_string().contains("do not divide"), "{err}");
+
+        let path = write_meta_file(
+            "meta-zero.gguf",
+            &[("nemotron_h.ssm.conv_kernel", Value::U(0))],
+        );
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        assert!(MambaConfig::from_gguf(&g, "nemotron_h").is_err());
     }
 }
