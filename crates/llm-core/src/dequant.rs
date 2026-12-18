@@ -282,7 +282,7 @@ mod tests {
 pub const IQ4_NL_SIZE: usize = 18;
 pub const IQ4_NL_VALUES: usize = 32;
 
-const IQ4_NL_TABLE: [i8; 16] = [
+pub(crate) const IQ4_NL_TABLE: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 

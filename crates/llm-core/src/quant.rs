@@ -284,6 +284,55 @@ pub fn act_for_weight(kind: &str, x: &[f32]) -> Vec<f32> {
     }
 }
 
+/// Exact `ggml_vec_dot_iq4_nl_q8_0` AVX2 accumulation: two block accumulators
+/// of eight f32 lanes, FMA on each lane with `d_act * d_weight`, then
+/// `hsum_float_8` order `((s0+s4)+(s2+s6)) + ((s1+s5)+(s3+s7))`.
+/// Returns `None` when the block count is odd or the sizes do not line up.
+pub fn dot_iq4_nl_q8_0(row: &[u8], act: &ActQ8) -> Option<f32> {
+    let nb = act.d.len();
+    if !nb.is_multiple_of(2) || row.len() != nb * 18 || act.q.len() != nb * 32 {
+        return None;
+    }
+    let mut acc1 = [0f32; 8];
+    let mut acc2 = [0f32; 8];
+    for pair in 0..nb / 2 {
+        for j in 0..2 {
+            let ib = pair * 2 + j;
+            let b = &row[ib * 18..(ib + 1) * 18];
+            let dw = crate::dequant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            let qs = &b[2..18];
+            let mut q4 = [0i8; 32];
+            for t in 0..16 {
+                q4[t] = crate::dequant::IQ4_NL_TABLE[(qs[t] & 0x0f) as usize];
+                q4[t + 16] = crate::dequant::IQ4_NL_TABLE[(qs[t] >> 4) as usize];
+            }
+            let q8 = &act.q[ib * 32..(ib + 1) * 32];
+            let mut p = [0i32; 8];
+            for k in 0..8 {
+                let mut s = 0i32;
+                for l in 0..4 {
+                    s += q4[4 * k + l] as i32 * q8[4 * k + l] as i32;
+                }
+                p[k] = s;
+            }
+            let scale = act.d[ib] * dw;
+            let acc = if j == 0 { &mut acc1 } else { &mut acc2 };
+            for k in 0..8 {
+                acc[k] = scale.mul_add(p[k] as f32, acc[k]);
+            }
+        }
+    }
+    let mut s = [0f32; 8];
+    for k in 0..8 {
+        s[k] = acc1[k] + acc2[k];
+    }
+    let r0 = s[0] + s[4];
+    let r1 = s[1] + s[5];
+    let r2 = s[2] + s[6];
+    let r3 = s[3] + s[7];
+    Some((r0 + r2) + (r1 + r3))
+}
+
 /// Dequantize back to f32, used by tests and by fallback paths.
 pub fn dequantize(a: &ActQ8) -> Vec<f32> {
     let mut out = vec![0f32; a.q.len()];
@@ -371,5 +420,25 @@ mod ggml_act_tests {
         assert_eq!(act_for_weight("F32", &x), x);
         assert_eq!(act_for_weight("IQ4_NL", &x).len(), 2);
         assert_eq!(act_for_weight("IQ3_S", &x).len(), 2);
+    }
+}
+#[cfg(test)]
+mod iq4_exact_tests {
+    use super::*;
+
+    #[test]
+    fn dot_iq4_nl_matches_the_avx2_lane_sum_for_a_constant_block() {
+        // One IQ4_NL block with d=1.0 and all nibbles 0 -> table value -127.
+        let mut row = vec![0u8; 18];
+        row[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        let mut q8 = vec![0f32; 32];
+        let aq = quantize_q8_0_ggml(&{
+            for v in q8.iter_mut() {
+                *v = 1.0;
+            }
+            q8
+        });
+        let v = dot_iq4_nl_q8_0(&row, &aq).unwrap();
+        assert_eq!(v, -4064.0);
     }
 }
