@@ -868,3 +868,98 @@ fn finish_gates_with_silu_z_then_applies_the_grouped_rms_norm() {
         .unwrap_err()
         .contains("expected 2"));
 }
+
+#[test]
+fn out_proj_dots_each_row_and_forward_composes_the_block() {
+    use crate::gguf::Value;
+    use crate::gguf_write::{write, File_, Tensor};
+    let path = scratch_gguf("outproj.gguf");
+    let w = [1.0f32; 18];
+    let b = [0.0f32; 6];
+    let dt = [0.0f32; 2];
+    let a = [-1.0f32; 2];
+    let d = [1.0f32; 2];
+    let proj_w = [0.0f32; 30];
+    let norm_w = [1.0f32, 1.0];
+    // ssm_out: 3 output rows x 2 input values, rows [1,0], [0,1], [1,1]
+    let out_w = [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let tensors = [
+        Tensor {
+            name: "blk.0.ssm_conv1d.weight",
+            dims: &[3, 6],
+            data: &w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_conv1d.bias",
+            dims: &[6],
+            data: &b,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_dt.bias",
+            dims: &[2],
+            data: &dt,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_a",
+            dims: &[2],
+            data: &a,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_d",
+            dims: &[2],
+            data: &d,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_in.weight",
+            dims: &[3, 10],
+            data: &proj_w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_norm.weight",
+            dims: &[1, 2],
+            data: &norm_w,
+            quantised: None,
+        },
+        Tensor {
+            name: "blk.0.ssm_out.weight",
+            dims: &[2, 3],
+            data: &out_w,
+            quantised: None,
+        },
+    ];
+    write(
+        &path,
+        &File_ {
+            metadata: &[("general.architecture", Value::Str("nemotron_h".into()))],
+            tensors: &tensors,
+        },
+    )
+    .unwrap();
+    let g = crate::gguf::Gguf::open(&path).unwrap();
+    let cfg = ssm_cfg();
+    let mut layer = SsmLayer::load(&g, &path, 0, &cfg, 3).unwrap();
+    assert_eq!(layer.out_proj(&[2.0, 3.0]).unwrap(), [2.0, 3.0, 5.0]);
+
+    // forward is the four pieces in order
+    let mut st1 = MambaState::new(&cfg);
+    let got = layer
+        .forward(&cfg, &mut st1, &[1.0, 0.5, -0.5], 1e-5)
+        .unwrap();
+    let p = layer.project(&cfg, &[1.0, 0.5, -0.5]).unwrap();
+    let mut st2 = MambaState::new(&cfg);
+    let mut y = vec![0.0f32; cfg.inner];
+    layer
+        .step_token(&mut st2, &cfg, &p.xbc, &p.dt_raw, &mut y)
+        .unwrap();
+    layer.finish(&cfg, &mut y, &p.z, 1e-5).unwrap();
+    let want = layer.out_proj(&y).unwrap();
+    assert_eq!(got, want);
+    assert_eq!(st1.h(), st2.h());
+    assert_eq!(got.len(), 3);
+}
