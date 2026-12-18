@@ -15,7 +15,6 @@ use std::io;
 use crate::gguf::{Gguf, Value};
 use crate::mamba::{MambaConfig, MambaState, SsmLayer};
 use crate::model::{mat_from_tensor, rmsnorm, Mat};
-use crate::quant::quantize;
 
 /// What runs inside one layer of a Nemotron-H stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,7 +355,7 @@ impl Nemotron {
 }
 
 fn mv(m: &Mat, x: &[f32]) -> Vec<f32> {
-    m.gemv(&quantize(x))
+    m.gemv_ggml(x)
 }
 
 fn attn(
