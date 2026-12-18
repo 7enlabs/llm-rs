@@ -41,6 +41,26 @@ mod batch;
 #[path = "../usage.rs"]
 mod usage;
 
+/// Set by SIGTERM or SIGINT; the main loop stops after the job in flight.
+static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: i32) {
+    SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+fn install_shutdown() {
+    // SIGINT = 2, SIGTERM = 15. The default action kills the process mid-token; this lets the
+    // loop finish the current job and return from main instead.
+    unsafe {
+        signal(2, on_signal);
+        signal(15, on_signal);
+    }
+}
+
 fn main() {
     if usage::asked() {
         usage::print(
@@ -64,6 +84,7 @@ fn main() {
     // The engine owns a `RefCell` KV cache, so it cannot move off this thread. Connections are read
     // on their own threads and handed here as jobs: a client that sends headers and then stops
     // blocks only its own reader, never the queue.
+    install_shutdown();
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -75,6 +96,10 @@ fn main() {
     });
     let mut batch = batch::Batcher::new(&mut engine);
     loop {
+        if SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) && !batch.busy() {
+            eprintln!("shutdown: signal received, exiting");
+            return;
+        }
         let mut got = false;
         loop {
             match rx.try_recv() {
@@ -87,9 +112,12 @@ fn main() {
             }
         }
         if !got && !batch.busy() {
-            match rx.recv() {
+            // A bounded wait, not `recv()`: a signal handler cannot wake a thread parked on the
+            // channel, so an idle server would sit in recv forever and never notice SIGTERM.
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
                 Ok(job) => handle_job(&mut engine, &mut batch, job),
-                Err(_) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
         batch.step(&mut engine);
@@ -98,6 +126,10 @@ fn main() {
 
 fn handle_job(e: &mut Engine, batch: &mut batch::Batcher, job: Job) {
     e.metrics.requests += 1;
+    if job.method == "GET" && job.route == "/metrics" {
+        e.metrics.kv_blocks_in_use = batch.blocks_in_use();
+        e.metrics.scheduler_pending = batch.pending();
+    }
     if job.method == "POST"
         && matches!(
             job.route.as_str(),
@@ -235,6 +267,8 @@ struct Metrics {
     completion_tokens: u64,
     prefill_seconds: f64,
     decode_seconds: f64,
+    kv_blocks_in_use: usize,
+    scheduler_pending: usize,
 }
 
 impl Metrics {
@@ -298,7 +332,14 @@ impl Metrics {
              llm_serve_decode_tokens_per_second {decode_tps:.3}\n\
              # HELP llm_serve_context_length Context window in tokens.\n\
              # TYPE llm_serve_context_length gauge\n\
-             llm_serve_context_length {ctx}\n"
+             llm_serve_context_length {ctx}\n\n\
+             # HELP llm_serve_kv_blocks_in_use KV blocks held by running and waiting requests.\n\
+             # TYPE llm_serve_kv_blocks_in_use gauge\n\
+             llm_serve_kv_blocks_in_use {}\n\
+             # HELP llm_serve_scheduler_pending Requests running or waiting in the scheduler.\n\
+             # TYPE llm_serve_scheduler_pending gauge\n\
+             llm_serve_scheduler_pending {}\n",
+            self.kv_blocks_in_use, self.scheduler_pending
         ));
         s
     }
@@ -838,6 +879,8 @@ mod tests {
             completion_tokens: 10,
             prefill_seconds: 2.0,
             decode_seconds: 2.0,
+            kv_blocks_in_use: 3,
+            scheduler_pending: 1,
         };
         let body = m.render(4096);
         assert!(body.contains("# TYPE llm_serve_requests_total counter\n"));
@@ -846,6 +889,8 @@ mod tests {
         assert!(body.contains("llm_serve_cached_prompt_tokens_total 8\n"));
         assert!(body.contains("llm_serve_decode_tokens_per_second 5.000\n"));
         assert!(body.contains("llm_serve_context_length 4096\n"));
+        assert!(body.contains("llm_serve_kv_blocks_in_use 3\n"));
+        assert!(body.contains("llm_serve_scheduler_pending 1\n"));
     }
 
     #[test]

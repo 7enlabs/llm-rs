@@ -149,6 +149,16 @@ impl Batcher {
         !self.clients.is_empty()
     }
 
+    /// KV blocks held by the scheduler, running and waiting requests together.
+    pub(super) fn blocks_in_use(&self) -> usize {
+        self.sched.blocks_in_use()
+    }
+
+    /// Requests not yet finished.
+    pub(super) fn pending(&self) -> usize {
+        self.sched.pending()
+    }
+
     pub(super) fn generation(&mut self, e: &mut Engine, job: Job) {
         let Job {
             route, body, reply, ..
