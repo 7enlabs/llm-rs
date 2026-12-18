@@ -56,6 +56,10 @@ fn run(path: &str, arch: Option<&str>, layer: usize) -> Result<(), String> {
         "arch {arch} inner {} state {} groups {} heads {} kernel {kernel}",
         cfg.inner, cfg.state, cfg.groups, cfg.heads
     );
+    match llm_core::nemotron::pattern(&g, &arch) {
+        Ok(p) => println!("hybrid layers: {} ({p})", p.len()),
+        Err(e) => println!("hybrid layers: {e}"),
+    }
     let l = llm_core::mamba::SsmLayer::load(&g, path, layer, &cfg, kernel)
         .map_err(|e| e.to_string())?;
     println!(
