@@ -172,6 +172,67 @@ pub fn dequantize(data: &[u8]) -> Vec<f32> {
     out
 }
 
+fn sgn(q: i8, sign: u8, bit: u32) -> i32 {
+    let v = q as i32;
+    if sign & (1 << bit) != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Exact emulation of `ggml_vec_dot_iq2_s_q8_K` AVX2 path.
+/// `row` is `nb * 82` bytes of IQ2_S blocks; `q`/`d` are `block_q8_K`.
+pub fn dot_iq2_s_q8_k(row: &[u8], q: &[i8], d: &[f32]) -> f32 {
+    let nb = row.len() / IQ2_S_SIZE;
+    debug_assert!(row.len() == nb * IQ2_S_SIZE);
+    debug_assert!(q.len() >= nb * QK_K && d.len() >= nb);
+    let mut acc = [0f32; 8];
+    for i in 0..nb {
+        let b = &row[i * IQ2_S_SIZE..(i + 1) * IQ2_S_SIZE];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+        let qs = &b[2..66];
+        let qh = &b[66..74];
+        let scales = &b[74..82];
+        let signs = &b[34..66];
+        let mut sumi1 = [0i32; 8];
+        let mut sumi2 = [0i32; 8];
+        let qb = &q[i * QK_K..(i + 1) * QK_K];
+        for g in 0..8 {
+            let s_lo = 2 * (scales[g] & 0x0f) as i32 + 1;
+            let s_hi = 2 * (scales[g] >> 4) as i32 + 1;
+            for l in 0..4 {
+                let idx = qs[g * 4 + l] as usize | (((qh[g] as usize) << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sign = signs[g * 4 + l];
+                let d0 = (grid[0] as i32) * sgn(qb[g * 32 + l * 8], sign, 0)
+                    + (grid[1] as i32) * sgn(qb[g * 32 + l * 8 + 1], sign, 1);
+                let d1 = (grid[2] as i32) * sgn(qb[g * 32 + l * 8 + 2], sign, 2)
+                    + (grid[3] as i32) * sgn(qb[g * 32 + l * 8 + 3], sign, 3);
+                let d2 = (grid[4] as i32) * sgn(qb[g * 32 + l * 8 + 4], sign, 4)
+                    + (grid[5] as i32) * sgn(qb[g * 32 + l * 8 + 5], sign, 5);
+                let d3 = (grid[6] as i32) * sgn(qb[g * 32 + l * 8 + 6], sign, 6)
+                    + (grid[7] as i32) * sgn(qb[g * 32 + l * 8 + 7], sign, 7);
+                let sc = if l < 2 { s_lo } else { s_hi };
+                let lane = if g % 2 == 0 { &mut sumi1 } else { &mut sumi2 };
+                lane[2 * l] += d0 * sc + d1 * sc;
+                lane[2 * l + 1] += d2 * sc + d3 * sc;
+            }
+        }
+        for k in 0..8 {
+            let v = (sumi1[k] + sumi2[k]) as f32;
+            acc[k] = d.mul_add(v, acc[k]);
+        }
+    }
+    let r0 = acc[4] + acc[0];
+    let r1 = acc[5] + acc[1];
+    let r2 = acc[6] + acc[2];
+    let r3 = acc[7] + acc[3];
+    let s0 = r0 + r2;
+    let s1 = r1 + r3;
+    0.125f32 * (s0 + s1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
