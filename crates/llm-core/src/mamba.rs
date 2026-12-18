@@ -100,6 +100,13 @@ impl MambaConfig {
     pub fn group_of(&self, channel: usize) -> usize {
         channel * self.groups / self.inner
     }
+
+    /// The head a channel belongs to. A recorded file stores `ssm_a`, `ssm_d` and the dt
+    /// projection per head (`heads` values), and each head's value applies to all its
+    /// `head_dim` channels.
+    pub fn head_of(&self, channel: usize) -> usize {
+        channel / self.head_dim()
+    }
 }
 
 /// The recurrent state of one layer: `inner * state` floats, laid out `[inner][state]`.
@@ -132,16 +139,17 @@ impl MambaState {
 pub struct Step<'a> {
     /// `inner` values: the projected token.
     pub x: &'a [f32],
-    /// `inner` values: the step size of each channel, after its bias.
+    /// `inner` values (one per channel) or `heads` values (one per head, repeated over its
+    /// channels): the step size, after its bias.
     pub dt: &'a [f32],
-    /// `inner` values: the decay of each channel. Negative by construction (`-exp(A_log)`);
-    /// a positive value is refused, because a decay above one grows the state every token.
+    /// Same lengths as `dt`: the decay. Negative by construction (`-exp(A_log)`); a positive
+    /// value is refused, because a decay above one grows the state every token.
     pub a: &'a [f32],
     /// `groups * state` values: the input projection, one vector per group.
     pub b: &'a [f32],
     /// `groups * state` values: the output projection, one vector per group.
     pub c: &'a [f32],
-    /// `inner` values: the skip term.
+    /// Same lengths as `dt`: the skip term.
     pub d: &'a [f32],
 }
 
@@ -164,18 +172,24 @@ pub fn step<'a>(
             state.inner, state.state
         ));
     }
-    let want = [
+    let groups_len = cfg.groups * dim;
+    let per_channel = [
         ("x", p.x.len(), inner),
-        ("dt", p.dt.len(), inner),
-        ("a", p.a.len(), inner),
-        ("d", p.d.len(), inner),
-        ("b", p.b.len(), cfg.groups * dim),
-        ("c", p.c.len(), cfg.groups * dim),
+        ("b", p.b.len(), groups_len),
+        ("c", p.c.len(), groups_len),
         ("y", y.len(), inner),
     ];
-    for (name, got, len) in want {
+    for (name, got, len) in per_channel {
         if got != len {
             return Err(format!("mamba {name} has {got} values, expected {len}"));
+        }
+    }
+    for (name, got) in [("dt", p.dt.len()), ("a", p.a.len()), ("d", p.d.len())] {
+        if got != inner && got != cfg.heads {
+            return Err(format!(
+                "mamba {name} has {got} values, expected {inner} (per channel) or {} (per head)",
+                cfg.heads
+            ));
         }
     }
     for (i, &a) in p.a.iter().enumerate() {
@@ -194,8 +208,13 @@ pub fn step<'a>(
     }
     for i in 0..inner {
         let g = cfg.group_of(i);
-        let e = (p.dt[i] * p.a[i]).exp();
-        let bx = p.dt[i] * p.x[i];
+        // per-channel arrays index by channel; per-head arrays index by head
+        let h = |len: usize| if len == inner { i } else { cfg.head_of(i) };
+        let dt = p.dt[h(p.dt.len())];
+        let a = p.a[h(p.a.len())];
+        let d = p.d[h(p.d.len())];
+        let e = (dt * a).exp();
+        let bx = dt * p.x[i];
         let rows = &mut state.h[i * dim..(i + 1) * dim];
         let b = &p.b[g * dim..(g + 1) * dim];
         let c = &p.c[g * dim..(g + 1) * dim];
@@ -205,7 +224,7 @@ pub fn step<'a>(
             rows[s] = v;
             sum += c[s] as f64 * v as f64;
         }
-        y[i] = sum as f32 + p.d[i] * p.x[i];
+        y[i] = sum as f32 + d * p.x[i];
     }
     Ok(y)
 }
@@ -621,6 +640,58 @@ mod tests {
             heads: 1,
         };
         assert!(bad_cfg.check().is_err());
+    }
+
+    #[test]
+    fn per_head_parameters_repeat_over_the_head_channels() {
+        // inner 4, heads 2: channels 0-1 use head 0, channels 2-3 use head 1
+        let c = MambaConfig {
+            inner: 4,
+            state: 1,
+            groups: 1,
+            heads: 2,
+        };
+        assert_eq!(
+            (c.head_of(0), c.head_of(1), c.head_of(2), c.head_of(3)),
+            (0, 0, 1, 1)
+        );
+        let x = [1.0, 2.0, 3.0, 4.0];
+        let dt_h = [0.5, 1.0];
+        let a_h = [-1.0, -2.0];
+        let d_h = [0.1, 0.2];
+        let b = [2.0];
+        let cc = [1.0];
+        let mut y_head = [0.0; 4];
+        let mut st_head = MambaState::new(&c);
+        let p = Step {
+            x: &x,
+            dt: &dt_h,
+            a: &a_h,
+            b: &b,
+            c: &cc,
+            d: &d_h,
+        };
+        step(&mut st_head, &c, &p, &mut y_head).unwrap();
+        // spelling the same head values out per channel gives the same numbers
+        let dt = [0.5, 0.5, 1.0, 1.0];
+        let a = [-1.0, -1.0, -2.0, -2.0];
+        let d = [0.1, 0.1, 0.2, 0.2];
+        let mut y_flat = [0.0; 4];
+        let mut st_flat = MambaState::new(&c);
+        let q = Step {
+            x: &x,
+            dt: &dt,
+            a: &a,
+            b: &b,
+            c: &cc,
+            d: &d,
+        };
+        step(&mut st_flat, &c, &q, &mut y_flat).unwrap();
+        assert_eq!(y_head, y_flat);
+        assert_eq!(st_head.h(), st_flat.h());
+        // channel 0: h = 0.5*1*2 = 1, y = 1 + 0.1*1; channel 2: h = 1*3*2 = 6, y = 6 + 0.2*3
+        assert!((y_head[0] - 1.1).abs() < 1e-5, "{}", y_head[0]);
+        assert!((y_head[2] - 6.6).abs() < 1e-5, "{}", y_head[2]);
     }
 
     #[test]
