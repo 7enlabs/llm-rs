@@ -620,10 +620,21 @@ impl SsmLayer {
         }
         let row_bytes = self.in_weight.len() / self.in_rows;
         let xq = crate::quant::act_for_weight(&self.in_kind, x);
+        let exact_iq4 = if self.in_kind == "IQ4_NL" {
+            Some(crate::quant::quantize_q8_0_ggml(x))
+        } else {
+            None
+        };
         let inner = self.in_rows - self.conv.channels - self.d.len();
         let mut out = Vec::with_capacity(self.in_rows);
         for r in 0..self.in_rows {
             let bytes = &self.in_weight[r * row_bytes..(r + 1) * row_bytes];
+            if let Some(aq) = &exact_iq4 {
+                if let Some(v) = crate::quant::dot_iq4_nl_q8_0(bytes, aq) {
+                    out.push(v);
+                    continue;
+                }
+            }
             let dv = crate::formats::dequant_by_name(&self.in_kind, bytes)
                 .ok_or_else(|| format!("mamba project: bad tensor {}", self.in_kind))?;
             if dv.len() != self.in_cols {
