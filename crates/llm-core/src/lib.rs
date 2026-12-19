@@ -82,6 +82,7 @@ pub mod tokenizer;
 pub mod tokenizer_vn;
 pub mod tool;
 pub mod train;
+pub mod verify;
 pub mod video;
 #[cfg(unix)]
 pub mod vulkan;
