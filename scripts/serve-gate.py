@@ -20,10 +20,14 @@ import time
 import urllib.error
 import urllib.request
 
-parser = argparse.ArgumentParser(description="Measure serve scaling and lifecycle gates")
+parser = argparse.ArgumentParser(
+    description="Measure serve scaling and lifecycle gates"
+)
 parser.add_argument("port", type=int)
 parser.add_argument("max_tokens", type=int, nargs="?", default=64)
-parser.add_argument("--rounds", type=int, default=1, help="repeat single/batch measurements")
+parser.add_argument(
+    "--rounds", type=int, default=1, help="repeat single/batch measurements"
+)
 args = parser.parse_args()
 if args.rounds < 1 or args.max_tokens < 1:
     parser.error("rounds and max_tokens must be positive")
@@ -175,7 +179,9 @@ for run in range(args.rounds):
         f"ratio {ratio:.3f} wall_s {wall8:.2f} single_wall_s {wall1:.2f}"
     )
 median_ratio = statistics.median(ratios)
-print(f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}")
+print(
+    f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}"
+)
 check("8 concurrent clients", not all_errs, f"runs={args.rounds} errs={all_errs}")
 check("scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x")
 latencies.sort()
