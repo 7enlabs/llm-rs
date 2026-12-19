@@ -3141,7 +3141,9 @@ impl Model {
             let t0 = std::time::Instant::now();
             let out = match pool {
                 Some(p) => p.gemv_mat(m, act),
-                None => m.gemv(act),
+                // No pool: go through the backend seam so a device implementation can take over
+                // without touching the layer code. The CPU backend calls this same `Mat::gemv`.
+                None => crate::backend::active().gemv(m, act),
             };
             if timed {
                 let ns = t0.elapsed().as_nanos();
