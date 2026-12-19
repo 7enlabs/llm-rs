@@ -116,6 +116,59 @@ pub fn peek_tokens(path: &Path) -> io::Result<Vec<u32>> {
     Ok(tokens)
 }
 
+/// Write a session without a flat cache: the caller supplies each layer's rows.
+///
+/// The scheduler keeps prompt KV in blocks, so materialising a whole `KvCache` just to save it
+/// would cost `layers * ctx * dim` f16 twice. Here the caller fills one layer's buffers at a
+/// time, and the file is the same format `save` writes.
+pub fn save_rows(
+    path: &Path,
+    tokens: &[u32],
+    ctx: usize,
+    kv_dim: usize,
+    layers: usize,
+    mut rows: impl FnMut(usize, &mut [u16], &mut [u16]),
+) -> io::Result<u64> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::new(f);
+    let mut written = 0u64;
+    let mut put = |w: &mut BufWriter<File>, b: &[u8]| -> io::Result<()> {
+        w.write_all(b)?;
+        written += b.len() as u64;
+        Ok(())
+    };
+    put(&mut w, MAGIC)?;
+    for v in [
+        VERSION,
+        layers as u32,
+        ctx as u32,
+        kv_dim as u32,
+        tokens.len() as u32,
+        tokens.len() as u32,
+    ] {
+        put(&mut w, &v.to_le_bytes())?;
+    }
+    for t in tokens {
+        put(&mut w, &t.to_le_bytes())?;
+    }
+    let live = tokens.len() * kv_dim;
+    let mut k = vec![0u16; live];
+    let mut v = vec![0u16; live];
+    for layer in 0..layers {
+        k.iter_mut().for_each(|x| *x = 0);
+        v.iter_mut().for_each(|x| *x = 0);
+        rows(layer, &mut k, &mut v);
+        for slot in &k {
+            put(&mut w, &slot.to_le_bytes())?;
+        }
+        for slot in &v {
+            put(&mut w, &slot.to_le_bytes())?;
+        }
+    }
+    w.flush()?;
+    Ok(written)
+}
+
 /// Read a state file back, refusing anything that does not describe this model shape.
 pub fn load(path: &Path, ctx: usize, kv_dim: usize) -> io::Result<Saved> {
     let mut r = BufReader::new(File::open(path)?);

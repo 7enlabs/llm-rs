@@ -7,7 +7,8 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use llm_core::kv_pool::{KvPool, BLOCK_TOKENS};
-use llm_core::scheduler::{Request as SchedRequest, Scheduler};
+use llm_core::scheduler::{CachedPrefix, Request as SchedRequest, Scheduler};
+use llm_core::state;
 
 use super::sse::{self, Fmt, StreamItem};
 use super::{field_str, generate, limits, messages, quote, Engine, Gen, Job, Reply};
@@ -112,6 +113,8 @@ struct Pending {
     prompt_tokens: usize,
     ids: Vec<u32>,
     text: String,
+    /// Prompt tokens the scheduler reused from a saved session instead of prefilling.
+    cached_tokens: usize,
     t0: Instant,
 }
 
@@ -136,6 +139,9 @@ impl Batcher {
         if e.workers > 1 {
             sched = sched.with_compute(llm_core::pool::Pool::new(e.workers));
         }
+        // The single-request path saves each prompt it prefills; the batch path must do the same,
+        // otherwise the next turn has nothing to reuse and cached_tokens stays 0 forever.
+        sched = sched.with_prompt_capture(e.cache.is_some());
         let enabled = e.model.gemma.is_none() && e.model.phi2.is_none() && e.model.ds2.is_none();
         Batcher {
             sched,
@@ -180,10 +186,32 @@ impl Batcher {
         let max_new = req.max_tokens.min(e.ctx - req.ids.len());
         let prompt_tokens = req.ids.len();
         let stream = matches!(reply, Reply::Stream(_));
+        // The single-request path already restores the longest saved prefix; the batch path did
+        // not, so two turns of one conversation paid prefill twice. Load the same file and hand
+        // the scheduler its KV, which it imports instead of prefilling.
+        let cached = e.cache.as_ref().and_then(|c| {
+            let (entry, shared) = c.lookup(&req.ids)?;
+            let shared = shared.min(req.ids.len().saturating_sub(1));
+            let kv_dim = e.model.cfg.n_head_kv * e.model.cfg.head_dim;
+            let saved = state::load(&entry.path, e.ctx, kv_dim).ok()?;
+            if shared == 0
+                || saved.tokens.len() < shared
+                || saved.tokens[..shared] != req.ids[..shared]
+            {
+                return None;
+            }
+            let mut kv = saved.kv;
+            kv.truncate(shared);
+            Some(CachedPrefix {
+                tokens: req.ids[..shared].to_vec(),
+                kv,
+            })
+        });
         if let Err(err) = self.sched.submit(SchedRequest {
             id,
             prompt: req.ids,
             max_new,
+            cached,
         }) {
             e.metrics.errors += 1;
             refuse(reply, &err);
@@ -212,6 +240,7 @@ impl Batcher {
                 prompt_tokens,
                 ids: Vec::new(),
                 text: String::new(),
+                cached_tokens: 0,
                 t0: Instant::now(),
             },
         );
@@ -224,6 +253,18 @@ impl Batcher {
             return;
         }
         let events = self.sched.step(&e.model);
+        for (id, tokens, kv) in self.sched.take_prompt_snapshots() {
+            if let Some(c) = e.cache.as_mut() {
+                if let Err(err) = c.store(&tokens, &kv) {
+                    eprintln!("prompt cache: request {id} not saved: {err}");
+                }
+            }
+        }
+        for (id, n) in self.sched.take_cached_hits() {
+            if let Some(c) = self.clients.get_mut(&id) {
+                c.cached_tokens = n;
+            }
+        }
         let mut dead = Vec::new();
         for (id, tok) in events {
             let Some(c) = self.clients.get_mut(&id) else {
@@ -269,7 +310,7 @@ impl Batcher {
         let g = Gen {
             text: e.tok.decode(&out),
             prompt_tokens: c.prompt_tokens,
-            cached_tokens: 0,
+            cached_tokens: c.cached_tokens,
             completion_tokens: n,
             prefill_s: 0.0,
             gen_s,

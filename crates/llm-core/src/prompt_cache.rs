@@ -117,6 +117,34 @@ impl PromptCache {
         })
     }
 
+    /// Save a session whose KV still lives in a caller-owned layout, and index it.
+    ///
+    /// Same file format and index as [`PromptCache::store`]; the caller fills one layer's rows at
+    /// a time through `rows`, which a block cache can do without materialising a whole `KvCache`.
+    pub fn store_rows(
+        &mut self,
+        tokens: &[u32],
+        ctx: usize,
+        kv_dim: usize,
+        layers: usize,
+        rows: impl FnMut(usize, &mut [u16], &mut [u16]),
+    ) -> io::Result<u64> {
+        let path = self.dir.join(format!("{:016x}.{EXT}", hash_tokens(tokens)));
+        let bytes = state::save_rows(&path, tokens, ctx, kv_dim, layers, rows)?;
+        self.entries.retain(|e| e.path != path);
+        self.entries.push(Entry {
+            path: path.clone(),
+            tokens: tokens.to_vec(),
+            bytes,
+        });
+        self.evict()?;
+        Ok(if self.entries.iter().any(|e| e.path == path) {
+            bytes
+        } else {
+            0
+        })
+    }
+
     /// Drop the oldest files until the directory fits the budget, the newest one included.
     ///
     /// The budget is a hard cap. Keeping the file just written because "it is only one" is how a
