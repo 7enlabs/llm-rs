@@ -4,6 +4,11 @@
 //! `{"prompt":[1,2],"rollouts":[{"tokens":[3,4],"logprobs":[-0.1,-0.2],"reward":1.0}]}`
 //! `tokens`/`logprobs` cover generated action tokens only; observations and tool
 //! templates stay out of the policy loss. The result is consumed by `llm-grpo train`.
+//!
+//! A rollout may add `"segments":[{"tokens":2,"advantage":1.0},{"tokens":1,"advantage":-0.5,"first_error":true}]`:
+//! contiguous token widths that sum to `tokens.len()`. Each segment advantage is copied to its
+//! tokens; once a segment sets `first_error`, later segment advantages become 0. This carries
+//! process-verifier credit into the GRPO cache without changing outcome-reward semantics.
 
 use crate::grpo::{self, Group, Rollout};
 use crate::json::Json;
@@ -101,10 +106,99 @@ pub fn parse_groups(text: &str) -> Result<Vec<Group>, String> {
                     lineno + 1
                 ));
             }
+            let process_advantages = match r.get("segments") {
+                None => Vec::new(),
+                Some(raw_segments) => {
+                    let segments = raw_segments.as_arr().ok_or_else(|| {
+                        format!("line {} rollout {i}: segments must be an array", lineno + 1)
+                    })?;
+                    if segments.is_empty() {
+                        return Err(format!(
+                            "line {} rollout {i}: segments must not be empty",
+                            lineno + 1
+                        ));
+                    }
+                    let mut dense = Vec::with_capacity(tokens.len());
+                    let mut covered = 0usize;
+                    let mut failed = false;
+                    for (si, segment) in segments.iter().enumerate() {
+                        let width =
+                            segment
+                                .get("tokens")
+                                .and_then(Json::as_f64)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "line {} rollout {i} segment {si}: missing tokens",
+                                        lineno + 1
+                                    )
+                                })?;
+                        if !width.is_finite()
+                            || width.fract() != 0.0
+                            || width < 1.0
+                            || width > tokens.len() as f64
+                        {
+                            return Err(format!(
+                                "line {} rollout {i} segment {si}: tokens must be an integer in 1..={}",
+                                lineno + 1,
+                                tokens.len()
+                            ));
+                        }
+                        let advantage =
+                            segment
+                                .get("advantage")
+                                .and_then(Json::as_f64)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "line {} rollout {i} segment {si}: missing advantage",
+                                        lineno + 1
+                                    )
+                                })? as f32;
+                        if !advantage.is_finite() {
+                            return Err(format!(
+                                "line {} rollout {i} segment {si}: non-finite advantage",
+                                lineno + 1
+                            ));
+                        }
+                        let first_error = segment
+                            .get("first_error")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false);
+                        covered = covered.checked_add(width as usize).ok_or_else(|| {
+                            format!(
+                                "line {} rollout {i}: segment token count overflow",
+                                lineno + 1
+                            )
+                        })?;
+                        if covered > tokens.len() {
+                            return Err(format!(
+                                "line {} rollout {i}: segments cover more than {} tokens",
+                                lineno + 1,
+                                tokens.len()
+                            ));
+                        }
+                        if !failed {
+                            dense.extend(std::iter::repeat_n(advantage, width as usize));
+                            failed = first_error;
+                        } else {
+                            dense.extend(std::iter::repeat_n(0.0, width as usize));
+                        }
+                    }
+                    if covered != tokens.len() {
+                        return Err(format!(
+                            "line {} rollout {i}: segments cover {} tokens but rollout has {}",
+                            lineno + 1,
+                            covered,
+                            tokens.len()
+                        ));
+                    }
+                    dense
+                }
+            };
             rollouts.push(Rollout {
                 sampled: tokens,
                 logprobs,
                 reward,
+                process_advantages,
             });
         }
         groups.push(Group { prompt, rollouts });
@@ -131,6 +225,45 @@ mod tests {
     const JSONL: &str = r#"{"prompt":[1,2],"rollouts":[{"tokens":[3,4],"logprobs":[-0.1,-0.2],"reward":1.0},{"tokens":[5,6],"logprobs":[-0.3,-0.4],"reward":0.0}]}
 {"prompt":[7],"rollouts":[{"tokens":[8],"logprobs":[-0.5],"reward":0.5}]}
 "#;
+
+    #[test]
+    fn parses_segments_into_dense_process_advantages() {
+        // A negative verifier advantage marks first error; later segment credits are discarded.
+        let line = r#"{"prompt":[1],"rollouts":[{"tokens":[10,11,12,13],"logprobs":[-0.1,-0.2,-0.3,-0.4],"reward":1.0,"segments":[{"tokens":1,"advantage":1.0},{"tokens":2,"advantage":-0.5,"first_error":true},{"tokens":1,"advantage":1.0}]}]}"#;
+        let groups = parse_groups(line).unwrap();
+        assert_eq!(
+            groups[0].rollouts[0].process_advantages,
+            vec![1.0, -0.5, -0.5, 0.0]
+        );
+        let clean = r#"{"prompt":[1],"rollouts":[{"tokens":[10,11,12],"logprobs":[-0.1,-0.2,-0.3],"reward":1.0,"segments":[{"tokens":2,"advantage":0.5},{"tokens":1,"advantage":1.0,"first_error":true}]}]}"#;
+        let groups = parse_groups(clean).unwrap();
+        assert_eq!(
+            groups[0].rollouts[0].process_advantages,
+            vec![0.5, 0.5, 1.0]
+        );
+        let back = to_grpo_cache(line, 1.0).unwrap();
+        let (groups, _) = grpo::decode(&back).unwrap();
+        assert_eq!(
+            groups[0].rollouts[0].process_advantages,
+            vec![1.0, -0.5, -0.5, 0.0]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_segments() {
+        // coverage must equal token count
+        let short = r#"{"prompt":[1],"rollouts":[{"tokens":[10,11],"logprobs":[-0.1,-0.2],"reward":1.0,"segments":[{"tokens":1,"advantage":1.0}]}]}"#;
+        assert!(parse_groups(short).is_err());
+        // zero-width segment
+        let zero = r#"{"prompt":[1],"rollouts":[{"tokens":[10],"logprobs":[-0.1],"reward":1.0,"segments":[{"tokens":0,"advantage":1.0}]}]}"#;
+        assert!(parse_groups(zero).is_err());
+        // non-finite segment advantage
+        let nan = r#"{"prompt":[1],"rollouts":[{"tokens":[10],"logprobs":[-0.1],"reward":1.0,"segments":[{"tokens":1,"advantage":1e999}]}]}"#;
+        assert!(parse_groups(nan).is_err());
+        // empty segments array is not a silent fallback
+        let empty = r#"{"prompt":[1],"rollouts":[{"tokens":[10],"logprobs":[-0.1],"reward":1.0,"segments":[]}]}"#;
+        assert!(parse_groups(empty).is_err());
+    }
 
     #[test]
     fn parses_roundtrips_and_rejects_bad_alignment() {

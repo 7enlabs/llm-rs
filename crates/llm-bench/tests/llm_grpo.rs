@@ -29,6 +29,7 @@ fn group(rewards: &[f32]) -> Group {
                 sampled: vec![3, 4],
                 logprobs: vec![-0.5, -0.5],
                 reward,
+                process_advantages: Vec::new(),
             })
             .collect(),
     }

@@ -8,7 +8,7 @@
 //! File layout (little endian), one `cache` file:
 //!
 //! ```text
-//! MAGIC           9 bytes "LLMGRPO2\n"
+//! MAGIC           9 bytes "LLMGRPO3\n"
 //! f32 sampling temperature the rollouts were drawn at
 //! per group:
 //!   u32 prompt_len, then prompt_len x u32 ids
@@ -17,10 +17,15 @@
 //!     u32 gen_len, then gen_len x u32 sampled ids
 //!     gen_len x f32 old log-probabilities
 //!     f32 reward
+//!     u32 process_len, then process_len x f32 per-token process advantages
 //! footer: u64 group count   (written last; a cut-short write fails the check)
 //! ```
+//!
+//! `process_len` is either 0 (plain outcome-reward GRPO) or `gen_len` (dense token credit
+//! added to the group advantage). Older "LLMGRPO2\n" caches decode with no process advantages.
 
-pub const MAGIC: &[u8; 9] = b"LLMGRPO2\n";
+pub const MAGIC: &[u8; 9] = b"LLMGRPO3\n";
+pub const MAGIC_V2: &[u8; 9] = b"LLMGRPO2\n";
 
 /// One sampled completion for a shared prompt.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +34,9 @@ pub struct Rollout {
     /// Log-probability the rollout policy gave each sampled token, at the sampling temperature.
     pub logprobs: Vec<f32>,
     pub reward: f32,
+    /// Optional per-token process credit, same length as `sampled` when non-empty. It is added
+    /// to the scalar group advantage at that token (step-verifier / dense reward shaping).
+    pub process_advantages: Vec<f32>,
 }
 
 /// All rollouts generated for one prompt. Rewards are compared inside this group.
@@ -129,6 +137,10 @@ pub fn encode(groups: &[Group], temperature: f32) -> Vec<u8> {
                 out.extend_from_slice(&lp.to_le_bytes());
             }
             out.extend_from_slice(&r.reward.to_le_bytes());
+            out.extend_from_slice(&(r.process_advantages.len() as u32).to_le_bytes());
+            for a in &r.process_advantages {
+                out.extend_from_slice(&a.to_le_bytes());
+            }
         }
     }
     out.extend_from_slice(&(groups.len() as u64).to_le_bytes());
@@ -161,10 +173,18 @@ fn f32_at(bytes: &[u8], at: &mut usize) -> Result<f32, String> {
 /// Parse the cache. The footer count must equal the number of groups in the body, and every
 /// rollout must carry one log-probability per sampled token. A cut-short file is refused.
 pub fn decode(bytes: &[u8]) -> Result<(Vec<Group>, f32), String> {
-    if bytes.len() < MAGIC.len() + 12 || &bytes[..MAGIC.len()] != MAGIC {
+    if bytes.len() < 9 {
+        return Err("llm-grpo cache is too short".into());
+    }
+    let magic = &bytes[..9];
+    if magic != MAGIC && magic != MAGIC_V2 {
         return Err("not an llm-grpo cache (bad magic)".into());
     }
-    let t0 = MAGIC.len();
+    let v3 = magic == MAGIC;
+    if bytes.len() < 9 + 12 {
+        return Err("llm-grpo cache is too short".into());
+    }
+    let t0 = 9;
     let temperature = f32::from_bits(u32::from_le_bytes([
         bytes[t0],
         bytes[t0 + 1],
@@ -177,7 +197,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<Group>, f32), String> {
         ));
     }
     let body_end = bytes.len() - 8;
-    let mut at = MAGIC.len() + 4;
+    let mut at = magic.len() + 4;
     let mut groups = Vec::new();
     while at < body_end {
         let plen = u32_at(bytes, &mut at)? as usize;
@@ -213,10 +233,30 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<Group>, f32), String> {
             if !reward.is_finite() {
                 return Err("rollout reward is not finite".into());
             }
+            let mut process_advantages = Vec::new();
+            if v3 {
+                let plen = u32_at(bytes, &mut at)? as usize;
+                if plen != 0 && plen != gen_len {
+                    return Err(format!(
+                        "rollout has {plen} process advantages for {gen_len} tokens"
+                    ));
+                }
+                if plen > (body_end.saturating_sub(at)) / 4 {
+                    return Err("process advantage list runs past the footer".into());
+                }
+                for _ in 0..plen {
+                    let a = f32_at(bytes, &mut at)?;
+                    if !a.is_finite() {
+                        return Err("rollout process advantage is not finite".into());
+                    }
+                    process_advantages.push(a);
+                }
+            }
             rollouts.push(Rollout {
                 sampled,
                 logprobs,
                 reward,
+                process_advantages,
             });
         }
         if at > body_end {
@@ -369,6 +409,18 @@ pub fn rollout_loss_and_grad(
             rollout.logprobs.len()
         ));
     }
+    if !rollout.process_advantages.is_empty()
+        && rollout.process_advantages.len() != rollout.sampled.len()
+    {
+        return Err(format!(
+            "rollout has {} process advantages for {} sampled tokens",
+            rollout.process_advantages.len(),
+            rollout.sampled.len()
+        ));
+    }
+    if rollout.process_advantages.iter().any(|a| !a.is_finite()) {
+        return Err("rollout process advantages contain a non-finite number".into());
+    }
     if cfg.kl_beta > 0.0 {
         match reference {
             Some(r) if r.len() == rollout.sampled.len() => {}
@@ -377,7 +429,7 @@ pub fn rollout_loss_and_grad(
                     "reference has {} log-probabilities for {} tokens",
                     r.len(),
                     rollout.sampled.len()
-                ))
+                ));
             }
             None => return Err("kl_beta > 0 requires reference log-probabilities".into()),
         }
@@ -421,7 +473,7 @@ pub fn rollout_loss_and_grad(
         }
         let ratio = (cur - old).clamp(-20.0, 20.0).exp();
         let clamped = ratio.clamp(1.0 - cfg.clip_low, 1.0 + cfg.clip_high);
-        let a = advantage as f64;
+        let a = advantage as f64 + rollout.process_advantages.get(i).copied().unwrap_or(0.0) as f64;
         let (surrogate, dcur_pg) = if a == 0.0 {
             (0.0, 0.0)
         } else {
@@ -497,6 +549,7 @@ mod tests {
             sampled: vec![11, 12],
             logprobs: vec![-0.3, -0.7],
             reward: 1.0,
+            process_advantages: Vec::new(),
         }
     }
 
@@ -509,6 +562,7 @@ mod tests {
                     sampled: vec![13],
                     logprobs: vec![-0.2],
                     reward: 0.0,
+                    process_advantages: Vec::new(),
                 },
             ],
         }
@@ -545,6 +599,63 @@ mod tests {
     }
 
     #[test]
+    fn process_advantages_shift_only_their_own_token_gradient() {
+        let cfg = Config {
+            kl_beta: 0.0,
+            ..Config::default()
+        };
+        let logits = vec![vec![0.0f32, 0.0], vec![0.0f32, 0.0], vec![0.0f32, 0.0]];
+        let p = Rollout {
+            sampled: vec![0, 0],
+            logprobs: vec![-std::f32::consts::LN_2, -std::f32::consts::LN_2],
+            reward: 0.0,
+            process_advantages: vec![1.0, 0.0],
+        };
+        let (st, g) = rollout_loss_and_grad(&logits, 1, &p, None, 0.0, &cfg, 1.0).expect("loss");
+        // token 0 has advantage 1, token 1 has 0: loss = -1, gradient only on row 0.
+        assert!((st.loss + 1.0).abs() < 1e-6, "loss {}", st.loss);
+        assert!((g[0][0] + 0.5).abs() < 1e-6, "g {:?}", g[0]);
+        assert!((g[0][1] - 0.5).abs() < 1e-6, "g {:?}", g[0]);
+        assert!(g[1].iter().all(|x| *x == 0.0));
+        assert!(g[2].iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn a_cache_round_trips_dense_process_advantages_and_accepts_v2() {
+        let mut g = group();
+        g.rollouts[0].process_advantages = vec![0.25, -0.5];
+        let bytes = encode(std::slice::from_ref(&g), 1.0);
+        assert_eq!(&bytes[..9], b"LLMGRPO3\n");
+        let (back, _) = decode(&bytes).unwrap();
+        assert_eq!(back[0], g);
+        // A malformed list length is refused rather than truncated or ignored.
+        let mut bad = g.clone();
+        bad.rollouts[0].process_advantages.pop();
+        assert!(decode(&encode(&[bad], 1.0)).is_err());
+        // Legacy v2 caches decode with no process advantages.
+        let old = g.rollouts[0].clone();
+        let mut v2 = b"LLMGRPO2\n".to_vec();
+        v2.extend_from_slice(&1.0f32.to_le_bytes());
+        v2.extend_from_slice(&(1u32).to_le_bytes());
+        v2.extend_from_slice(&7u32.to_le_bytes());
+        v2.extend_from_slice(&(1u32).to_le_bytes());
+        v2.extend_from_slice(&(old.sampled.len() as u32).to_le_bytes());
+        for id in &old.sampled {
+            v2.extend_from_slice(&id.to_le_bytes());
+        }
+        for lp in &old.logprobs {
+            v2.extend_from_slice(&lp.to_le_bytes());
+        }
+        v2.extend_from_slice(&old.reward.to_le_bytes());
+        v2.extend_from_slice(&(1u64).to_le_bytes());
+        let (back, _) = decode(&v2).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].prompt, vec![7]);
+        assert_eq!(back[0].rollouts[0].sampled, old.sampled);
+        assert!(back[0].rollouts[0].process_advantages.is_empty());
+    }
+
+    #[test]
     fn group_norm_has_zero_mean_and_unit_variance() {
         let a = advantages(&[1.0, 0.0, 0.0, 1.0], Advantage::GroupNorm);
         assert_eq!(a, vec![1.0, -1.0, -1.0, 1.0]);
@@ -572,6 +683,7 @@ mod tests {
             sampled: vec![0],
             logprobs: vec![-std::f32::consts::LN_2],
             reward: 0.0,
+            process_advantages: Vec::new(),
         };
         let r = ref_lp.map(|v| vec![v]);
         let (st, g) = rollout_loss_and_grad(&logits, 2, &p, r.as_deref(), advantage, &cfg, 1.0)
@@ -606,6 +718,7 @@ mod tests {
             sampled: vec![0],
             logprobs: vec![cur - 0.2],
             reward: 0.0,
+            process_advantages: Vec::new(),
         };
         let (st, g) =
             rollout_loss_and_grad(&logits, 2, &above, None, 1.0, &cfg, 1.0).expect("loss");
@@ -621,6 +734,7 @@ mod tests {
             sampled: vec![0],
             logprobs: vec![cur + 0.2],
             reward: 0.0,
+            process_advantages: Vec::new(),
         };
         let (st3, g3) =
             rollout_loss_and_grad(&logits, 2, &below, None, 1.0, &cfg, 1.0).expect("loss");
@@ -667,6 +781,7 @@ mod tests {
             sampled: vec![1],
             logprobs: vec![-1.0],
             reward: 0.0,
+            process_advantages: Vec::new(),
         };
         let ref_lp = [-1.2f32];
         let (_, want) =
@@ -711,6 +826,7 @@ mod prompt_zero_tests {
             sampled: vec![1],
             logprobs: vec![-0.1],
             reward: 1.0,
+            process_advantages: Vec::new(),
         };
         let logits = vec![vec![0.1f32; 8]; 2];
         let err = rollout_loss_and_grad(&logits, 0, &rollout, None, 1.0, &cfg, 1.0).unwrap_err();
@@ -741,6 +857,7 @@ mod cache_temperature_tests {
                 sampled: vec![2],
                 logprobs: vec![-0.1],
                 reward: 1.0,
+                process_advantages: Vec::new(),
             }],
         };
         for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
@@ -768,6 +885,7 @@ mod kl_clamp_tests {
             sampled: vec![2],
             logprobs: vec![-(4.0f32).ln()],
             reward: 1.0,
+            process_advantages: Vec::new(),
         };
         let logits = vec![vec![0.0f32; 4]; 2];
         let reference = [-30.0f32 - (4.0f32).ln()]; // ref - cur = -30, clamped to -20

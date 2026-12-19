@@ -169,6 +169,7 @@ fn cache_group(
             sampled,
             logprobs,
             reward,
+            process_advantages: Vec::new(),
         });
     }
     Group {
