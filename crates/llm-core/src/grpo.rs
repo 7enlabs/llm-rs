@@ -369,6 +369,15 @@ pub fn logprobs_from_logits(
     Ok(out)
 }
 
+/// Weight one non-empty rollout for equal sample mean with a token mean inside each rollout.
+/// The caller assigns zero weight to empty completions and excludes them from rollout_count.
+pub fn sample_mean_weight(rollout_count: usize, token_count: usize) -> Result<f32, String> {
+    if rollout_count == 0 || token_count == 0 {
+        return Err("sample-mean weight requires non-empty rollouts and tokens".into());
+    }
+    Ok(1.0 / rollout_count as f32 / token_count as f32)
+}
+
 /// Weighted sums over one rollout's tokens, plus the gradient with respect to the logits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RolloutStats {
@@ -381,8 +390,9 @@ pub struct RolloutStats {
 }
 
 /// Clipped policy-gradient loss + k3 KL for one rollout, and the gradient in `Model::backward`'s
-/// logits layout. `weight` normally is `1 / total_tokens_in_group`, so a group's loss and
-/// gradient are token-averaged across all its rollouts. Positions predicting the prompt stay zero.
+/// logits layout. `weight` is supplied by the group reduction: the trainer uses `1 / (rollouts *
+/// this_rollout_tokens)` to take a mean per rollout and then a mean over rollouts. Positions predicting
+/// the prompt stay zero.
 ///
 /// `pg = -min(ratio * A, clamp(ratio) * A)` with `ratio = exp(cur - old)`;
 /// `kl = exp(ref - cur) - (ref - cur) - 1` (Megatron-LM's k3 estimator).
@@ -596,6 +606,54 @@ mod tests {
         bad.rollouts[0].logprobs.pop();
         let bytes = encode(&[bad], 1.0);
         assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn sample_mean_weights_equalize_rollouts_and_preserve_equal_length_scale() {
+        assert!((sample_mean_weight(2, 1).unwrap() - 0.5).abs() < 1e-7);
+        assert!((sample_mean_weight(2, 3).unwrap() - 1.0 / 6.0).abs() < 1e-7);
+        assert!((sample_mean_weight(4, 5).unwrap() - 1.0 / 20.0).abs() < 1e-7);
+        assert!(sample_mean_weight(0, 1).is_err());
+        assert!(sample_mean_weight(2, 0).is_err());
+    }
+
+    #[test]
+    fn sample_mean_equalizes_gradient_mass_for_lengths_one_and_three() {
+        let cfg = Config {
+            kl_beta: 0.0,
+            ..Config::default()
+        };
+        let logits = vec![vec![0.0f32, 0.0]; 4];
+        let make = |sampled: Vec<u32>| Rollout {
+            logprobs: vec![-std::f32::consts::LN_2; sampled.len()],
+            sampled,
+            reward: 0.0,
+            process_advantages: Vec::new(),
+        };
+        let short = make(vec![0]);
+        let long = make(vec![0, 0, 0]);
+        let run = |r: &Rollout| {
+            rollout_loss_and_grad(
+                &logits,
+                1,
+                r,
+                None,
+                1.0,
+                &cfg,
+                sample_mean_weight(2, r.sampled.len()).unwrap(),
+            )
+            .unwrap()
+        };
+        let (short_stats, short_grad) = run(&short);
+        let (long_stats, long_grad) = run(&long);
+        assert!((short_stats.loss - long_stats.loss).abs() < 1e-6);
+        let mass = |g: &[Vec<f32>]| g.iter().flatten().map(|v| v.abs() as f64).sum::<f64>();
+        assert!(
+            (mass(&short_grad) - mass(&long_grad)).abs() < 1e-7,
+            "short={} long={}",
+            mass(&short_grad),
+            mass(&long_grad)
+        );
     }
 
     #[test]

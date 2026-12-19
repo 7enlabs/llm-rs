@@ -502,14 +502,14 @@ fn run_train(args: &[String]) {
     for step in 0..steps {
         let gi = trainable[step % trainable.len()];
         let group = &groups[gi];
+        if group.rollouts.iter().any(|r| r.sampled.is_empty()) {
+            die(&format!(
+                "step {step}: group {gi} contains an empty response rollout"
+            ));
+        }
         let adv = step_advantages(&mut model, group, &w_v, value_head, adv_given, adv);
         let mut v_loss_step = 0f32;
         let mut dw_v = vec![0f32; model.d];
-        let total_tokens: usize = group.rollouts.iter().map(|r| r.sampled.len()).sum();
-        if total_tokens == 0 {
-            die(&format!("step {step}: group {gi} has zero response tokens"));
-        }
-        let weight = 1.0f32 / total_tokens as f32;
         let mut total_grad = vec![0f32; model.n_params()];
         let mut loss = 0f32;
         let mut kl = 0f32;
@@ -523,6 +523,8 @@ fn run_train(args: &[String]) {
             } else {
                 None
             };
+            let weight = grpo::sample_mean_weight(group.rollouts.len(), rollout.sampled.len())
+                .unwrap_or_else(|e| die(&format!("step {step} rollout {ri}: {e}")));
             let (stats, dlogits) = grpo::rollout_loss_and_grad(
                 &cache.logits,
                 group.prompt.len(),

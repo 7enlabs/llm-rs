@@ -89,6 +89,43 @@ fn filter_same_reward_keeps_mixed_group_and_reports_skips() {
 }
 
 #[test]
+fn train_rejects_a_group_with_an_empty_response_rollout() {
+    let dir = scratch("empty-rollout");
+    let gguf = gen::write_gguf_gqa(&dir, 1, 44, 1);
+    let cache = dir.join("empty.bin");
+    let mut bad = group(&[0.0, 1.0]);
+    bad.rollouts[1].sampled.clear();
+    bad.rollouts[1].logprobs.clear();
+    std::fs::write(&cache, grpo::encode(&[bad], 1.0)).expect("write cache");
+    let out = Command::new(bin())
+        .args([
+            "train",
+            "--student",
+            gguf.to_str().unwrap(),
+            "--cache",
+            cache.to_str().unwrap(),
+            "--save",
+            dir.join("out.gguf").to_str().unwrap(),
+            "--steps",
+            "1",
+            "--kl-beta",
+            "0",
+        ])
+        .output()
+        .expect("run llm-grpo train");
+    assert!(
+        !out.status.success(),
+        "empty response group must be rejected"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("contains an empty response rollout"),
+        "wrong error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filter_same_reward_refuses_a_cache_with_no_mixed_group() {
     let dir = scratch("all-same");
     let gguf = gen::write_gguf_gqa(&dir, 1, 42, 1);
