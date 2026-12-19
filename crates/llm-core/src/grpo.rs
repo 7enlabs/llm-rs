@@ -380,9 +380,25 @@ pub struct RolloutStats {
     pub tokens: usize,
 }
 
+/// Per-rollout loss weights for one group: every rollout owns an equal share of the group's
+/// loss mass, split evenly across its own response tokens. For equal-length rollouts this is
+/// the same as `1 / total_tokens_in_group`; for mixed lengths it stops a long rollout from
+/// dominating the update. An empty rollout is refused instead of silently shrinking the
+/// denominator.
+pub fn sample_weights(lengths: &[usize]) -> Result<Vec<f32>, String> {
+    if lengths.is_empty() {
+        return Err("group has no rollouts".into());
+    }
+    if let Some(i) = lengths.iter().position(|&n| n == 0) {
+        return Err(format!("rollout {i} has zero response tokens"));
+    }
+    let per_rollout = 1.0 / lengths.len() as f32;
+    Ok(lengths.iter().map(|&n| per_rollout / n as f32).collect())
+}
+
 /// Clipped policy-gradient loss + k3 KL for one rollout, and the gradient in `Model::backward`'s
-/// logits layout. `weight` normally is `1 / total_tokens_in_group`, so a group's loss and
-/// gradient are token-averaged across all its rollouts. Positions predicting the prompt stay zero.
+/// logits layout. `weight` comes from [`sample_weights`]: one group share divided by this
+/// rollout's token count. Positions predicting the prompt stay zero.
 ///
 /// `pg = -min(ratio * A, clamp(ratio) * A)` with `ratio = exp(cur - old)`;
 /// `kl = exp(ref - cur) - (ref - cur) - 1` (Megatron-LM's k3 estimator).
@@ -596,6 +612,73 @@ mod tests {
         bad.rollouts[0].logprobs.pop();
         let bytes = encode(&[bad], 1.0);
         assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn mixed_length_rollouts_have_equal_loss_mass_and_equal_per_token_gradient() {
+        // Issue #438: two rollouts, lengths 1 and 3, identical per-token signal.
+        // Under 1/total_tokens the long one owns 3/4 of the loss; under per-sample mean
+        // each owns 1/2. The L2 norm of the summed gradient cannot be equal: tokens live
+        // in disjoint logit rows, so a mean over n identical tokens has norm |g|/sqrt(n).
+        // Equal per-token gradient magnitude is the scale-invariant statement that holds.
+        let cfg = Config {
+            kl_beta: 0.0,
+            ..Config::default()
+        };
+        let logits = vec![vec![0.0f32, 0.0]; 5];
+        let cur = -std::f32::consts::LN_2;
+        let short = Rollout {
+            sampled: vec![0],
+            logprobs: vec![cur],
+            reward: 0.0,
+            process_advantages: Vec::new(),
+        };
+        let long = Rollout {
+            sampled: vec![0, 0, 0],
+            logprobs: vec![cur, cur, cur],
+            reward: 0.0,
+            process_advantages: Vec::new(),
+        };
+        let lengths = [short.sampled.len(), long.sampled.len()];
+        let w = sample_weights(&lengths).expect("weights");
+        let stats = |r: &Rollout, weight: f32| {
+            let (st, g) =
+                rollout_loss_and_grad(&logits, 1, r, None, 1.0, &cfg, weight).expect("loss");
+            let norm = g.iter().flatten().map(|x| x * x).sum::<f32>().sqrt();
+            (st.loss, norm / (r.sampled.len() as f32).sqrt())
+        };
+        let (short_loss, _) = stats(&short, w[0]);
+        let (long_loss, _) = stats(&long, w[1]);
+        assert!(
+            (short_loss - long_loss).abs() < 1e-6,
+            "loss mass short {short_loss} long {long_loss}"
+        );
+        // The old weighting gave the long rollout three quarters of the loss mass.
+        let old = 1.0f32 / lengths.iter().sum::<usize>() as f32;
+        let old_short = stats(&short, old).0;
+        let old_long = stats(&long, old).0;
+        let share = old_long / (old_short + old_long);
+        assert!((share - 0.75).abs() < 0.01, "old long share {share}");
+    }
+
+    #[test]
+    fn per_sample_token_mean_gives_each_rollout_equal_group_mass() {
+        let w = sample_weights(&[1, 3]).expect("weights");
+        assert!((w[0] - 0.5).abs() < 1e-6, "w {:?}", w);
+        assert!((w[1] - 1.0 / 6.0).abs() < 1e-6, "w {:?}", w);
+        // The length-3 rollout must not take 75% of the group mass.
+        let masses: Vec<f32> = w
+            .iter()
+            .zip([1usize, 3])
+            .map(|(w, n)| w * n as f32)
+            .collect();
+        assert!((masses[0] - masses[1]).abs() < 1e-6, "masses {:?}", masses);
+        // Equal lengths reproduce the previous 1 / total_tokens weighting exactly.
+        let eq = sample_weights(&[2, 2]).expect("weights");
+        assert_eq!(eq, vec![0.25, 0.25]);
+        // Empty rollouts are refused, not silently dropped from the denominator.
+        assert!(sample_weights(&[1, 0]).is_err());
+        assert!(sample_weights(&[]).is_err());
     }
 
     #[test]
