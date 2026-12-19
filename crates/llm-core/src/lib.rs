@@ -13,6 +13,7 @@ pub mod agent;
 pub mod agent_grpo;
 pub mod agent_rl;
 pub mod audio;
+pub mod backend;
 pub mod bpe;
 pub mod config;
 pub mod context;
