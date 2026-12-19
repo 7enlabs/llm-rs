@@ -9,6 +9,7 @@ Prints single-client tok/s, 8-client aggregate tok/s and ratio, p95 latency, and
 cancelled stream leaks KV blocks (llm_serve_kv_blocks_in_use back to its idle value).
 Exit 1 when the 3x ratio, the p95 measurement, or the leak check fails.
 """
+
 import json
 import socket
 import sys
@@ -25,7 +26,9 @@ N = 8
 
 def post(path, body, timeout=300):
     req = urllib.request.Request(
-        BASE + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+        BASE + path,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -49,7 +52,10 @@ def metric(name):
 
 def single():
     t0 = time.time()
-    code, body = post("/v1/completions", {"prompt": "The quick brown fox", "max_tokens": MAX_TOKENS, "temperature": 0.0})
+    code, body = post(
+        "/v1/completions",
+        {"prompt": "The quick brown fox", "max_tokens": MAX_TOKENS, "temperature": 0.0},
+    )
     wall = time.time() - t0
     d = json.loads(body)
     return code, d["completion_tokens"] / wall, wall
@@ -63,7 +69,11 @@ def batch():
         t0 = time.time()
         code, body = post(
             "/v1/completions",
-            {"prompt": f"Count to {i + 10} slowly and then stop", "max_tokens": MAX_TOKENS, "temperature": 0.0},
+            {
+                "prompt": f"Count to {i + 10} slowly and then stop",
+                "max_tokens": MAX_TOKENS,
+                "temperature": 0.0,
+            },
         )
         lat[i] = time.time() - t0
         res[i] = (code, json.loads(body))
@@ -79,7 +89,7 @@ def batch():
 
 
 def p95(sorted_lat):
-    k = max(0, int(round(0.95 * len(sorted_lat))) - 1)
+    k = max(0, round(0.95 * len(sorted_lat)) - 1)
     return sorted_lat[k]
 
 
@@ -89,10 +99,17 @@ def cancel_leak():
     if idle is None:
         return None, None
     s = socket.create_connection(("127.0.0.1", PORT), timeout=30)
-    body = json.dumps({"prompt": "Count to 50 slowly and then stop", "max_tokens": 200, "temperature": 0.0, "stream": True}).encode()
+    body = json.dumps(
+        {
+            "prompt": "Count to 50 slowly and then stop",
+            "max_tokens": 200,
+            "temperature": 0.0,
+            "stream": True,
+        }
+    ).encode()
     head = f"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
     s.sendall(head + body)
-    got = s.recv(64)
+    s.recv(64)
     s.close()
     peak = None
     for _ in range(50):
@@ -113,11 +130,14 @@ def api_checks():
     out = {}
     out["health"] = get("/health")[0]
     out["models"] = get("/v1/models")[0]
-    code, body = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8})
+    code, _ = post(
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8},
+    )
     out["chat"] = code
-    code, body = post("/v1/completions", {"prompt": "x", "max_tokens": 0})
+    code, _ = post("/v1/completions", {"prompt": "x", "max_tokens": 0})
     out["bad_max_tokens"] = code
-    code, body = post("/v1/nope", {})
+    code, _ = post("/v1/nope", {})
     out["unknown_route"] = code
     return out
 
@@ -136,7 +156,11 @@ _, avg1, wall1 = single()
 check("single client", True, f"{avg1:.1f} tok/s")
 agg, wall8, lat, errs = batch()
 ratio = agg / avg1 if avg1 > 0 else 0
-check("8 concurrent clients", not errs, f"agg {agg:.1f} tok/s, wall {wall8:.2f} s, errs={errs}")
+check(
+    "8 concurrent clients",
+    not errs,
+    f"agg {agg:.1f} tok/s, wall {wall8:.2f} s, errs={errs}",
+)
 check("scaling ratio >= 3x", ratio >= 3.0, f"{ratio:.2f}x")
 p = p95(lat)
 check("p95 latency measured", p > 0, f"p95 {p:.2f} s, max {lat[-1]:.2f} s")
@@ -145,7 +169,11 @@ check("cancel returns KV blocks", after == 0, f"peak {peak}, after {after}")
 api = api_checks()
 check(
     "API checks",
-    api["health"] == 200 and api["models"] == 200 and api["chat"] == 200 and api["bad_max_tokens"] == 400 and api["unknown_route"] == 404,
+    api["health"] == 200
+    and api["models"] == 200
+    and api["chat"] == 200
+    and api["bad_max_tokens"] == 400
+    and api["unknown_route"] == 404,
     json.dumps(api),
 )
 print("FAILS", fails)
