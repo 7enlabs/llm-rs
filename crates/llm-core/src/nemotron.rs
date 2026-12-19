@@ -370,6 +370,55 @@ fn mv(m: &Mat, x: &[f32]) -> Vec<f32> {
     m.gemv_ggml(x)
 }
 
+/// Causal attention over an already-appended key/value cache, without the output projection.
+///
+/// Split out of [`attn`] so the [`crate::backend::Backend`] seam and the caller share one
+/// implementation: a device backend overrides the trait method, and both paths produce the same
+/// numbers because this function is the only one that does the arithmetic.
+///
+/// The caches hold every position up to and including `pos`, laid out `[pos + 1][n_kv][head_dim]`.
+pub fn attention_core(
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    pos: usize,
+) -> Vec<f32> {
+    let hd = head_dim;
+    let group = n_head / n_kv;
+    let inv = 1.0 / (hd as f32).sqrt();
+    let mut concat = vec![0.0f32; n_head * hd];
+    for h in 0..n_head {
+        let kvh = h / group;
+        let qh = &q[h * hd..(h + 1) * hd];
+        let mut scores = Vec::with_capacity(pos + 1);
+        for j in 0..=pos {
+            let off = j * n_kv * hd + kvh * hd;
+            let kj = &k_cache[off..off + hd];
+            let dot: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum();
+            scores.push(dot * inv);
+        }
+        let m = scores.iter().cloned().fold(f32::MIN, f32::max);
+        let mut sum = 0f32;
+        for s in scores.iter_mut() {
+            *s = (*s - m).exp();
+            sum += *s;
+        }
+        let out = &mut concat[h * hd..(h + 1) * hd];
+        for (si, j) in (0..=pos).enumerate() {
+            let off = j * n_kv * hd + kvh * hd;
+            let vj = &v_cache[off..off + hd];
+            let w = scores[si] / sum;
+            for d in 0..hd {
+                out[d] += w * vj[d];
+            }
+        }
+    }
+    concat
+}
+
 fn attn(
     c: &Cfg,
     li: usize,
@@ -391,35 +440,17 @@ fn attn(
     st.k[li].extend_from_slice(&k);
     st.v[li].extend_from_slice(&v);
     let q = mv(&w.wq, norm);
-    let group = c.n_head / n_kv;
-    let inv = 1.0 / (hd as f32).sqrt();
-    let mut concat = vec![0.0f32; c.n_head * hd];
-    for h in 0..c.n_head {
-        let kvh = h / group;
-        let qh = &q[h * hd..(h + 1) * hd];
-        let mut scores = Vec::with_capacity(pos + 1);
-        for j in 0..=pos {
-            let off = j * n_kv * hd + kvh * hd;
-            let kj = &st.k[li][off..off + hd];
-            let dot: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum();
-            scores.push(dot * inv);
-        }
-        let m = scores.iter().cloned().fold(f32::MIN, f32::max);
-        let mut sum = 0f32;
-        for s in scores.iter_mut() {
-            *s = (*s - m).exp();
-            sum += *s;
-        }
-        let out = &mut concat[h * hd..(h + 1) * hd];
-        for (si, j) in (0..=pos).enumerate() {
-            let off = j * n_kv * hd + kvh * hd;
-            let vj = &st.v[li][off..off + hd];
-            let w = scores[si] / sum;
-            for d in 0..hd {
-                out[d] += w * vj[d];
-            }
-        }
-    }
+    let concat = crate::backend::active().attention(
+        crate::backend::AttnDims {
+            n_head: c.n_head,
+            n_kv,
+            head_dim: hd,
+        },
+        &q,
+        &st.k[li],
+        &st.v[li],
+        pos,
+    );
     Ok(mv(&w.wo, &concat))
 }
 

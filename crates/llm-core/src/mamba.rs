@@ -164,12 +164,33 @@ pub fn step<'a>(
     p: &Step<'_>,
     y: &'a mut [f32],
 ) -> Result<&'a mut [f32], String> {
+    if state.inner != cfg.inner || state.state != cfg.state {
+        return Err(format!(
+            "mamba state is {}x{}, config is {}x{}",
+            state.inner, state.state, cfg.inner, cfg.state
+        ));
+    }
+    step_into(state.h_mut(), cfg, p, y)?;
+    Ok(y)
+}
+
+/// The same step over a bare state slice, for callers that own the buffer directly (the
+/// [`crate::backend::Backend`] seam does, so it never has to construct a [`MambaState`]).
+///
+/// Identical arithmetic to [`step`]: `step` validates the state shape and calls this.
+pub fn step_into(
+    state: &mut [f32],
+    cfg: &MambaConfig,
+    p: &Step<'_>,
+    y: &mut [f32],
+) -> Result<(), String> {
     cfg.check()?;
     let (inner, dim) = (cfg.inner, cfg.state);
-    if state.inner != inner || state.state != dim {
+    if state.len() != inner * dim {
         return Err(format!(
-            "mamba state is {}x{}, config is {inner}x{dim}",
-            state.inner, state.state
+            "mamba state has {} values, config wants {}x{dim}",
+            state.len(),
+            inner
         ));
     }
     let groups_len = cfg.groups * dim;
@@ -215,7 +236,7 @@ pub fn step<'a>(
         let d = p.d[h(p.d.len())];
         let e = (dt * a).exp();
         let bx = dt * p.x[i];
-        let rows = &mut state.h[i * dim..(i + 1) * dim];
+        let rows = &mut state[i * dim..(i + 1) * dim];
         let b = &p.b[g * dim..(g + 1) * dim];
         let c = &p.c[g * dim..(g + 1) * dim];
         let mut sum = 0f32;
@@ -259,7 +280,7 @@ pub fn step<'a>(
         }
         y[i] = sum + d * p.x[i];
     }
-    Ok(y)
+    Ok(())
 }
 
 /// The causal depthwise convolution that sits in front of the SSM step (`ssm_conv1d`).
@@ -861,7 +882,7 @@ impl SsmLayer {
         let dt: Vec<f32> = (0..cfg.heads)
             .map(|h| softplus(dt_raw[h] + self.dt_bias[h]))
             .collect();
-        let p = Step {
+        let step_in = Step {
             x: &conv_out[..inner],
             dt: &dt,
             a: &self.a,
@@ -869,7 +890,23 @@ impl SsmLayer {
             c: &conv_out[inner + gs..],
             d: &self.d,
         };
-        step(state, cfg, &p, y)?;
+        // Through the backend seam, so a device implementation can own the recurrence instead of
+        // being handed a host slice. The CPU backend runs `step_into`, the same arithmetic.
+        crate::backend::active().ssm_step(
+            &crate::backend::SsmStep {
+                x: step_in.x,
+                dt: step_in.dt,
+                a: step_in.a,
+                b: step_in.b,
+                c: step_in.c,
+                d: step_in.d,
+                heads: cfg.heads,
+                groups: cfg.groups,
+                state: cfg.state,
+            },
+            state.h_mut(),
+            y,
+        );
         Ok(())
     }
 }
