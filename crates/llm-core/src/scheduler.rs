@@ -59,8 +59,14 @@ pub struct Scheduler {
     compute: Option<Pool>,
     /// `(request id, restored prefix length)` for requests admitted with a cached prefix.
     cached_hits: Vec<(usize, usize)>,
+    /// `(request id, seconds spent prefilling its prompt)` for requests admitted since the last call.
+    admit_times: Vec<(usize, f64)>,
     /// When true, keep a flat copy of each prompt's KV at admission so the caller can save it.
     capture: bool,
+    /// Context size the model was loaded with. A saved session records its context and
+    /// `state::load` refuses a file whose context differs, so a snapshot has to be allocated at
+    /// this size even though only `prompt.len()` positions are filled.
+    capture_ctx: usize,
     snapshots: Vec<(usize, Vec<u32>, KvCache)>,
 }
 
@@ -77,7 +83,9 @@ impl Scheduler {
             preempted: 0,
             compute: None,
             cached_hits: Vec::new(),
+            admit_times: Vec::new(),
             capture: false,
+            capture_ctx: 0,
             snapshots: Vec::new(),
         }
     }
@@ -142,6 +150,7 @@ impl Scheduler {
                 .max()
                 .unwrap_or(0);
             let mut ok = true;
+            let wave_t0 = std::time::Instant::now();
             for pos in 0..max_len {
                 let mut jobs: Vec<(u32, usize)> = Vec::new();
                 let mut tables: Vec<&mut BlockTable> = Vec::new();
@@ -193,6 +202,8 @@ impl Scheduler {
                         last,
                     } = o;
                     self.snapshot(req.id, &req.prompt, &table);
+                    self.admit_times
+                        .push((req.id, wave_t0.elapsed().as_secs_f64()));
                     let first = argmax(&last.expect("prompt is not empty"));
                     if self.eos == Some(first) {
                         table.clear(&mut self.pool);
@@ -248,6 +259,7 @@ impl Scheduler {
             if start > 0 {
                 self.cached_hits.push((req.id, start));
             }
+            let prefill_t0 = std::time::Instant::now();
             for (pos, &tok) in req.prompt.iter().enumerate().skip(start) {
                 match model.forward_blocks(tok, pos, &mut self.pool, &mut table) {
                     Ok(logits) => last = Some(logits),
@@ -263,6 +275,8 @@ impl Scheduler {
                 break;
             }
             self.snapshot(req.id, &req.prompt, &table);
+            self.admit_times
+                .push((req.id, prefill_t0.elapsed().as_secs_f64()));
             let first = argmax(&last.expect("prompt is not empty"));
             if self.eos == Some(first) {
                 table.clear(&mut self.pool);
@@ -391,8 +405,9 @@ impl Scheduler {
     ///
     /// Off by default: it costs one f16 copy of the prompt per admitted request. The serving path
     /// turns it on only when a prompt cache directory is configured.
-    pub fn with_prompt_capture(mut self, on: bool) -> Self {
+    pub fn with_prompt_capture(mut self, on: bool, ctx: usize) -> Self {
         self.capture = on;
+        self.capture_ctx = ctx;
         self
     }
 
@@ -402,13 +417,21 @@ impl Scheduler {
     }
 
     fn snapshot(&mut self, id: usize, tokens: &[u32], table: &BlockTable) {
-        if !self.capture || tokens.is_empty() {
+        if !self.capture || tokens.is_empty() || self.capture_ctx < tokens.len() {
             return;
         }
-        let mut flat = KvCache::new(self.pool.layers(), tokens.len(), self.pool.kv_dim());
+        let mut flat = KvCache::new(self.pool.layers(), self.capture_ctx, self.pool.kv_dim());
         if self.pool.export(table, &mut flat, tokens.len()).is_ok() {
             self.snapshots.push((id, tokens.to_vec(), flat));
         }
+    }
+
+    /// Prefill seconds per admitted request, since the last call.
+    ///
+    /// Measured inside admission, so a restored prefix shows up as a smaller number: that is the
+    /// whole point of the cache, and the caller must not have to infer it from wall time.
+    pub fn take_admit_times(&mut self) -> Vec<(usize, f64)> {
+        std::mem::take(&mut self.admit_times)
     }
 
     /// How many prompt tokens the scheduler did not have to prefill, per admitted request.
@@ -628,7 +651,7 @@ mod tests {
     fn capture_hands_back_the_prompt_kv_that_a_later_request_reuses() {
         let model = model();
         let prompt = [3u32, 5, 7, 1, 2, 9];
-        let mut sched = Scheduler::new(pools(&model, 16), 1, None).with_prompt_capture(true);
+        let mut sched = Scheduler::new(pools(&model, 16), 1, None).with_prompt_capture(true, 16);
         sched
             .submit(Request {
                 id: 0,

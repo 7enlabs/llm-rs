@@ -115,6 +115,8 @@ struct Pending {
     text: String,
     /// Prompt tokens the scheduler reused from a saved session instead of prefilling.
     cached_tokens: usize,
+    /// Seconds the scheduler spent prefilling this request's prompt; `None` while it is queued.
+    prefill_s: Option<f64>,
     t0: Instant,
 }
 
@@ -141,7 +143,7 @@ impl Batcher {
         }
         // The single-request path saves each prompt it prefills; the batch path must do the same,
         // otherwise the next turn has nothing to reuse and cached_tokens stays 0 forever.
-        sched = sched.with_prompt_capture(e.cache.is_some());
+        sched = sched.with_prompt_capture(e.cache.is_some(), e.ctx);
         let enabled = e.model.gemma.is_none() && e.model.phi2.is_none() && e.model.ds2.is_none();
         Batcher {
             sched,
@@ -241,6 +243,7 @@ impl Batcher {
                 ids: Vec::new(),
                 text: String::new(),
                 cached_tokens: 0,
+                prefill_s: None,
                 t0: Instant::now(),
             },
         );
@@ -253,6 +256,11 @@ impl Batcher {
             return;
         }
         let events = self.sched.step(&e.model);
+        for (id, secs) in self.sched.take_admit_times() {
+            if let Some(c) = self.clients.get_mut(&id) {
+                c.prefill_s = Some(secs);
+            }
+        }
         for (id, tokens, kv) in self.sched.take_prompt_snapshots() {
             if let Some(c) = e.cache.as_mut() {
                 if let Err(err) = c.store(&tokens, &kv) {
@@ -307,15 +315,20 @@ impl Batcher {
     fn finish(&mut self, e: &mut Engine, c: Pending, out: Vec<u32>) {
         let gen_s = c.t0.elapsed().as_secs_f64();
         let n = out.len();
+        // Prefill is the span between admission and the first generated token; a request that
+        // was never admitted (refused, or the client vanished) reports no prefill time rather
+        // than a number the scheduler never measured.
+        let prefill_s = c.prefill_s.unwrap_or(0.0);
         let g = Gen {
             text: e.tok.decode(&out),
             prompt_tokens: c.prompt_tokens,
             cached_tokens: c.cached_tokens,
             completion_tokens: n,
-            prefill_s: 0.0,
+            prefill_s,
             gen_s,
             tps: n as f64 / gen_s.max(1e-9),
         };
+        e.metrics.prefill_seconds += prefill_s;
         e.metrics.prompt_tokens += c.prompt_tokens as u64;
         e.metrics.completion_tokens += n as u64;
         e.metrics.decode_seconds += gen_s;
