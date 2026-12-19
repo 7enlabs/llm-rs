@@ -11,6 +11,50 @@
 use crate::model::Mat;
 use crate::quant::ActQ8;
 
+/// Memory a backend owns on the caller's behalf.
+///
+/// Today weights and activations are host `Vec`s handed to kernels as slices, so there is nowhere
+/// to put a device allocation. This type is that place: the CPU variant is a plain `Vec<f32>` and
+/// costs nothing extra, and a device backend swaps the payload for its own handle without changing
+/// a single call site, because every caller only ever asks for `download` or passes it back to the
+/// backend that made it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Buf {
+    /// Resident in host memory, which is what the CPU backend always returns.
+    Host(Vec<f32>),
+}
+
+impl Buf {
+    /// Number of `f32` this buffer holds.
+    pub fn len(&self) -> usize {
+        match self {
+            Buf::Host(v) => v.len(),
+        }
+    }
+
+    /// True when the buffer holds no values.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The values as host memory.
+    ///
+    /// On a device backend this is the copy that crosses the bus, which is why callers that only
+    /// read once per layer keep using `gemv` instead of downloading weights every token.
+    pub fn download(&self) -> &[f32] {
+        match self {
+            Buf::Host(v) => v,
+        }
+    }
+
+    /// Mutable host view, for building a buffer before uploading it.
+    pub fn host_mut(&mut self) -> &mut [f32] {
+        match self {
+            Buf::Host(v) => v,
+        }
+    }
+}
+
 /// The operations a model step needs from a device.
 ///
 /// Deliberately narrow: a matrix-vector product, the same product for several activations, the
@@ -76,6 +120,13 @@ pub trait Backend {
     ) -> Vec<f32>;
     /// One SSM step: advance `state` and write one token's outputs into `y`.
     fn ssm_step(&self, step: &SsmStep<'_>, state: &mut [f32], y: &mut [f32]);
+    /// Reserve memory of the backend's own choosing, zeroed.
+    ///
+    /// A device backend returns device memory here; the CPU returns a host `Vec`. The caller never
+    /// learns which, and only has to give the buffer back to the same backend.
+    fn alloc(&self, len: usize) -> Buf;
+    /// Copy host values into backend memory.
+    fn upload(&self, src: &[f32]) -> Buf;
     /// Wait for queued device work. A no-op on the CPU.
     fn sync(&self);
 }
@@ -137,6 +188,14 @@ impl Backend for Cpu {
         };
         crate::mamba::step_into(state, &cfg, &p, y)
             .expect("ssm step refused: lengths come from the same config that built the state");
+    }
+
+    fn alloc(&self, len: usize) -> Buf {
+        Buf::Host(vec![0.0f32; len])
+    }
+
+    fn upload(&self, src: &[f32]) -> Buf {
+        Buf::Host(src.to_vec())
     }
 
     fn sync(&self) {}
@@ -207,6 +266,38 @@ mod tests {
     #[test]
     fn active_backend_is_the_cpu_one() {
         assert_eq!(active().name(), "cpu");
+    }
+
+    /// A buffer round trip must preserve every bit, and its values must still feed the kernels.
+    /// Without the second half the type is untested plumbing.
+    #[test]
+    fn buffers_round_trip_and_feed_the_kernels() {
+        let src: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let buf = Cpu.upload(&src);
+        assert_eq!(buf.len(), src.len());
+        for (a, b) in src.iter().zip(buf.download().iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "upload changed a value");
+        }
+
+        let mut zeros = Cpu.alloc(src.len());
+        assert_eq!(zeros.len(), src.len());
+        assert!(
+            zeros.download().iter().all(|v| *v == 0.0),
+            "alloc not zeroed"
+        );
+        zeros.host_mut().copy_from_slice(&src);
+        for (a, b) in src.iter().zip(zeros.download().iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // The uploaded values still go through the matmul: the seam must not change the numbers.
+        let m = weights();
+        let act = crate::quant::quantize(buf.download());
+        let direct = m.gemv(&act);
+        let through = Cpu.gemv(&m, &act);
+        for (a, b) in direct.iter().zip(through.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 
     /// The backend attention must produce exactly what the pre-seam inline loop produced.
