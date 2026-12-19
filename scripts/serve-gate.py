@@ -82,7 +82,7 @@ def batch():
         code, body = post(
             "/v1/completions",
             {
-                "prompt": f"Count to {i + 10} slowly and then stop",
+                "prompt": "The quick brown fox",
                 "max_tokens": MAX_TOKENS,
                 "temperature": 0.0,
             },
