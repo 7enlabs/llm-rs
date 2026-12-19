@@ -380,9 +380,30 @@ pub struct RolloutStats {
     pub tokens: usize,
 }
 
+/// Number of rollouts in `group` that carry at least one response token. Groups train with a
+/// per-sample token mean, so this is the sample count that divides the group's losses.
+pub fn nonempty_rollouts(group: &Group) -> usize {
+    group
+        .rollouts
+        .iter()
+        .filter(|r| !r.sampled.is_empty())
+        .count()
+}
+
+/// Loss weight for one rollout: per-token mean inside the rollout, then equal weight per
+/// non-empty rollout. Empty rollouts weigh zero instead of shifting the other denominators.
+pub fn sample_weight(rollout: &Rollout, nonempty: usize) -> f32 {
+    if rollout.sampled.is_empty() || nonempty == 0 {
+        0.0
+    } else {
+        1.0 / (nonempty as f32 * rollout.sampled.len() as f32)
+    }
+}
+
 /// Clipped policy-gradient loss + k3 KL for one rollout, and the gradient in `Model::backward`'s
-/// logits layout. `weight` normally is `1 / total_tokens_in_group`, so a group's loss and
-/// gradient are token-averaged across all its rollouts. Positions predicting the prompt stay zero.
+/// logits layout. `weight` normally is `1 / (nonempty_rollouts * rollout_tokens)`, so every rollout
+/// contributes equally to the group's loss and gradient regardless of its length, and within a
+/// rollout the tokens average. Positions predicting the prompt stay zero.
 ///
 /// `pg = -min(ratio * A, clamp(ratio) * A)` with `ratio = exp(cur - old)`;
 /// `kl = exp(ref - cur) - (ref - cur) - 1` (Megatron-LM's k3 estimator).
@@ -653,6 +674,122 @@ mod tests {
         assert_eq!(back[0].prompt, vec![7]);
         assert_eq!(back[0].rollouts[0].sampled, old.sampled);
         assert!(back[0].rollouts[0].process_advantages.is_empty());
+    }
+
+    fn uniform_rollout(n: usize) -> Rollout {
+        Rollout {
+            sampled: vec![0; n],
+            logprobs: vec![-std::f32::consts::LN_2; n],
+            reward: 0.0,
+            process_advantages: Vec::new(),
+        }
+    }
+
+    fn grad_mass(dlogits: &[Vec<f32>]) -> f32 {
+        dlogits
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(|x| x.abs())
+            .sum::<f32>()
+    }
+
+    #[test]
+    fn per_sample_mean_gives_every_rollout_equal_group_mass_regardless_of_length() {
+        let cfg = Config {
+            kl_beta: 0.0,
+            ..Config::default()
+        };
+        // Zero logits at temperature 1 put ratio at 1 and p at 0.5, so every token carries the
+        // same per-token signal; only the length weighting differs.
+        let logits = vec![vec![0.0f32, 0.0]; 8];
+        let short = uniform_rollout(1);
+        let long = uniform_rollout(3);
+        let g = Group {
+            prompt: vec![5],
+            rollouts: vec![short.clone(), long.clone()],
+        };
+        let nonempty = nonempty_rollouts(&g);
+        assert_eq!(nonempty, 2);
+
+        let (s_loss, s_grad) = rollout_loss_and_grad(
+            &logits,
+            1,
+            &short,
+            None,
+            1.0,
+            &cfg,
+            sample_weight(&short, nonempty),
+        )
+        .expect("short rollout");
+        let (l_loss, l_grad) = rollout_loss_and_grad(
+            &logits,
+            1,
+            &long,
+            None,
+            1.0,
+            &cfg,
+            sample_weight(&long, nonempty),
+        )
+        .expect("long rollout");
+
+        // Equal share of the group loss: half each, not 25/75 as a token-shared weight gives.
+        let (s_loss, l_loss) = (s_loss.loss, l_loss.loss);
+        assert!((s_loss - l_loss).abs() < 1e-6, "{s_loss} vs {l_loss}");
+        assert!((s_loss + 0.5).abs() < 1e-6, "{s_loss}");
+        // Equal total gradient magnitude per rollout.
+        let (sm, lm) = (grad_mass(&s_grad), grad_mass(&l_grad));
+        assert!((sm - lm).abs() < 1e-6, "{sm} vs {lm}");
+    }
+
+    #[test]
+    fn equal_length_rollouts_keep_the_old_token_shared_denominator() {
+        let cfg = Config {
+            kl_beta: 0.0,
+            ..Config::default()
+        };
+        let logits = vec![vec![0.0f32, 0.0]; 8];
+        let a = uniform_rollout(2);
+        let b = uniform_rollout(2);
+        let g = Group {
+            prompt: vec![5],
+            rollouts: vec![a.clone(), b.clone()],
+        };
+        let nonempty = nonempty_rollouts(&g);
+        let total: usize = g.rollouts.iter().map(|r| r.sampled.len()).sum();
+        for r in [&a, &b] {
+            let new = sample_weight(r, nonempty);
+            let old = 1.0 / total as f32;
+            assert!((new - old).abs() < 1e-7, "{new} vs {old}");
+        }
+        let (_, ga) =
+            rollout_loss_and_grad(&logits, 1, &a, None, 1.0, &cfg, sample_weight(&a, nonempty))
+                .expect("a");
+        let (_, gb) =
+            rollout_loss_and_grad(&logits, 1, &b, None, 1.0, &cfg, sample_weight(&b, nonempty))
+                .expect("b");
+        for (ra, rb) in ga.iter().zip(gb.iter()) {
+            for (x, y) in ra.iter().zip(rb.iter()) {
+                assert!((x - y).abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_rollout_weighs_zero() {
+        let g = Group {
+            prompt: vec![5],
+            rollouts: vec![uniform_rollout(0), uniform_rollout(2), uniform_rollout(3)],
+        };
+        assert_eq!(nonempty_rollouts(&g), 2);
+        assert_eq!(sample_weight(&g.rollouts[0], nonempty_rollouts(&g)), 0.0);
+        let w = sample_weight(&g.rollouts[1], nonempty_rollouts(&g));
+        assert!((w - 0.25).abs() < 1e-7, "{w}");
+        let all_empty = Group {
+            prompt: vec![5],
+            rollouts: vec![uniform_rollout(0)],
+        };
+        assert_eq!(nonempty_rollouts(&all_empty), 0);
+        assert_eq!(sample_weight(&all_empty.rollouts[0], 0), 0.0);
     }
 
     #[test]

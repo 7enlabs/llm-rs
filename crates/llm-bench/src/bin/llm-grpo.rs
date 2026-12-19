@@ -505,16 +505,20 @@ fn run_train(args: &[String]) {
         let adv = step_advantages(&mut model, group, &w_v, value_head, adv_given, adv);
         let mut v_loss_step = 0f32;
         let mut dw_v = vec![0f32; model.d];
+        // Each rollout averages over its own response tokens, then rollouts average equally in the
+        // group: weight = 1 / (non-empty rollouts * tokens_in_this_rollout). A token-shared weight
+        // would give a length-3 rollout three times the group mass of a length-1 rollout.
+        let nonempty = grpo::nonempty_rollouts(group);
         let total_tokens: usize = group.rollouts.iter().map(|r| r.sampled.len()).sum();
-        if total_tokens == 0 {
+        if nonempty == 0 {
             die(&format!("step {step}: group {gi} has zero response tokens"));
         }
-        let weight = 1.0f32 / total_tokens as f32;
         let mut total_grad = vec![0f32; model.n_params()];
         let mut loss = 0f32;
         let mut kl = 0f32;
         let mut ratio = 0f32;
         for (ri, rollout) in group.rollouts.iter().enumerate() {
+            let weight = grpo::sample_weight(rollout, nonempty);
             let mut seq: Vec<usize> = group.prompt.iter().map(|&v| v as usize).collect();
             seq.extend(rollout.sampled.iter().map(|&v| v as usize));
             let cache = model.forward(&seq);
@@ -578,7 +582,7 @@ fn run_train(args: &[String]) {
             String::new()
         };
         println!(
-            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4}{vtxt}"
+            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4}{vtxt} tokens {total_tokens} rollouts {nonempty}"
         );
     }
     println!(
