@@ -31,6 +31,13 @@ struct Slot {
     next: u32,
 }
 
+struct Admission {
+    request: Request,
+    prefix: Vec<u32>,
+    table: BlockTable,
+    last: Option<Vec<f32>>,
+}
+
 pub struct Scheduler {
     pool: KvPool,
     running: Vec<Slot>,
@@ -87,6 +94,106 @@ impl Scheduler {
     /// sequence. Returns `(request id, token)` for every emitted token.
     pub fn step(&mut self, model: &Model) -> Vec<(usize, u32)> {
         let mut events = Vec::new();
+        // Admit waiting requests in position-wise waves so several prompts share one batched
+        // forward per position. One request alone keeps the token-by-token path below, and a
+        // failed wave falls back to it as well: the fallback can admit the first request and
+        // leave the rest queued, which a batched failure cannot.
+        let free = self.max_running - self.running.len();
+        if free >= 2 && self.waiting.len() >= 2 {
+            let take = free.min(self.waiting.len());
+            let mut offered: Vec<Admission> = Vec::new();
+            for _ in 0..take {
+                let (request, prefix) = self.waiting.pop_front().expect("length was checked");
+                offered.push(Admission {
+                    request,
+                    prefix,
+                    table: BlockTable::new(),
+                    last: None,
+                });
+            }
+            let max_len = offered
+                .iter()
+                .map(|o| o.request.prompt.len())
+                .max()
+                .unwrap_or(0);
+            let mut ok = true;
+            for pos in 0..max_len {
+                let mut jobs: Vec<(u32, usize)> = Vec::new();
+                let mut tables: Vec<&mut BlockTable> = Vec::new();
+                let mut idxs: Vec<usize> = Vec::new();
+                for (i, o) in offered.iter_mut().enumerate() {
+                    if pos < o.request.prompt.len() {
+                        jobs.push((o.request.prompt[pos], pos));
+                        tables.push(&mut o.table);
+                        idxs.push(i);
+                    }
+                }
+                if jobs.is_empty() {
+                    continue;
+                }
+                let res = model.forward_blocks_batch(
+                    &jobs,
+                    &mut self.pool,
+                    &mut tables,
+                    self.compute.as_ref(),
+                );
+                drop(tables);
+                match res {
+                    Ok(v) => {
+                        for (j, &i) in idxs.iter().enumerate() {
+                            if pos + 1 == offered[i].request.prompt.len() {
+                                offered[i].last = Some(v[j].clone());
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                for o in &mut offered {
+                    o.table.clear(&mut self.pool);
+                }
+                while let Some(o) = offered.pop() {
+                    self.waiting.push_front((o.request, o.prefix));
+                }
+            } else {
+                for o in offered {
+                    let Admission {
+                        request: req,
+                        prefix,
+                        mut table,
+                        last,
+                    } = o;
+                    let first = argmax(&last.expect("prompt is not empty"));
+                    if self.eos == Some(first) {
+                        table.clear(&mut self.pool);
+                        self.finished.push((req.id, prefix));
+                        continue;
+                    }
+                    events.push((req.id, first));
+                    let target = prefix.len() + req.max_new;
+                    if target <= prefix.len() + 1 {
+                        table.clear(&mut self.pool);
+                        let mut done = prefix;
+                        done.push(first);
+                        self.finished.push((req.id, done));
+                        continue;
+                    }
+                    self.running.push(Slot {
+                        id: req.id,
+                        prompt: req.prompt,
+                        prefix,
+                        table,
+                        output: vec![first],
+                        target,
+                        next: first,
+                    });
+                }
+            }
+        }
         while self.running.len() < self.max_running {
             let Some((req, prefix)) = self.waiting.pop_front() else {
                 break;
@@ -322,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_decode_with_workers_matches_sequential_generation() {
+    fn batched_prefill_and_decode_with_workers_matches_sequential_generation() {
         let model = model();
         let reqs = [
             (0usize, vec![3u32, 5, 7], 5usize),
