@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Measure the serve gate for #412 against a running llm-serve.
 
-usage: serve_gate.py <port> [max_tokens]
+usage: serve-gate.py <port> [max_tokens]
+
+Start the server on that port first: LLM_RS_PORT=<port> target/release/llm-serve <model.gguf>
 
 Prints single-client tok/s, 8-client aggregate tok/s and ratio, p95 latency, and whether a
 cancelled stream leaks KV blocks (llm_serve_kv_blocks_in_use back to its idle value).
