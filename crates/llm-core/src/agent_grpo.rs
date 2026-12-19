@@ -159,10 +159,15 @@ pub fn parse_groups(text: &str) -> Result<Vec<Group>, String> {
                                 lineno + 1
                             ));
                         }
-                        let first_error = segment
-                            .get("first_error")
-                            .and_then(Json::as_bool)
-                            .unwrap_or(false);
+                        let first_error = match segment.get("first_error") {
+                            None => false,
+                            Some(value) => value.as_bool().ok_or_else(|| {
+                                format!(
+                                    "line {} rollout {i} segment {si}: first_error must be a boolean",
+                                    lineno + 1
+                                )
+                            })?,
+                        };
                         covered = covered.checked_add(width as usize).ok_or_else(|| {
                             format!(
                                 "line {} rollout {i}: segment token count overflow",
@@ -263,6 +268,14 @@ mod tests {
         // empty segments array is not a silent fallback
         let empty = r#"{"prompt":[1],"rollouts":[{"tokens":[10],"logprobs":[-0.1],"reward":1.0,"segments":[]}]}"#;
         assert!(parse_groups(empty).is_err());
+    }
+
+    #[test]
+    fn rejects_non_boolean_first_error() {
+        let truthy_string = r#"{"prompt":[1],"rollouts":[{"tokens":[10],"logprobs":[-0.1],"reward":1.0,"segments":[{"tokens":1,"advantage":1.0,"first_error":"true"}]}]}"#;
+        let truthy_number = r#"{"prompt":[1],"rollouts":[{"tokens":[10],"logprobs":[-0.1],"reward":1.0,"segments":[{"tokens":1,"advantage":1.0,"first_error":1}]}]}"#;
+        assert!(parse_groups(truthy_string).is_err());
+        assert!(parse_groups(truthy_number).is_err());
     }
 
     #[test]
