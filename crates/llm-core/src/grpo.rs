@@ -775,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_rollout_weighs_nothing_instead_of_shifting_the_mean() {
+    fn empty_rollout_weighs_zero() {
         let g = Group {
             prompt: vec![5],
             rollouts: vec![uniform_rollout(0), uniform_rollout(2), uniform_rollout(3)],
