@@ -505,11 +505,9 @@ fn run_train(args: &[String]) {
         let adv = step_advantages(&mut model, group, &w_v, value_head, adv_given, adv);
         let mut v_loss_step = 0f32;
         let mut dw_v = vec![0f32; model.d];
-        let total_tokens: usize = group.rollouts.iter().map(|r| r.sampled.len()).sum();
-        if total_tokens == 0 {
-            die(&format!("step {step}: group {gi} has zero response tokens"));
-        }
-        let weight = 1.0f32 / total_tokens as f32;
+        let lengths: Vec<usize> = group.rollouts.iter().map(|r| r.sampled.len()).collect();
+        let weights = grpo::sample_weights(&lengths)
+            .unwrap_or_else(|e| die(&format!("step {step}: group {gi}: {e}")));
         let mut total_grad = vec![0f32; model.n_params()];
         let mut loss = 0f32;
         let mut kl = 0f32;
@@ -530,7 +528,7 @@ fn run_train(args: &[String]) {
                 reference,
                 adv[ri],
                 &cfg,
-                weight,
+                weights[ri],
             )
             .unwrap_or_else(|e| die(&format!("step {step} rollout {ri}: {e}")));
             loss += stats.loss;
@@ -577,8 +575,10 @@ fn run_train(args: &[String]) {
         } else {
             String::new()
         };
+        let n_tokens: usize = lengths.iter().sum();
         println!(
-            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4}{vtxt}"
+            "step {step} group {gi}: loss {loss:.6} kl {kl:.6} ratio {ratio:.4} grad_norm {norm:.4} rollouts {n_rollouts} tokens {n_tokens}{vtxt}",
+            n_rollouts = lengths.len()
         );
     }
     println!(
