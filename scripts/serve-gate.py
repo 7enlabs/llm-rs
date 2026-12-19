@@ -10,16 +10,24 @@ cancelled stream leaks KV blocks (llm_serve_kv_blocks_in_use back to its idle va
 Exit 1 when the 3x ratio, the p95 measurement, or the leak check fails.
 """
 
+import argparse
 import json
 import socket
+import statistics
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 
-PORT = int(sys.argv[1])
-MAX_TOKENS = int(sys.argv[2]) if len(sys.argv) > 2 else 64
+parser = argparse.ArgumentParser(description="Measure serve scaling and lifecycle gates")
+parser.add_argument("port", type=int)
+parser.add_argument("max_tokens", type=int, nargs="?", default=64)
+parser.add_argument("--rounds", type=int, default=1, help="repeat single/batch measurements")
+args = parser.parse_args()
+if args.rounds < 1 or args.max_tokens < 1:
+    parser.error("rounds and max_tokens must be positive")
+PORT, MAX_TOKENS = args.port, args.max_tokens
 BASE = f"http://127.0.0.1:{PORT}"
 N = 8
 
@@ -152,18 +160,27 @@ def check(name, ok, detail):
         fails += 1
 
 
-_, avg1, wall1 = single()
-check("single client", True, f"{avg1:.1f} tok/s")
-agg, wall8, lat, errs = batch()
-ratio = agg / avg1 if avg1 > 0 else 0
-check(
-    "8 concurrent clients",
-    not errs,
-    f"agg {agg:.1f} tok/s, wall {wall8:.2f} s, errs={errs}",
-)
-check("scaling ratio >= 3x", ratio >= 3.0, f"{ratio:.2f}x")
-p = p95(lat)
-check("p95 latency measured", p > 0, f"p95 {p:.2f} s, max {lat[-1]:.2f} s")
+ratios = []
+all_errs = []
+latencies = []
+for run in range(args.rounds):
+    _, avg1, wall1 = single()
+    agg, wall8, lat, errs = batch()
+    ratio = agg / avg1 if avg1 > 0 else 0
+    ratios.append(ratio)
+    all_errs.extend(errs)
+    latencies.extend(lat)
+    print(
+        f"round_{run + 1} single_tok_s {avg1:.2f} agg_tok_s {agg:.2f} "
+        f"ratio {ratio:.3f} wall_s {wall8:.2f} single_wall_s {wall1:.2f}"
+    )
+median_ratio = statistics.median(ratios)
+print(f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}")
+check("8 concurrent clients", not all_errs, f"runs={args.rounds} errs={all_errs}")
+check("scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x")
+latencies.sort()
+p = p95(latencies)
+check("p95 latency measured", p > 0, f"p95 {p:.2f} s, max {latencies[-1]:.2f} s")
 peak, after = cancel_leak()
 check("cancel returns KV blocks", after == 0, f"peak {peak}, after {after}")
 api = api_checks()
