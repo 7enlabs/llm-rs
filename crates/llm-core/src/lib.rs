@@ -71,6 +71,7 @@ pub mod safetensors;
 pub mod safetensors_shards;
 pub mod scheduler;
 pub mod shard;
+pub mod slots;
 pub mod spec_policy;
 pub mod spectrum;
 pub mod speculative;
