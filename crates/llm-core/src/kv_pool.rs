@@ -6,7 +6,7 @@
 //! The f16 layout is byte-for-byte the flat [`crate::model::KvCache`] layout, only split into
 //! blocks, so equality can be tested before the scheduler uses it.
 
-use crate::model::{store_f16, Kv, Span};
+use crate::model::{store_f16, Kv, KvCache, Span};
 
 /// Tokens per block. Attention reads eight rows at a time, a block of 16 is two full groups.
 pub const BLOCK_TOKENS: usize = 16;
@@ -58,6 +58,159 @@ impl KvPool {
 
     pub fn blocks_in_use(&self) -> usize {
         self.live.iter().filter(|b| **b).count()
+    }
+
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.kv_dim
+    }
+
+    pub fn v_dim(&self) -> usize {
+        self.v_dim
+    }
+
+    /// Copy the first `len` positions of a flat f16 cache into this table's blocks.
+    ///
+    /// A caller that restored a saved prefix hands it here instead of prefilling it again. The
+    /// two layouts hold the same bytes, so this is a block-wise copy, not a conversion.
+    pub fn import(
+        &mut self,
+        table: &mut BlockTable,
+        cache: &KvCache,
+        len: usize,
+    ) -> Result<(), String> {
+        if len > cache.len || len > cache.ctx {
+            return Err(format!(
+                "import {len} positions from a cache holding {}",
+                cache.len
+            ));
+        }
+        if cache.kv_dim != self.kv_dim || cache.v_dim != self.v_dim {
+            return Err(format!(
+                "cache widths {}x{} do not match pool {}x{}",
+                cache.kv_dim, cache.v_dim, self.kv_dim, self.v_dim
+            ));
+        }
+        let k_layer_stride = cache
+            .ctx
+            .checked_mul(cache.kv_dim)
+            .ok_or("cache K shape overflow")?;
+        let v_layer_stride = cache
+            .ctx
+            .checked_mul(cache.v_dim)
+            .ok_or("cache V shape overflow")?;
+        if k_layer_stride == 0
+            || cache.k.len() / k_layer_stride != self.layers
+            || cache.v.len() / v_layer_stride != self.layers
+            || !cache.k.len().is_multiple_of(k_layer_stride)
+            || !cache.v.len().is_multiple_of(v_layer_stride)
+        {
+            return Err(format!(
+                "cache layer count does not match pool {}",
+                self.layers
+            ));
+        }
+        for pos in 0..len {
+            let need = pos / self.block_tokens + 1;
+            while table.blocks.len() < need {
+                let id = self
+                    .alloc()
+                    .ok_or_else(|| "KV pool exhausted".to_string())?;
+                table.blocks.push(id);
+            }
+            let id = table.blocks[pos / self.block_tokens];
+            let slot = pos % self.block_tokens;
+            for layer in 0..self.layers {
+                let kb = layer * cache.ctx * cache.kv_dim + pos * cache.kv_dim;
+                let vb = layer * cache.ctx * cache.v_dim + pos * cache.v_dim;
+                let kd = (id * self.layers + layer) * self.block_tokens * self.kv_dim
+                    + slot * self.kv_dim;
+                let vd =
+                    (id * self.layers + layer) * self.block_tokens * self.v_dim + slot * self.v_dim;
+                self.k[kd..kd + self.kv_dim].copy_from_slice(&cache.k[kb..kb + self.kv_dim]);
+                self.v[vd..vd + self.v_dim].copy_from_slice(&cache.v[vb..vb + self.v_dim]);
+            }
+            table.len = pos + 1;
+        }
+        Ok(())
+    }
+
+    /// Copy the first `len` positions of a table back into a flat f16 cache.
+    ///
+    /// `cache` must be sized for at least `len` positions; `cache.len` is a viewable length, not
+    /// capacity, so the check reads the buffer. Needed because the scheduler keeps prompt KV in
+    /// blocks while a saved session file is a flat cache.
+    pub fn export(
+        &self,
+        table: &BlockTable,
+        cache: &mut KvCache,
+        len: usize,
+    ) -> Result<(), String> {
+        // `cache.len` is a viewable length, not capacity: a fresh cache has len 0 and still holds
+        // `ctx` positions per layer. Derive the layer count from the buffer to size the check.
+        let layers = cache
+            .k
+            .len()
+            .checked_div(cache.ctx * cache.kv_dim)
+            .unwrap_or(0);
+        let capacity = if layers == 0 { 0 } else { cache.ctx };
+        if len > table.len || len > capacity || len * layers * cache.kv_dim > cache.k.len() {
+            return Err(format!(
+                "export {len} positions from a table of {} into a cache of {capacity}",
+                table.len
+            ));
+        }
+        if cache.kv_dim != self.kv_dim || cache.v_dim != self.v_dim {
+            return Err(format!(
+                "cache widths {}x{} do not match pool {}x{}",
+                cache.kv_dim, cache.v_dim, self.kv_dim, self.v_dim
+            ));
+        }
+        for pos in 0..len {
+            let id = table.blocks[pos / self.block_tokens];
+            let slot = pos % self.block_tokens;
+            for layer in 0..self.layers {
+                let kb = layer * cache.ctx * cache.kv_dim + pos * cache.kv_dim;
+                let vb = layer * cache.ctx * cache.v_dim + pos * cache.v_dim;
+                let ks = (id * self.layers + layer) * self.block_tokens * self.kv_dim
+                    + slot * self.kv_dim;
+                let vs =
+                    (id * self.layers + layer) * self.block_tokens * self.v_dim + slot * self.v_dim;
+                cache.k[kb..kb + self.kv_dim].copy_from_slice(&self.k[ks..ks + self.kv_dim]);
+                cache.v[vb..vb + self.v_dim].copy_from_slice(&self.v[vs..vs + self.v_dim]);
+            }
+        }
+        cache.len = len;
+        Ok(())
+    }
+
+    /// Copy one layer's rows for `table` into caller buffers, position by position.
+    ///
+    /// `k_out` and `v_out` hold at least `table.len * kv_dim` slots. This is the read side of
+    /// [`KvPool::export`] for a caller that streams one layer at a time into a session file.
+    pub fn copy_layer(
+        &self,
+        table: &BlockTable,
+        layer: usize,
+        k_out: &mut [u16],
+        v_out: &mut [u16],
+    ) {
+        let n = table.len.min(k_out.len() / self.kv_dim);
+        for pos in 0..n {
+            let id = table.blocks[pos / self.block_tokens];
+            let slot = pos % self.block_tokens;
+            let ks =
+                (id * self.layers + layer) * self.block_tokens * self.kv_dim + slot * self.kv_dim;
+            let vs =
+                (id * self.layers + layer) * self.block_tokens * self.v_dim + slot * self.v_dim;
+            let kd = pos * self.kv_dim;
+            let vd = pos * self.v_dim;
+            k_out[kd..kd + self.kv_dim].copy_from_slice(&self.k[ks..ks + self.kv_dim]);
+            v_out[vd..vd + self.v_dim].copy_from_slice(&self.v[vs..vs + self.v_dim]);
+        }
     }
 
     pub fn alloc(&mut self) -> Option<usize> {
@@ -341,6 +494,46 @@ mod tests {
         (0..8)
             .map(|i| ((seed * 31 + i * 17) % 29) as f32 / 7.0 - 2.0)
             .collect()
+    }
+
+    #[test]
+    fn import_rejects_cache_with_different_layer_count() {
+        let mut pool = KvPool::new(2, 4, 4, BLOCK_TOKENS, 4);
+        let mut table = BlockTable::new();
+        let mut cache = KvCache::new(1, 32, 4);
+        cache.len = 8;
+        assert!(pool.import(&mut table, &cache, 8).is_err());
+        assert_eq!(pool.blocks_in_use(), 0);
+    }
+
+    #[test]
+    fn import_and_export_round_trip_the_flat_f16_cache() {
+        let (layers, ctx, kv_dim) = (2, 40, 8);
+        let mut flat = KvCache::new(layers, ctx, kv_dim);
+        flat.len = 35;
+        for pos in 0..35 {
+            for layer in 0..layers {
+                let k = values(pos * 10 + layer);
+                let v = values(pos * 10 + layer + 3);
+                let kb = layer * ctx * kv_dim + pos * kv_dim;
+                crate::model::store_f16(&mut flat.k[kb..kb + kv_dim], &k);
+                crate::model::store_f16(&mut flat.v[kb..kb + kv_dim], &v);
+            }
+        }
+        let mut pool = KvPool::new(layers, kv_dim, kv_dim, BLOCK_TOKENS, 4);
+        let mut table = BlockTable::new();
+        pool.import(&mut table, &flat, 35).expect("import");
+        assert_eq!(table.len(), 35);
+        assert_eq!(pool.blocks_in_use(), 3);
+        let mut back = KvCache::new(layers, ctx, kv_dim);
+        pool.export(&table, &mut back, 35).expect("export");
+        assert_eq!(back.len, 35);
+        assert_eq!(back.k, flat.k);
+        assert_eq!(back.v, flat.v);
+        table.clear(&mut pool);
+        assert_eq!(pool.blocks_in_use(), 0);
+        // A restored prefix longer than the source cache is refused, not truncated.
+        assert!(pool.import(&mut table, &flat, flat.len + 1).is_err());
     }
 
     #[test]

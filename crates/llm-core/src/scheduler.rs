@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 
 use crate::kv_pool::{BlockTable, KvPool};
-use crate::model::Model;
+use crate::model::{KvCache, Model};
 use crate::pool::Pool;
 use crate::speculative::argmax;
 
@@ -19,6 +19,15 @@ pub struct Request {
     pub id: usize,
     pub prompt: Vec<u32>,
     pub max_new: usize,
+    /// KV for a prefix of `prompt` restored from a saved session. The scheduler imports it into
+    /// the pool and prefills only the tail; `None` prefills everything.
+    pub cached: Option<CachedPrefix>,
+}
+
+/// A restored prefix: the tokens it covers and the KV that goes with them.
+pub struct CachedPrefix {
+    pub tokens: Vec<u32>,
+    pub kv: KvCache,
 }
 
 struct Slot {
@@ -48,6 +57,17 @@ pub struct Scheduler {
     eos: Option<u32>,
     preempted: usize,
     compute: Option<Pool>,
+    /// `(request id, restored prefix length)` for requests admitted with a cached prefix.
+    cached_hits: Vec<(usize, usize)>,
+    /// `(request id, seconds spent prefilling its prompt)` for requests admitted since the last call.
+    admit_times: Vec<(usize, f64)>,
+    /// When true, keep a flat copy of each prompt's KV at admission so the caller can save it.
+    capture: bool,
+    /// Context size the model was loaded with. A saved session records its context and
+    /// `state::load` refuses a file whose context differs, so a snapshot has to be allocated at
+    /// this size even though only `prompt.len()` positions are filled.
+    capture_ctx: usize,
+    snapshots: Vec<(usize, Vec<u32>, KvCache)>,
 }
 
 impl Scheduler {
@@ -62,6 +82,11 @@ impl Scheduler {
             eos,
             preempted: 0,
             compute: None,
+            cached_hits: Vec::new(),
+            admit_times: Vec::new(),
+            capture: false,
+            capture_ctx: 0,
+            snapshots: Vec::new(),
         }
     }
 
@@ -99,7 +124,15 @@ impl Scheduler {
         // failed wave falls back to it as well: the fallback can admit the first request and
         // leave the rest queued, which a batched failure cannot.
         let free = self.max_running - self.running.len();
-        if free >= 2 && self.waiting.len() >= 2 {
+        // A wave runs one forward per position across prompts, which cannot start requests at
+        // different offsets. With a restored prefix waiting, take the sequential path: it imports
+        // the blocks and prefills only the tail.
+        let any_cached = self
+            .waiting
+            .iter()
+            .take(free)
+            .any(|(r, _)| r.cached.is_some());
+        if free >= 2 && self.waiting.len() >= 2 && !any_cached {
             let take = free.min(self.waiting.len());
             let mut offered: Vec<Admission> = Vec::new();
             for _ in 0..take {
@@ -117,6 +150,7 @@ impl Scheduler {
                 .max()
                 .unwrap_or(0);
             let mut ok = true;
+            let wave_t0 = std::time::Instant::now();
             for pos in 0..max_len {
                 let mut jobs: Vec<(u32, usize)> = Vec::new();
                 let mut tables: Vec<&mut BlockTable> = Vec::new();
@@ -167,6 +201,9 @@ impl Scheduler {
                         mut table,
                         last,
                     } = o;
+                    self.snapshot(req.id, &req.prompt, &table);
+                    self.admit_times
+                        .push((req.id, wave_t0.elapsed().as_secs_f64()));
                     let first = argmax(&last.expect("prompt is not empty"));
                     if self.eos == Some(first) {
                         table.clear(&mut self.pool);
@@ -195,13 +232,33 @@ impl Scheduler {
             }
         }
         while self.running.len() < self.max_running {
-            let Some((req, prefix)) = self.waiting.pop_front() else {
+            let Some((mut req, prefix)) = self.waiting.pop_front() else {
                 break;
             };
             let mut table = BlockTable::new();
             let mut last = None;
             let mut failed = false;
-            for (pos, &tok) in req.prompt.iter().enumerate() {
+            // One token is always left to prefill: a saved cache holds positions, not the logits
+            // of the last one, and the sampler needs those logits.
+            let start = match req.cached.take() {
+                Some(c)
+                    if !c.tokens.is_empty()
+                        && c.kv.len == c.tokens.len()
+                        && c.tokens.len() < req.prompt.len()
+                        && req.prompt[..c.tokens.len()] == c.tokens[..] =>
+                {
+                    match self.pool.import(&mut table, &c.kv, c.tokens.len()) {
+                        Ok(()) => c.tokens.len(),
+                        Err(_) => {
+                            table.clear(&mut self.pool);
+                            0
+                        }
+                    }
+                }
+                _ => 0,
+            };
+            let prefill_t0 = std::time::Instant::now();
+            for (pos, &tok) in req.prompt.iter().enumerate().skip(start) {
                 match model.forward_blocks(tok, pos, &mut self.pool, &mut table) {
                     Ok(logits) => last = Some(logits),
                     Err(_) => {
@@ -215,6 +272,12 @@ impl Scheduler {
                 self.waiting.push_front((req, prefix));
                 break;
             }
+            if start > 0 {
+                self.cached_hits.push((req.id, start));
+            }
+            self.snapshot(req.id, &req.prompt, &table);
+            self.admit_times
+                .push((req.id, prefill_t0.elapsed().as_secs_f64()));
             let first = argmax(&last.expect("prompt is not empty"));
             if self.eos == Some(first) {
                 table.clear(&mut self.pool);
@@ -309,6 +372,7 @@ impl Scheduler {
                 id: slot.id,
                 prompt,
                 max_new: remaining,
+                cached: None,
             },
             prefix,
         ));
@@ -336,6 +400,46 @@ impl Scheduler {
 
     pub fn pending(&self) -> usize {
         self.running.len() + self.waiting.len()
+    }
+
+    /// Keep a flat copy of each admitted prompt's KV so the caller can write it to a session file.
+    ///
+    /// Off by default: it costs one f16 copy of the prompt per admitted request. The serving path
+    /// turns it on only when a prompt cache directory is configured.
+    pub fn with_prompt_capture(mut self, on: bool, ctx: usize) -> Self {
+        self.capture = on;
+        self.capture_ctx = ctx;
+        self
+    }
+
+    /// Prompt snapshots taken since the last call: `(request id, tokens, prompt KV)`.
+    pub fn take_prompt_snapshots(&mut self) -> Vec<(usize, Vec<u32>, KvCache)> {
+        std::mem::take(&mut self.snapshots)
+    }
+
+    fn snapshot(&mut self, id: usize, tokens: &[u32], table: &BlockTable) {
+        if !self.capture || tokens.is_empty() || self.capture_ctx < tokens.len() {
+            return;
+        }
+        let mut flat = KvCache::new(self.pool.layers(), self.capture_ctx, self.pool.kv_dim());
+        if self.pool.export(table, &mut flat, tokens.len()).is_ok() {
+            self.snapshots.push((id, tokens.to_vec(), flat));
+        }
+    }
+
+    /// Prefill seconds per admitted request, since the last call.
+    ///
+    /// Measured inside admission, so a restored prefix shows up as a smaller number: that is the
+    /// whole point of the cache, and the caller must not have to infer it from wall time.
+    pub fn take_admit_times(&mut self) -> Vec<(usize, f64)> {
+        std::mem::take(&mut self.admit_times)
+    }
+
+    /// How many prompt tokens the scheduler did not have to prefill, per admitted request.
+    ///
+    /// Drained by the caller: a request contributes once, at admission.
+    pub fn take_cached_hits(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.cached_hits)
     }
 
     pub fn preemptions(&self) -> usize {
@@ -404,6 +508,7 @@ mod tests {
                 .submit(Request {
                     id: *id,
                     prompt: prompt.clone(),
+                    cached: None,
                     max_new: *max_new,
                 })
                 .unwrap();
@@ -442,6 +547,7 @@ mod tests {
                 .submit(Request {
                     id: *id,
                     prompt: prompt.clone(),
+                    cached: None,
                     max_new: *max_new,
                 })
                 .unwrap();
@@ -463,6 +569,134 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_prefix_produces_the_same_tokens_as_a_full_prefill() {
+        let model = model();
+        let prompt = [3u32, 5, 7, 1, 2, 9];
+        let want = sequential(&model, &prompt, 4, 16);
+
+        // Build the KV for the first four positions exactly as a normal prefill would, then hand
+        // it to a second scheduler as a cached prefix.
+        let mut warm = pools(&model, 16);
+        let mut table = BlockTable::new();
+        for (pos, &tok) in prompt[..4].iter().enumerate() {
+            model
+                .forward_blocks(tok, pos, &mut warm, &mut table)
+                .unwrap();
+        }
+        let mut flat = crate::model::KvCache::new(
+            model.cfg.n_layer,
+            16,
+            model.cfg.n_head_kv * model.cfg.head_dim,
+        );
+        warm.export(&table, &mut flat, 4).expect("export");
+
+        let mut sched = Scheduler::new(pools(&model, 16), 1, None);
+        sched
+            .submit(Request {
+                id: 0,
+                prompt: prompt.to_vec(),
+                max_new: 4,
+                cached: Some(CachedPrefix {
+                    tokens: prompt[..4].to_vec(),
+                    kv: flat,
+                }),
+            })
+            .unwrap();
+        let mut t = 0;
+        while sched.pending() > 0 {
+            sched.step(&model);
+            t += 1;
+            assert!(t < 50, "scheduler did not drain");
+        }
+        let got = sched.take_finished();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, want, "restored prefix changed the answer");
+        assert_eq!(sched.blocks_in_use(), 0);
+    }
+
+    #[test]
+    fn a_cached_prefix_that_does_not_match_is_ignored() {
+        let model = model();
+        let prompt = [3u32, 5, 7, 1];
+        let mut flat = crate::model::KvCache::new(
+            model.cfg.n_layer,
+            16,
+            model.cfg.n_head_kv * model.cfg.head_dim,
+        );
+        flat.len = 3;
+        let mut sched = Scheduler::new(pools(&model, 16), 1, None);
+        sched
+            .submit(Request {
+                id: 0,
+                prompt: prompt.to_vec(),
+                max_new: 2,
+                cached: Some(CachedPrefix {
+                    // Same length, wrong tokens: the scheduler must fall back to a full prefill.
+                    tokens: vec![9, 9, 9],
+                    kv: flat,
+                }),
+            })
+            .unwrap();
+        let mut t = 0;
+        while sched.pending() > 0 {
+            sched.step(&model);
+            t += 1;
+            assert!(t < 50, "scheduler did not drain");
+        }
+        let got = sched.take_finished();
+        assert_eq!(got[0].1, sequential(&model, &prompt, 2, 16));
+        assert_eq!(sched.blocks_in_use(), 0);
+    }
+
+    #[test]
+    fn capture_hands_back_the_prompt_kv_that_a_later_request_reuses() {
+        let model = model();
+        let prompt = [3u32, 5, 7, 1, 2, 9];
+        let mut sched = Scheduler::new(pools(&model, 16), 1, None).with_prompt_capture(true, 16);
+        sched
+            .submit(Request {
+                id: 0,
+                prompt: prompt.to_vec(),
+                max_new: 2,
+                cached: None,
+            })
+            .unwrap();
+        sched.step(&model);
+        let shots = sched.take_prompt_snapshots();
+        assert_eq!(shots.len(), 1, "no prompt snapshot captured");
+        let (id, tokens, kv) = shots.into_iter().next().unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(tokens, prompt.to_vec());
+        assert_eq!(kv.len, prompt.len());
+        // The captured prefix must be usable by a second scheduler and give the same answer.
+        let want = sequential(&model, &prompt, 2, 16);
+        let mut second = Scheduler::new(pools(&model, 16), 1, None);
+        second
+            .submit(Request {
+                id: 1,
+                prompt: prompt.to_vec(),
+                max_new: 2,
+                cached: Some(CachedPrefix {
+                    tokens: tokens[..prompt.len() - 1].to_vec(),
+                    kv: {
+                        let mut cut = kv;
+                        cut.truncate(prompt.len() - 1);
+                        cut
+                    },
+                }),
+            })
+            .unwrap();
+        let mut t = 0;
+        while second.pending() > 0 {
+            second.step(&model);
+            t += 1;
+            assert!(t < 50);
+        }
+        assert_eq!(second.take_finished()[0].1, want);
+        assert_eq!(second.take_cached_hits()[0].1, prompt.len() - 1);
+    }
+
+    #[test]
     fn finished_sequence_frees_blocks_and_next_request_runs() {
         let model = model();
         let mut sched = Scheduler::new(pools(&model, 4), 1, None);
@@ -471,6 +705,7 @@ mod tests {
                 .submit(Request {
                     id,
                     prompt: vec![3, 5, 7],
+                    cached: None,
                     max_new: 2,
                 })
                 .unwrap();
@@ -504,6 +739,7 @@ mod tests {
                 .submit(Request {
                     id,
                     prompt: vec![3, 5, 7],
+                    cached: None,
                     max_new: 40,
                 })
                 .unwrap();
@@ -535,6 +771,7 @@ mod tests {
                 .submit(Request {
                     id: *id,
                     prompt: p,
+                    cached: None,
                     max_new: 20,
                 })
                 .unwrap();
