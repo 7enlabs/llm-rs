@@ -194,7 +194,10 @@ def replay_check(path, ratios, p95_s):
     except (OSError, ValueError) as e:
         return False, f"cannot read {path}: {e}"
     if old.get("host") != os.uname().nodename or old.get("cpus") != os.cpu_count():
-        return False, f"recorded on {old.get('host')}/{old.get('cpus')} cpus, not this host"
+        return (
+            False,
+            f"recorded on {old.get('host')}/{old.get('cpus')} cpus, not this host",
+        )
     if int(old.get("max_tokens", -1)) != MAX_TOKENS or int(old.get("clients", -1)) != N:
         return False, "recorded with a different max_tokens or client count"
     now = statistics.median(ratios)
@@ -211,13 +214,11 @@ def main():
     global fails
     fails = 0
 
-
     def check(name, ok, detail):
         global fails
         print(f"{'PASS' if ok else 'FAIL'}  {name:34s} {detail}")
         if not ok:
             fails += 1
-
 
     ratios = []
     all_errs = []
@@ -238,7 +239,9 @@ def main():
         f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}"
     )
     check("8 concurrent clients", not all_errs, f"runs={args.rounds} errs={all_errs}")
-    check("scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x")
+    check(
+        "scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x"
+    )
     latencies.sort()
     p = p95(latencies)
     check("p95 latency measured", p > 0, f"p95 {p:.2f} s, max {latencies[-1]:.2f} s")
