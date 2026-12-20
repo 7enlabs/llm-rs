@@ -3,7 +3,7 @@
 | Fact | Value |
 |---|---|
 | Library tests | 656 |
-| Binary tests | 25 |
+| Binary tests | 26 |
 | Packages in Cargo.lock | 2 |
 | Binaries | blockcost dispatch frag gemm4 gemm_ceiling gemm_real int8_ceiling kernel_probe kinds llm-agent-cache llm-agent-grpo llm-bpe llm-cache llm-div llm-dpo llm-draft llm-embed llm-eval llm-gen llm-grpo llm-ids-logits llm-infonce llm-inject llm-lfm3 llm-lfm3-vl llm-logits-diff llm-mmap llm-nemotron llm-opd llm-pack llm-pool-cost llm-ppl llm-ppl-kv llm-prefill llm-probe llm-proj-train llm-rank llm-scan llm-scratch llm-serve llm-shard llm-ssm llm-suite-eval llm-tensors llm-text-emb llm-train llm-vit llm-vlm-eval llm-vlm-prompt llm-vocab logits_probe q4kstream stream_probe train_probe vnni512 wprobe |
 
