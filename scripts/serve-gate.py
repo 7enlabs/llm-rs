@@ -190,7 +190,8 @@ def record_json(ratios, p95_s, max_s, peak, after):
 
 def replay_check(path, ratios, p95_s):
     try:
-        old = json.load(open(path))
+        with open(path) as f:
+            old = json.load(f)
     except (OSError, ValueError) as e:
         return False, f"cannot read {path}: {e}"
     if old.get("host") != os.uname().nodename or old.get("cpus") != os.cpu_count():
