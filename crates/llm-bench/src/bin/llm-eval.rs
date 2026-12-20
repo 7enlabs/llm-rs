@@ -383,22 +383,6 @@ fn run_pass_at_k(
     );
 }
 
-#[cfg(test)]
-mod pass_at_k_tests {
-    use super::pass_at_k;
-
-    #[test]
-    fn matches_the_closed_form() {
-        assert_eq!(pass_at_k(10, 0, 4), 0.0);
-        assert!(pass_at_k(10, 10, 4) == 1.0);
-        assert!((pass_at_k(4, 1, 4) - 1.0).abs() < 1e-12);
-        // 1 - C(9,1)/C(10,1) = 0.1
-        assert!((pass_at_k(10, 1, 1) - 0.1).abs() < 1e-12);
-        // 1 - C(8,2)/C(10,2) = 1 - 28/45
-        assert!((pass_at_k(10, 2, 2) - (1.0 - 28.0 / 45.0)).abs() < 1e-12);
-    }
-}
-
 fn main() {
     if usage::version("llm-eval") {
         return;
@@ -478,5 +462,21 @@ fn main() {
         .collect();
     if !print_report(&results) {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod pass_at_k_tests {
+    use super::pass_at_k;
+
+    #[test]
+    fn matches_the_closed_form() {
+        assert_eq!(pass_at_k(10, 0, 4), 0.0);
+        assert!(pass_at_k(10, 10, 4) == 1.0);
+        assert!((pass_at_k(4, 1, 4) - 1.0).abs() < 1e-12);
+        // 1 - C(9,1)/C(10,1) = 0.1
+        assert!((pass_at_k(10, 1, 1) - 0.1).abs() < 1e-12);
+        // 1 - C(8,2)/C(10,2) = 1 - 28/45
+        assert!((pass_at_k(10, 2, 2) - (1.0 - 28.0 / 45.0)).abs() < 1e-12);
     }
 }
