@@ -120,6 +120,13 @@ pub trait Backend {
     ) -> Vec<f32>;
     /// One SSM step: advance `state` and write one token's outputs into `y`.
     fn ssm_step(&self, step: &SsmStep<'_>, state: &mut [f32], y: &mut [f32]);
+    /// A mat-vec this backend can compute on a device, or `None` to keep the CPU kernel.
+    ///
+    /// The pool asks this before starting workers, so a device result must not also be
+    /// computed on the CPU. A layout with no shader returns `None` and the caller falls back.
+    fn device_gemv(&self, _m: &Mat, _act: &ActQ8) -> Option<Vec<f32>> {
+        None
+    }
     /// Reserve memory of the backend's own choosing, zeroed.
     ///
     /// A device backend returns device memory here; the CPU returns a host `Vec`. The caller never
@@ -145,11 +152,11 @@ impl Backend for Cpu {
     }
 
     fn gemv(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
-        m.gemv(act)
+        m.gemv_cpu(act)
     }
 
     fn gemv_batch(&self, m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
-        Some(acts.iter().map(|a| m.gemv(a)).collect())
+        Some(acts.iter().map(|a| m.gemv_cpu(a)).collect())
     }
 
     fn attention(
@@ -201,12 +208,75 @@ impl Backend for Cpu {
     fn sync(&self) {}
 }
 
+/// Vulkan mat-vec for the layouts with a shader, CPU kernels for everything else.
+///
+/// The shader result is returned as it comes: decode already checked it against the CPU
+/// kernels with the tolerances in `vulkan::tests`, so this backend is a speed choice, not a
+/// bit-for-bit replacement. Layouts without a shader (Q6_K, Q5_K, IQ, F32, Raw) and a machine
+/// with no Vulkan device both fall through to `Cpu` on the same call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Vulkan;
+
+impl Backend for Vulkan {
+    fn name(&self) -> &'static str {
+        "vulkan"
+    }
+
+    fn rows(&self, m: &Mat) -> usize {
+        m.rows()
+    }
+
+    fn gemv(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
+        match self.device_gemv(m, act) {
+            Some(out) => out,
+            None => m.gemv_cpu(act),
+        }
+    }
+
+    fn gemv_batch(&self, m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
+        Some(acts.iter().map(|a| self.gemv(m, a)).collect())
+    }
+
+    fn device_gemv(&self, m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
+        crate::vulkan::try_gemv(m, act)
+    }
+
+    fn attention(
+        &self,
+        dims: AttnDims,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        pos: usize,
+    ) -> Vec<f32> {
+        Cpu.attention(dims, q, k_cache, v_cache, pos)
+    }
+
+    fn ssm_step(&self, step: &SsmStep<'_>, state: &mut [f32], y: &mut [f32]) {
+        Cpu.ssm_step(step, state, y)
+    }
+
+    fn alloc(&self, len: usize) -> Buf {
+        Cpu.alloc(len)
+    }
+
+    fn upload(&self, src: &[f32]) -> Buf {
+        Cpu.upload(src)
+    }
+
+    fn sync(&self) {}
+}
+
 /// The backend this build runs on.
 ///
-/// Returns a trait object so a future device backend can be selected at runtime without touching
-/// the model code. Today it is always [`Cpu`].
+/// The only place that reads `LLM_RS_VULKAN`: with the switch off (the default) this is
+/// [`Cpu`], with it on it is [`Vulkan`], which still falls back per layout.
 pub fn active() -> &'static dyn Backend {
-    &Cpu
+    if crate::config::get().vulkan {
+        &Vulkan
+    } else {
+        &Cpu
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +336,28 @@ mod tests {
     #[test]
     fn active_backend_is_the_cpu_one() {
         assert_eq!(active().name(), "cpu");
+    }
+
+    #[test]
+    fn vulkan_backend_matches_cpu_with_or_without_a_device() {
+        let m = weights();
+        let x: Vec<f32> = (0..32).map(|i| (i as f32) * 0.03125).collect();
+        let act = crate::quant::quantize(&x);
+        let cpu = Cpu.gemv(&m, &act);
+        let got = Vulkan.gemv(&m, &act);
+        assert_eq!(got.len(), cpu.len());
+        if crate::vulkan::try_gemv(&m, &act).is_none() {
+            for (a, b) in got.iter().zip(cpu.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "fallback changed the numbers");
+            }
+        } else {
+            for (a, b) in got.iter().zip(cpu.iter()) {
+                assert!((a - b).abs() <= 1e-3 * (1.0 + b.abs()), "gpu {a} cpu {b}");
+            }
+        }
+        assert_eq!(Vulkan.rows(&m), Cpu.rows(&m));
+        assert_eq!(Vulkan.name(), "vulkan");
+        Vulkan.sync();
     }
 
     /// A buffer round trip must preserve every bit, and its values must still feed the kernels.
