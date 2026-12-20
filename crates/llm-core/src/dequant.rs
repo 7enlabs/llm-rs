@@ -34,20 +34,31 @@ pub fn nbytes(type_id: u32, n: u64) -> Option<u64> {
 
 /// IEEE 754 binary16 to f32, exact for every half value.
 pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h >> 15 == 1 { -1.0f32 } else { 1.0 };
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let frac = (h & 0x3ff) as f32;
-    match exp {
-        0 => sign * frac * 2f32.powi(-24),
-        31 => {
-            if frac == 0.0 {
-                sign * f32::INFINITY
+    // Bit-for-bit construction, not `powi`. `2f32.powi(exp - 15)` is only approximately exact under
+    // Miri's float emulation: 2 * 113 came back as 226.00006 under `cargo miri test`, so a tolerance
+    // that holds on hardware failed there for a reason that has nothing to do with the layout being
+    // checked. Shifting the fields into an f32 is exact by definition, on every target and under any
+    // interpreter.
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = match exp {
+        // Subnormal half: the same value as a normal f32, so renormalise by hand.
+        0 => {
+            if frac == 0 {
+                sign
             } else {
-                f32::NAN
+                let shift = frac.leading_zeros() - 21;
+                let norm = frac << (shift + 1);
+                let e = 127 - 15 - shift;
+                sign | ((e & 0xff) << 23) | ((norm & 0x7ff) << 12)
             }
         }
-        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
-    }
+        // Infinity and NaN keep their payload class; a NaN must stay a NaN.
+        31 => sign | 0x7f80_0000 | (frac << 13),
+        _ => sign | ((exp + 112) << 23) | (frac << 13),
+    };
+    f32::from_bits(bits)
 }
 
 fn d_at(b: &[u8], off: usize) -> f32 {

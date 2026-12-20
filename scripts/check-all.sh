@@ -34,6 +34,7 @@ step "eval media model" bash scripts/eval_media_model.sh
 step "hotpath" bash scripts/check-hotpath.sh
 step "workflows" bash scripts/check-workflows.sh
 step "docs" bash scripts/check-docs.sh
+step "miri record" bash scripts/miri.sh --check
 
 if [ -n "$model" ]; then
     step "production gate" bash scripts/production_gate.sh "$model"
