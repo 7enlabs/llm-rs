@@ -31,31 +31,25 @@ type CublasSgemv = unsafe extern "C" fn(
 unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn dlinfo(handle: *mut c_void, request: i32, info: *mut c_void) -> i32;
 }
 
-/// Path of the shared object behind a dlopen handle, for diagnostics only.
-unsafe fn loaded_path(handle: *mut c_void) -> String {
-    // RTLD_DI_LINKMAP is 2 on glibc; l_name is the first field of struct link_map.
-    #[repr(C)]
-    struct LinkMap {
-        l_addr: usize,
-        l_name: *const c_char,
-        l_ld: usize,
-        l_next: *mut LinkMap,
-        l_prev: *mut LinkMap,
-    }
-    let mut map: *mut LinkMap = std::ptr::null_mut();
-    if dlinfo(handle, 2, &mut map as *mut _ as *mut c_void) != 0 || map.is_null() {
+/// Resolved path of a shared object the process has mapped, for diagnostics only.
+///
+/// Reads `/proc/self/maps` instead of walking the loader link map, so no pointer
+/// returned by the loader is dereferenced here.
+fn loaded_path(needle: &str) -> String {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return "unknown".into();
+    };
+    for line in maps.lines() {
+        let Some(path) = line.split_whitespace().last() else {
+            continue;
+        };
+        if path.contains(needle) {
+            return path.to_string();
+        }
     }
-    let name = (*map).l_name;
-    if name.is_null() {
-        return "unknown".into();
-    }
-    std::ffi::CStr::from_ptr(name)
-        .to_string_lossy()
-        .into_owned()
+    "not mapped".into()
 }
 
 struct Api {
@@ -108,11 +102,6 @@ unsafe fn symbol<T: Copy>(h: *mut c_void, name: &'static [u8]) -> Result<T, Stri
 
 unsafe fn init() -> Result<Device, String> {
     let runtime = dlopen(c"libcudart.so".as_ptr(), 2);
-    let _runtime_path = if runtime.is_null() {
-        String::new()
-    } else {
-        loaded_path(runtime)
-    };
     if runtime.is_null() {
         return Err("libcudart.so not found".into());
     }
@@ -120,7 +109,8 @@ unsafe fn init() -> Result<Device, String> {
     if blas.is_null() {
         return Err("libcublas.so not found".into());
     }
-    let _blas_path = loaded_path(blas);
+    let runtime_path = loaded_path("libcudart.so");
+    let blas_path = loaded_path("libcublas.so");
     let mut api = Api {
         _runtime: runtime,
         _blas: blas,
@@ -145,7 +135,7 @@ unsafe fn init() -> Result<Device, String> {
     if dev_rc != 0 {
         let msg = std::ffi::CStr::from_ptr((api.error_string)(dev_rc)).to_string_lossy();
         return Err(format!(
-            "cudaSetDevice failed rc={dev_rc} ({msg}); runtime {runtime_ver} rc={rv_rc}, driver {driver_ver} rc={dv_rc}, devices {ndev} rc={dc_rc}; cudart {_runtime_path} ({_blas_path})"
+            "cudaSetDevice failed rc={dev_rc} ({msg}); runtime {runtime_ver} rc={rv_rc}, driver {driver_ver} rc={dv_rc}, devices {ndev} rc={dc_rc}; cudart {runtime_path} ({blas_path})"
         ));
     }
     let rc = (api.create)(&mut api.handle);
