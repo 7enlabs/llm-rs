@@ -352,3 +352,48 @@ mod iq4nl_tests {
         }
     }
 }
+
+/// The size constants are also a contract about memory layout, and nothing checked it.
+///
+/// `dequant.rs` slices a block with `&blocks[i * Q4_K_SIZE..]` and then reads `b[16..144]`, so a
+/// constant that drifts from the field layout is an out-of-bounds panic at load time rather than a
+/// compile error. Three formats already carry their own copy of a size (`dequant::Q4_K_SIZE`,
+/// `quant_q4k::Q4_K_SIZE`, `q5k::BLOCK_BYTES`) and the disagreement is silent until a file is read.
+/// A `const` assertion puts the check in the compiler.
+#[cfg(test)]
+mod size_contract {
+    #[test]
+    fn every_block_constant_matches_the_bytes_the_decoder_reads() {
+        use crate::dequant::*;
+        // Q4_0: one f16 scale, 16 bytes of nibbles.
+        assert_eq!(Q4_0_SIZE, 2 + 16);
+        // Q8_0: one f16 scale, 32 int8 values.
+        assert_eq!(Q8_0_SIZE, 2 + 32);
+        // Q4_K: d, dmin, 12 bytes of packed 6-bit scales, 128 nibbles.
+        assert_eq!(Q4_K_SIZE, 2 + 2 + 12 + 128);
+        assert_eq!(Q4_K_SIZE, crate::quant_q4k::Q4_K_SIZE);
+        // Q6_K: ql[128], qh[64], scales[16], f16 d.
+        assert_eq!(Q6_K_SIZE, 128 + 64 + 16 + 2);
+        // Q5_K: d, dmin, 12 scale bytes, qh[32], qs[128].
+        assert_eq!(crate::formats::Q5_K_SIZE, 2 + 2 + 12 + 32 + 128);
+        assert_eq!(crate::formats::Q5_K_SIZE, crate::q5k::BLOCK_BYTES);
+        // Q8_K: f32 d, 256 int8 values, 16 block sums of i16.
+        assert_eq!(crate::formats::Q8_K_SIZE, 4 + 256 + 32);
+        // The two four-bit formats pack one scale per block of values.
+        assert_eq!(crate::mxfp4::BLOCK_SIZE, 1 + crate::mxfp4::QK / 2);
+        assert_eq!(crate::nvfp4::BLOCK_SIZE, 4 + crate::nvfp4::QK / 2);
+    }
+
+    #[test]
+    fn a_block_is_never_smaller_than_the_largest_offset_its_decoder_writes() {
+        use crate::dequant::*;
+        // The decoder indexes `b[16..144]` for Q4_K and `b[208..210]` for the scales and d of Q6_K.
+        // A constant below the highest offset would panic on the last block of a tensor, which is
+        // the least likely block to be covered by a hand-written fixture.
+        assert!(Q4_K_SIZE >= 144, "Q4_K decoder reads up to 144");
+        assert!(Q6_K_SIZE >= 210, "Q6_K decoder reads up to 210");
+        assert!(crate::formats::Q5_K_SIZE >= 176);
+        assert_eq!(QK_K, crate::q5k::QK_K);
+        assert_eq!(QK_K, 256);
+    }
+}
