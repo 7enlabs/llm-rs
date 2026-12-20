@@ -16,6 +16,7 @@ another host or another shape, is a failure. Replaying on a busy machine is how 
 """
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -33,6 +34,18 @@ parser.add_argument("port", type=int)
 parser.add_argument("max_tokens", type=int, nargs="?", default=64)
 parser.add_argument(
     "--rounds", type=int, default=1, help="repeat single/batch measurements"
+)
+parser.add_argument(
+    "--model",
+    default=os.environ.get("LLM_GATE_MODEL", ""),
+    help="model file the server holds; recorded so a gate result names its weights",
+)
+parser.add_argument(
+    "--min-ratio",
+    type=float,
+    default=3.0,
+    help="aggregate/single ratio the gate requires (Q4_K needs 3; Q8_0 has no batched "
+    "kernel yet and does not reach it)",
 )
 parser.add_argument("--save", help="write the measured ratio and p95 to this JSON file")
 parser.add_argument(
@@ -172,6 +185,74 @@ def api_checks():
     return out
 
 
+FILE_TYPE = {
+    0: "f32",
+    1: "f16",
+    2: "q4_0",
+    3: "q4_1",
+    7: "q8_0",
+    8: "q5_0",
+    9: "q5_1",
+    10: "q2_k",
+    11: "q3_k_s",
+    12: "q3_k_m",
+    13: "q3_k_l",
+    14: "q4_k_s",
+    15: "q4_k_m",
+    16: "q5_k_s",
+    17: "q5_k_m",
+    18: "q6_k",
+    25: "iq4_nl",
+    26: "iq3_s",
+    27: "iq2_s",
+    28: "iq4_xs",
+    30: "bf16",
+}
+SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+def gguf_quant(path):
+    """`general.file_type` name from the GGUF header, or None."""
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            return None
+        f.read(4)
+        f.read(8)
+        n_kv = int.from_bytes(f.read(8), "little")
+        for _ in range(n_kv):
+            key = f.read(int.from_bytes(f.read(8), "little")).decode("utf-8", "replace")
+            kind = int.from_bytes(f.read(4), "little")
+            if kind == 8:
+                f.read(int.from_bytes(f.read(8), "little"))
+            elif kind == 9:
+                sub = int.from_bytes(f.read(4), "little")
+                for _ in range(int.from_bytes(f.read(8), "little")):
+                    if sub == 8:
+                        f.read(int.from_bytes(f.read(8), "little"))
+                    else:
+                        f.read(SCALAR.get(sub, 0))
+            else:
+                raw = f.read(SCALAR.get(kind, 0))
+                if key == "general.file_type":
+                    return FILE_TYPE.get(int.from_bytes(raw, "little"))
+    return None
+
+
+def model_identity(path):
+    """(sha256, quant) for a GGUF, or (None, None) when no path was given."""
+    if not path or not os.path.exists(path):
+        return None, None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    try:
+        quant = gguf_quant(path)
+    except (OSError, ValueError):
+        quant = None
+    return h.hexdigest(), quant
+
+
 def record_json(ratios, p95_s, max_s, peak, after):
     return {
         "host": os.uname().nodename,
@@ -179,6 +260,9 @@ def record_json(ratios, p95_s, max_s, peak, after):
         "max_tokens": MAX_TOKENS,
         "clients": N,
         "rounds": args.rounds,
+        "model_sha": model_identity(args.model)[0],
+        "quant": model_identity(args.model)[1],
+        "min_ratio": args.min_ratio,
         "ratio_median": statistics.median(ratios),
         "ratio_range": [min(ratios), max(ratios)],
         "p95_s": p95_s,
@@ -201,6 +285,12 @@ def replay_check(path, ratios, p95_s):
         )
     if int(old.get("max_tokens", -1)) != MAX_TOKENS or int(old.get("clients", -1)) != N:
         return False, "recorded with a different max_tokens or client count"
+    sha, _ = model_identity(args.model)
+    if old.get("model_sha") and sha and old["model_sha"] != sha:
+        return (
+            False,
+            f"recorded on model sha {old['model_sha'][:12]}, this run is {sha[:12]}",
+        )
     now = statistics.median(ratios)
     deltas = {
         "ratio": (now - old["ratio_median"]) / old["ratio_median"] * 100,
@@ -240,8 +330,11 @@ def main():
         f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}"
     )
     check("8 concurrent clients", not all_errs, f"runs={args.rounds} errs={all_errs}")
+    _, quant = model_identity(args.model)
     check(
-        "scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x"
+        f"scaling ratio median >= {args.min_ratio:g}x",
+        median_ratio >= args.min_ratio,
+        f"median {median_ratio:.2f}x on {quant or 'unknown quant'}",
     )
     latencies.sort()
     p = p95(latencies)
