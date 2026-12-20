@@ -33,6 +33,25 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
+/// Resolved path of a shared object the process has mapped, for diagnostics only.
+///
+/// Reads `/proc/self/maps` instead of walking the loader link map, so no pointer
+/// returned by the loader is dereferenced here.
+fn loaded_path(needle: &str) -> String {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return "unknown".into();
+    };
+    for line in maps.lines() {
+        let Some(path) = line.split_whitespace().last() else {
+            continue;
+        };
+        if path.contains(needle) {
+            return path.to_string();
+        }
+    }
+    "not mapped".into()
+}
+
 struct Api {
     _runtime: *mut c_void,
     _blas: *mut c_void,
@@ -90,6 +109,8 @@ unsafe fn init() -> Result<Device, String> {
     if blas.is_null() {
         return Err("libcublas.so not found".into());
     }
+    let runtime_path = loaded_path("libcudart.so");
+    let blas_path = loaded_path("libcublas.so");
     let mut api = Api {
         _runtime: runtime,
         _blas: blas,
@@ -114,7 +135,7 @@ unsafe fn init() -> Result<Device, String> {
     if dev_rc != 0 {
         let msg = std::ffi::CStr::from_ptr((api.error_string)(dev_rc)).to_string_lossy();
         return Err(format!(
-            "cudaSetDevice failed rc={dev_rc} ({msg}); runtime {runtime_ver} rc={rv_rc}, driver {driver_ver} rc={dv_rc}, devices {ndev} rc={dc_rc}"
+            "cudaSetDevice failed rc={dev_rc} ({msg}); runtime {runtime_ver} rc={rv_rc}, driver {driver_ver} rc={dv_rc}, devices {ndev} rc={dc_rc}; cudart {runtime_path} ({blas_path})"
         ));
     }
     let rc = (api.create)(&mut api.handle);
@@ -268,10 +289,7 @@ mod tests {
             .map(|i| ((i * 13 % 31) as f32 - 15.0) / 8.0)
             .collect();
         let act = crate::quant::quantize(&x);
-        let Some(gpu) = try_gemv(&mat, &act) else {
-            eprintln!("CUDA unavailable; Q8 backend check skipped");
-            return;
-        };
+        let gpu = try_gemv(&mat, &act).expect("cuda feature is on but the Q8 GEMV did not run");
         let cpu = mat.gemv_cpu(&act);
         for (g, c) in gpu.iter().zip(cpu.iter()) {
             assert!((g - c).abs() <= 2e-5 * (1.0 + c.abs()), "CUDA {g} CPU {c}");
