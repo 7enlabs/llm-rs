@@ -80,6 +80,64 @@ impl Verifier for StatementVerifier {
     }
 }
 
+/// Per-step credit for one rollout, in step order.
+///
+/// `Pass` earns `+1`, `Thin` earns `0`, `Fail` earns `-1`. The first `Fail` marks the first error, so
+/// every step after it earns `0`: credit after the run already went wrong teaches the model to keep
+/// going down a broken path, which is the reward hack this module exists to avoid.
+///
+/// Repeat each value by the step's token width to get `process_advantages` for `llm-agent-grpo`.
+/// A step with no expected statement earns `0` and does not count as an error.
+pub fn step_advantages(expected: &[&str], answers: &[&str]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(answers.len());
+    let mut failed = false;
+    for (i, answer) in answers.iter().enumerate() {
+        let credit = if failed {
+            0.0
+        } else {
+            match expected.get(i) {
+                None => 0.0,
+                Some(want) => match StatementVerifier::new(want).verify(answer) {
+                    Verdict::Pass => 1.0,
+                    Verdict::Thin => 0.0,
+                    Verdict::Fail => {
+                        failed = true;
+                        -1.0
+                    }
+                },
+            }
+        };
+        out.push(credit);
+    }
+    out
+}
+
+/// Spread per-step credit over token counts, giving one value per token.
+///
+/// `widths` must have one positive entry per step and its sum must equal the rollout's action token
+/// count; anything else is a caller bug that would silently misalign credit with tokens.
+pub fn expand_step_advantages(step_credits: &[f32], widths: &[usize]) -> Result<Vec<f32>, String> {
+    if step_credits.len() != widths.len() {
+        return Err(format!(
+            "{} step credits but {} widths",
+            step_credits.len(),
+            widths.len()
+        ));
+    }
+    let total: usize = widths.iter().sum();
+    let mut out = Vec::with_capacity(total);
+    for (i, (credit, width)) in step_credits.iter().zip(widths).enumerate() {
+        if !credit.is_finite() {
+            return Err(format!("step {i} credit is not finite"));
+        }
+        if *width == 0 {
+            return Err(format!("step {i} has zero tokens"));
+        }
+        out.extend(std::iter::repeat_n(*credit, *width));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +185,40 @@ mod tests {
             Verdict::Fail
         );
         assert_eq!(statement_hash("   "), 0);
+    }
+
+    #[test]
+    fn credit_stops_after_the_first_error() {
+        let expected = ["a b", "c d", "e f", "g h"];
+        let answers = ["a b", "c d", "wrong", "g h"];
+        // Steps 1 and 2 pass, step 3 is the first error, step 4 earns nothing even though it matches.
+        assert_eq!(
+            step_advantages(&expected, &answers),
+            vec![1.0, 1.0, -1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn reordered_step_earns_nothing_but_is_not_an_error() {
+        let expected = ["the answer is 42", "next step is 7"];
+        let answers = ["42 is the answer", "next step is 7"];
+        assert_eq!(step_advantages(&expected, &answers), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn unverifiable_step_does_not_poison_later_steps() {
+        let expected = ["a b"];
+        let answers = ["a b", "unchecked", "a b"];
+        assert_eq!(step_advantages(&expected, &answers), vec![1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn expansion_matches_token_widths() {
+        let dense = expand_step_advantages(&[1.0, -1.0, 0.0], &[2, 1, 3]).unwrap();
+        assert_eq!(dense, vec![1.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        assert!(expand_step_advantages(&[1.0], &[1, 1]).is_err());
+        assert!(expand_step_advantages(&[1.0], &[0]).is_err());
+        assert!(expand_step_advantages(&[f32::NAN], &[1]).is_err());
     }
 
     #[test]
