@@ -3817,12 +3817,31 @@ impl Model {
                 // The fused wide kernel needs no pool, and using it is what makes batch decode
                 // share a weight pass on a single thread.
                 if !done {
-                    if let Mat::Q4KV2(pack) = m {
-                        let len = wides.len();
-                        if (2..=4).contains(&len) || len == 8 || len == 16 {
-                            out.extend(crate::q4k_v2::gemm(pack, &wides));
+                    match m {
+                        Mat::Q4KV2(pack) => {
+                            let len = wides.len();
+                            if (2..=4).contains(&len) || len == 8 || len == 16 {
+                                out.extend(crate::q4k_v2::gemm(pack, &wides));
+                                done = true;
+                            }
+                        }
+                        // The vocabulary projection is Q6_K and is a quarter of the weight
+                        // traffic for a small model. Without a pool it ran once per slot, so
+                        // eight slots streamed that matrix eight times per token.
+                        Mat::Q6KV2(pack) if (2..=4).contains(&wides.len()) => {
+                            let refs: Vec<&crate::q4k_v2::ActQ8K> = wides.iter().collect();
+                            let cols = crate::q6k_v2::gemv4(pack, &refs);
+                            let n = wides.len();
+                            let mut per = vec![Vec::with_capacity(pack.rows); n];
+                            for row in cols {
+                                for k in 0..n {
+                                    per[k].push(row[k]);
+                                }
+                            }
+                            out.extend(per);
                             done = true;
                         }
+                        _ => {}
                     }
                 }
             }
