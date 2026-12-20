@@ -13,8 +13,35 @@ bench_record = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench_record)
 
 
+def gguf_header(out_path, file_type):
+    """Smallest GGUF that carries only `general.file_type`."""
+
+    def s(text):
+        raw = text.encode()
+        return len(raw).to_bytes(8, "little") + raw
+
+    kv = (
+        s("general.file_type")
+        + (4).to_bytes(4, "little")
+        + file_type.to_bytes(4, "little")
+    )
+    body = b"GGUF" + (3).to_bytes(4, "little") + (0).to_bytes(8, "little")
+    body += (1).to_bytes(8, "little") + kv
+    pathlib.Path(out_path).write_bytes(body)
+
+
 class Quant(unittest.TestCase):
-    def test_name_wins(self):
+    def test_header_decides(self):
+        gguf_header("t.gguf", 15)  # q4_k_m, whatever the name says
+        self.addCleanup(pathlib.Path("t.gguf").unlink)
+        self.assertEqual(bench_record.quant_of("t.gguf"), "q4_k_m")
+
+    def test_header_beats_a_misleading_name(self):
+        gguf_header("gemma-q8_0.gguf", 1)  # named q8_0, actually f16
+        self.addCleanup(pathlib.Path("gemma-q8_0.gguf").unlink)
+        self.assertEqual(bench_record.quant_of("gemma-q8_0.gguf"), "f16")
+
+    def test_name_is_the_fallback(self):
         self.assertEqual(bench_record.quant_of("/m/Qwen3-0.6B-Q8_0.gguf"), "q8_0")
         self.assertEqual(bench_record.quant_of("/m/gemma-q4_k_m.gguf"), "q4_k_m")
         self.assertEqual(bench_record.quant_of("/m/panel-iq3_s.gguf"), "iq3_s")
