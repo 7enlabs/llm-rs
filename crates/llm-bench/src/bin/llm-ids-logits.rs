@@ -25,33 +25,60 @@ fn main() {
         return;
     }
     let a: Vec<String> = std::env::args().skip(1).collect();
-    if a.len() < 3 {
+    if a.len() != 3 {
         eprintln!("usage: llm-ids-logits <model.gguf> <id,id,id> <out.f32>");
         std::process::exit(2);
     }
-    let ids: Vec<u32> = a[1]
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.parse::<u32>() {
+    let mut ids = Vec::new();
+    if a[1].chars().all(|c| c == ',') {
+        eprintln!("llm-ids-logits: no token ids in {:?}", a[1]);
+        std::process::exit(2);
+    }
+    for s in a[1].split(',') {
+        if s.is_empty() {
+            eprintln!("llm-ids-logits: empty token id in {:?}", a[1]);
+            std::process::exit(2);
+        }
+        ids.push(match s.parse::<u32>() {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("llm-ids-logits: bad token id {s:?}: {e}");
                 std::process::exit(2);
             }
-        })
-        .collect();
+        });
+    }
     if ids.is_empty() {
         eprintln!("llm-ids-logits: no token ids in {:?}", a[1]);
         std::process::exit(2);
     }
-    let model = match Model::load(&a[0], llm_core::config::get().force_raw) {
+    let config = llm_core::config::get();
+    let model = match Model::load(&a[0], config.force_raw) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("llm-ids-logits: load failed: {e}");
             std::process::exit(1);
         }
     };
+    eprintln!(
+        "config: force_raw={} kv_packed={}",
+        config.force_raw, config.kv_packed
+    );
     let cfg = model.cfg.clone();
+    if let Some(&bad) = ids.iter().find(|&&id| id as usize >= cfg.vocab) {
+        eprintln!(
+            "llm-ids-logits: token id {bad} is outside the vocabulary ({})",
+            cfg.vocab
+        );
+        std::process::exit(2);
+    }
+    if ids.len() > cfg.ctx {
+        eprintln!(
+            "llm-ids-logits: {} token ids do not fit the context ({})",
+            ids.len(),
+            cfg.ctx
+        );
+        std::process::exit(2);
+    }
     let ctx = ids.len() + 8;
     let mut kv = Kv::build(
         &llm_core::config::get(),
