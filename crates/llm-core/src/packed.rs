@@ -232,6 +232,36 @@ pub fn gemv_fast(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
     gemv(p, act)
 }
 
+/// Exact emulation of `ggml_vec_dot_q8_0_q8_0` AVX2 accumulation over packed weights:
+/// eight f32 lane accumulators per row with FMA per block, then `hsum_float_8` order.
+pub fn gemv_q8_ggml(p: &PackedQ8, act: &ActQ8) -> Vec<f32> {
+    let bpr = p.blocks_per_row();
+    let mut out = vec![0f32; p.rows];
+    for r in 0..p.rows {
+        let qrow = &p.q[r * p.cols..(r + 1) * p.cols];
+        let srow = &p.scales[r * bpr..(r + 1) * bpr];
+        let mut acc = [0f32; 8];
+        for b in 0..bpr {
+            let sf = srow[b] * act.d[b];
+            let w = &qrow[b * QK8_0..b * QK8_0 + QK8_0];
+            let a = &act.q[b * QK8_0..b * QK8_0 + QK8_0];
+            for j in 0..8 {
+                let mut q = 0i32;
+                for k in 0..4 {
+                    q += w[4 * j + k] as i32 * a[4 * j + k] as i32;
+                }
+                acc[j] = sf.mul_add(q as f32, acc[j]);
+            }
+        }
+        let s = [
+            (acc[0] + acc[4]) + (acc[2] + acc[6]),
+            (acc[1] + acc[5]) + (acc[3] + acc[7]),
+        ];
+        out[r] = s[0] + s[1];
+    }
+    out
+}
+
 /// Rows split across threads.
 pub fn gemv_parallel(p: &PackedQ8, act: &ActQ8, threads: usize) -> Vec<f32> {
     let threads = threads.max(1).min(p.rows.max(1));

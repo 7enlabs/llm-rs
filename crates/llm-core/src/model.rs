@@ -671,12 +671,39 @@ impl Mat {
                 } else {
                     None
                 };
+                let q8s = if kind == "Q8_0" {
+                    Some(crate::quant::quantize_q8_0_ggml(x))
+                } else {
+                    None
+                };
+                let q8k = if kind == "IQ3_S" || kind == "IQ2_S" {
+                    Some(crate::quant::quantize_q8_k(x))
+                } else {
+                    None
+                };
                 let mut out = vec![0f32; *rows];
                 for r in 0..*rows {
                     let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
                     if let Some(aq) = &exact {
                         if let Some(v) = crate::quant::dot_iq4_nl_q8_0(bytes, aq) {
                             out[r] = v;
+                            continue;
+                        }
+                    }
+                    if let Some(aq) = &q8s {
+                        if let Some(v) = crate::quant::dot_q8_0_q8_0(bytes, aq) {
+                            out[r] = v;
+                            continue;
+                        }
+                    }
+                    if let Some((q8, qd)) = &q8k {
+                        if kind == "IQ3_S" {
+                            if let Some(v) = crate::quant::dot_iq3_s_q8_k(bytes, q8, qd) {
+                                out[r] = v;
+                                continue;
+                            }
+                        } else if kind == "IQ2_S" {
+                            out[r] = crate::iq2s::dot_iq2_s_q8_k(bytes, q8, qd);
                             continue;
                         }
                     }
@@ -690,6 +717,7 @@ impl Mat {
                 }
                 out
             }
+            Mat::Q8(p) => crate::packed::gemv_q8_ggml(p, &crate::quant::quantize_q8_0_ggml(x)),
             _ => self.gemv(&crate::quant::quantize_q8_0_ggml(x)),
         }
     }
@@ -1184,7 +1212,8 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
         return sign | 0x7c00;
     }
     let mut half = ((exp as u32) << 10) as u16 | (man >> 13) as u16;
-    if man & 0x1000 != 0 {
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (half & 1) == 1) {
         half += 1;
     }
     sign | half
