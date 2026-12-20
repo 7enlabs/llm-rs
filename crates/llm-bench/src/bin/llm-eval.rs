@@ -1,6 +1,7 @@
 //! Run the fixed prompt set through the engine and report which answers survived.
 //!
-//! usage: llm-eval <model.gguf> [n_predict] | llm-eval --audit-checker
+//! usage: llm-eval <model.gguf> [n_predict] [--samples n] [--temperature t] [--seed s]
+//!        | llm-eval --audit-checker
 //!
 //! Greedy decoding, a fresh cache per question, and the scorer from `llm_core::quality`. The point is
 //! to have a number that moves when the weights change and does not move when the box is busy, so it
@@ -52,10 +53,33 @@ struct CaseResult {
     margin: Option<(f32, u32, u32)>,
 }
 
-fn parse_args() -> (String, usize) {
+/// How many independent completions each case gets, and how they are drawn.
+struct Sampling {
+    /// 1 keeps the historical greedy run: one completion per case, margins printed.
+    samples: usize,
+    temperature: f32,
+    seed: u64,
+}
+
+fn flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    match args.iter().position(|a| a == name) {
+        None => default,
+        Some(i) => match args.get(i + 1).and_then(|v| v.parse().ok()) {
+            Some(v) => v,
+            None => {
+                eprintln!("llm-eval: {name} needs a value");
+                std::process::exit(2);
+            }
+        },
+    }
+}
+
+fn parse_args() -> (String, usize, Sampling) {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: llm-eval <model.gguf> [n_predict]");
+        eprintln!(
+            "usage: llm-eval <model.gguf> [n_predict] [--samples n] [--temperature t] [--seed s]"
+        );
         std::process::exit(2);
     }
     let n_predict: usize = match args.get(2) {
@@ -68,10 +92,67 @@ fn parse_args() -> (String, usize) {
             }
         },
     };
-    (args[1].clone(), n_predict)
+    let sampling = Sampling {
+        samples: flag(&args, "--samples", 1usize),
+        temperature: flag(&args, "--temperature", 1.0f32),
+        seed: flag(&args, "--seed", 7u64),
+    };
+    if sampling.samples == 0 {
+        eprintln!("llm-eval: --samples must be at least 1");
+        std::process::exit(2);
+    }
+    if !(sampling.temperature.is_finite() && sampling.temperature > 0.0) {
+        eprintln!("llm-eval: --temperature must be finite and > 0");
+        std::process::exit(2);
+    }
+    (args[1].clone(), n_predict, sampling)
+}
+
+/// Sample one token from the temperature-scaled distribution with a xorshift64* stream.
+fn sample(logits: &[f32], temperature: f32, state: &mut u64) -> u32 {
+    let mut max = f32::NEG_INFINITY;
+    for &x in logits {
+        let v = x / temperature;
+        if v > max {
+            max = v;
+        }
+    }
+    let mut total = 0f64;
+    for &x in logits {
+        total += ((x / temperature - max) as f64).exp();
+    }
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    let u = (*state >> 11) as f64 / (1u64 << 53) as f64;
+    let mut acc = 0f64;
+    let target = u * total;
+    for (i, &x) in logits.iter().enumerate() {
+        acc += ((x / temperature - max) as f64).exp();
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    (logits.len().saturating_sub(1)) as u32
+}
+
+/// Unbiased pass@k estimate from `n` samples with `c` correct: 1 - C(n-c, k) / C(n, k).
+fn pass_at_k(n: usize, c: usize, k: usize) -> f64 {
+    if c == 0 {
+        return 0.0;
+    }
+    if n - c < k {
+        return 1.0;
+    }
+    let mut ratio = 1.0f64;
+    for i in 0..k {
+        ratio *= (n - c - i) as f64 / (n - i) as f64;
+    }
+    1.0 - ratio
 }
 
 /// One question, end to end: prefill, then decode until EOS or `n_predict`.
+#[allow(clippy::too_many_arguments)]
 fn run_case(
     model: &Model,
     tok: &Tokenizer,
@@ -80,6 +161,7 @@ fn run_case(
     ctx: usize,
     case: &llm_core::quality::Case,
     n_predict: usize,
+    sampling: &Sampling,
 ) -> CaseResult {
     let ids = tok.encode_prompt(&llm_core::quality::framed(case));
     let name = case.name.to_string();
@@ -119,12 +201,17 @@ fn run_case(
     };
     let mut out = Vec::new();
     let mut first_margin = None;
+    let mut state = sampling.seed | 1;
     for step in 0..n_predict {
         let (gap, b, s) = margin(&logits);
-        if step == 0 {
+        if step == 0 && sampling.samples == 1 {
             first_margin = Some((gap, b, s));
         }
-        let next = argmax(&logits);
+        let next = if sampling.samples == 1 {
+            argmax(&logits)
+        } else {
+            sample(&logits, sampling.temperature, &mut state)
+        };
         if next == tok.eos {
             break;
         }
@@ -238,6 +325,64 @@ fn run_checker_audit() -> i32 {
     }
 }
 
+/// `--samples k`: draw k completions per case, report pass@1 and pass@k.
+///
+/// This is the gate the RLVR papers use when they claim a model learned something: pass@1 alone
+/// cannot separate a wider distribution from a better peak, so both numbers are printed on the
+/// same run and the estimator is the unbiased one from Chen et al. 2021.
+fn run_pass_at_k(
+    model: &Model,
+    tok: &Tokenizer,
+    pool: Option<&Pool>,
+    cfg: &llm_core::model::Config,
+    ctx: usize,
+    n_predict: usize,
+    sampling: &Sampling,
+) {
+    let k = sampling.samples;
+    println!(
+        "-- {k} samples per case, temperature {}",
+        sampling.temperature
+    );
+    let mut pass1_sum = 0f64;
+    let mut passk_sum = 0f64;
+    for (ci, case) in CASES.iter().enumerate() {
+        let mut correct = 0usize;
+        for s in 0..k {
+            let mut draw = Sampling {
+                samples: sampling.samples,
+                temperature: sampling.temperature,
+                seed: sampling.seed,
+            };
+            draw.samples = 1;
+            draw.seed = sampling
+                .seed
+                .wrapping_add((ci as u64) << 32)
+                .wrapping_add(s as u64)
+                | 1;
+            let r = run_case(model, tok, pool, cfg, ctx, case, n_predict, &draw);
+            if passes(&r.answer, case.expect) {
+                correct += 1;
+            }
+        }
+        let p1 = correct as f64 / k as f64;
+        let pk = pass_at_k(k, correct, k);
+        pass1_sum += p1;
+        passk_sum += pk;
+        println!(
+            "   {:<20} {correct}/{k} correct  pass@1 {p1:.3}  pass@{k} {pk:.3}",
+            case.name
+        );
+    }
+    let n = CASES.len() as f64;
+    println!(
+        "\nsummary: pass@1 {:.4}, pass@{k} {:.4}, {k} samples per case, temperature {}",
+        pass1_sum / n,
+        passk_sum / n,
+        sampling.temperature
+    );
+}
+
 fn main() {
     if usage::version("llm-eval") {
         return;
@@ -253,7 +398,7 @@ fn main() {
     if std::env::args().skip(1).any(|a| a == "--audit-checker") {
         std::process::exit(run_checker_audit());
     }
-    let (path, n_predict) = parse_args();
+    let (path, n_predict, sampling) = parse_args();
 
     let g = match Gguf::open(&path) {
         Ok(g) => g,
@@ -296,11 +441,42 @@ fn main() {
         threads
     );
 
+    if sampling.samples > 1 {
+        run_pass_at_k(&model, &tok, pool.as_ref(), &cfg, ctx, n_predict, &sampling);
+        return;
+    }
     let results: Vec<CaseResult> = CASES
         .iter()
-        .map(|case| run_case(&model, &tok, pool.as_ref(), &cfg, ctx, case, n_predict))
+        .map(|case| {
+            run_case(
+                &model,
+                &tok,
+                pool.as_ref(),
+                &cfg,
+                ctx,
+                case,
+                n_predict,
+                &sampling,
+            )
+        })
         .collect();
     if !print_report(&results) {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod pass_at_k_tests {
+    use super::pass_at_k;
+
+    #[test]
+    fn matches_the_closed_form() {
+        assert_eq!(pass_at_k(10, 0, 4), 0.0);
+        assert!(pass_at_k(10, 10, 4) == 1.0);
+        assert!((pass_at_k(4, 1, 4) - 1.0).abs() < 1e-12);
+        // 1 - C(9,1)/C(10,1) = 0.1
+        assert!((pass_at_k(10, 1, 1) - 0.1).abs() < 1e-12);
+        // 1 - C(8,2)/C(10,2) = 1 - 28/45
+        assert!((pass_at_k(10, 2, 2) - (1.0 - 28.0 / 45.0)).abs() < 1e-12);
     }
 }
