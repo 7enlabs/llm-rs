@@ -12,6 +12,8 @@
 pub mod agent;
 pub mod agent_grpo;
 pub mod agent_rl;
+#[cfg(all(feature = "ascend", unix))]
+pub mod ascend;
 pub mod audio;
 pub mod backend;
 pub mod bpe;

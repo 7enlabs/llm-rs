@@ -330,6 +330,68 @@ impl Backend for Cuda {
 /// The only place that reads `LLM_RS_VULKAN` and `LLM_RS_CUDA`: with the switches off (the
 /// default) this is [`Cpu`]. Vulkan wins when both are on. A device backend still falls back
 /// per operation and per layout.
+/// Ascend (CANN / ACLNN) Q8 decode mat-vec when the `ascend` feature is built in. Every
+/// other operation and layout falls through to [`Cpu`], like the CUDA backend does.
+///
+/// **Untested on hardware**: the lab has no Ascend NPU, so this type exists to make the
+/// code path compile and to give issue #414 a place to land its numbers. Selecting it on a
+/// machine without CANN returns `None` from every device call and the CPU kernel runs, which
+/// is what the test below pins.
+#[cfg(all(feature = "ascend", unix))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ascend;
+
+#[cfg(all(feature = "ascend", unix))]
+impl Backend for Ascend {
+    fn name(&self) -> &'static str {
+        "ascend"
+    }
+
+    fn rows(&self, m: &Mat) -> usize {
+        m.rows()
+    }
+
+    fn gemv(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
+        match self.device_gemv(m, act) {
+            Some(out) => out,
+            None => m.gemv_cpu(act),
+        }
+    }
+
+    fn gemv_batch(&self, m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
+        Some(acts.iter().map(|a| self.gemv(m, a)).collect())
+    }
+
+    fn device_gemv(&self, m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
+        crate::ascend::try_gemv(m, act)
+    }
+
+    fn attention(
+        &self,
+        dims: AttnDims,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        pos: usize,
+    ) -> Vec<f32> {
+        Cpu.attention(dims, q, k_cache, v_cache, pos)
+    }
+
+    fn ssm_step(&self, step: &SsmStep<'_>, state: &mut [f32], y: &mut [f32]) {
+        Cpu.ssm_step(step, state, y)
+    }
+
+    fn alloc(&self, len: usize) -> Buf {
+        Cpu.alloc(len)
+    }
+
+    fn upload(&self, src: &[f32]) -> Buf {
+        Cpu.upload(src)
+    }
+
+    fn sync(&self) {}
+}
+
 pub fn active() -> &'static dyn Backend {
     if crate::config::get().vulkan {
         return &Vulkan;
@@ -337,6 +399,10 @@ pub fn active() -> &'static dyn Backend {
     #[cfg(all(feature = "cuda", unix))]
     if crate::config::get().cuda {
         return &Cuda;
+    }
+    #[cfg(all(feature = "ascend", unix))]
+    if crate::config::get().ascend {
+        return &Ascend;
     }
     &Cpu
 }
@@ -393,6 +459,25 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits());
             }
         }
+    }
+
+    #[cfg(all(feature = "ascend", unix))]
+    #[test]
+    fn ascend_falls_back_to_cpu_bit_exact_without_a_npu() {
+        let m = weights();
+        let x: Vec<f32> = (0..32).map(|i| (i as f32) * 0.03125).collect();
+        let act = crate::quant::quantize(&x);
+        let cpu = Cpu.gemv(&m, &act);
+        let got = Ascend.gemv(&m, &act);
+        assert_eq!(got.len(), cpu.len());
+        if crate::ascend::try_gemv(&m, &act).is_none() {
+            for (a, b) in got.iter().zip(cpu.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "fallback changed the numbers");
+            }
+        }
+        assert_eq!(Ascend.rows(&m), Cpu.rows(&m));
+        assert_eq!(Ascend.name(), "ascend");
+        Ascend.sync();
     }
 
     #[test]
