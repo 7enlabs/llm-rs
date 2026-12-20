@@ -39,6 +39,7 @@ struct Api {
     create: CublasCreate,
     destroy: CublasDestroy,
     gemv: CublasSgemv,
+    set_device: unsafe extern "C" fn(i32) -> i32,
     handle: Handle,
 }
 unsafe impl Send for Api {}
@@ -91,10 +92,16 @@ unsafe fn init() -> Result<Device, String> {
         create: symbol(blas, b"cublasCreate_v2\0")?,
         destroy: symbol(blas, b"cublasDestroy_v2\0")?,
         gemv: symbol(blas, b"cublasSgemv_v2\0")?,
+        set_device: symbol(runtime, b"cudaSetDevice\0")?,
         handle: std::ptr::null_mut(),
     };
-    if (api.create)(&mut api.handle) != 0 {
-        return Err("cublasCreate_v2 failed".into());
+    let dev_rc = (api.set_device)(0);
+    if dev_rc != 0 {
+        return Err(format!("cudaSetDevice failed rc={dev_rc}"));
+    }
+    let rc = (api.create)(&mut api.handle);
+    if rc != 0 {
+        return Err(format!("cublasCreate_v2 failed rc={rc}"));
     }
     Ok(Device {
         api,
