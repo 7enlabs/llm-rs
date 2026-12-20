@@ -36,7 +36,9 @@ curl -s -X POST http://127.0.0.1:18088/v1/completions \
 Loopback only, one request at a time: the engine owns one KV cache and one
 thread pool, and the doc comment on `handle` says what that costs. `/health`
 answers the embedding width (`n_embd`), not the model name; `/v1/completions` answers the text and what the request
-cost in tokens and seconds.
+cost in tokens and seconds. `/ready` (also `/readyz`) answers 200 while the
+process takes work and 503 once SIGTERM starts the drain; `/health` stays 200
+throughout, and new generation requests get 503 during the drain.
 
 ## Configuration
 

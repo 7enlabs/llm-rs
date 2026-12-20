@@ -141,6 +141,7 @@ def cancel_leak():
 def api_checks():
     out = {}
     out["health"] = get("/health")[0]
+    out["ready"] = get("/ready")[0]
     out["models"] = get("/v1/models")[0]
     code, _ = post(
         "/v1/chat/completions",
