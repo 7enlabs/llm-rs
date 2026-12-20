@@ -200,7 +200,11 @@ pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
     }
     let mut guard = DEVICE.lock().ok()?;
     if guard.is_none() {
-        *guard = Some(unsafe { init() });
+        let res = unsafe { init() };
+        if let Err(e) = &res {
+            eprintln!("llm-rs cuda: init failed ({e})");
+        }
+        *guard = Some(res);
     }
     let device = guard.as_mut()?.as_mut().ok()?;
     match unsafe { device.run(m, act) } {
