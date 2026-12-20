@@ -65,6 +65,8 @@ pub struct Config {
     pub q6k_v2: bool,
     /// `LLM_RS_VULKAN=1`: decode mat-vec on a Vulkan device when one is available.
     pub vulkan: bool,
+    /// `LLM_RS_CUDA=1`: decode mat-vec on a CUDA device when built with the `cuda` feature.
+    pub cuda: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
     /// `LLM_RS_KV=k8v4` asks for the packed cache: INT8 keys, Q4_0 values. Off by default, because
@@ -166,6 +168,7 @@ fn read() -> Config {
         q4k_v2: std::env::var("LLM_RS_Q4K_V1").is_err(),
         q6k_v2: std::env::var("LLM_RS_Q6K_V1").is_err(),
         vulkan: std::env::var("LLM_RS_VULKAN").ok().as_deref() == Some("1"),
+        cuda: std::env::var("LLM_RS_CUDA").ok().as_deref() == Some("1"),
         phase: std::env::var("LLM_RS_PHASE").is_ok(),
         port: std::env::var("LLM_RS_PORT")
             .ok()
