@@ -267,16 +267,78 @@ impl Backend for Vulkan {
     fn sync(&self) {}
 }
 
+/// CUDA Q8 decode mat-vec when the `cuda` feature is built in; every other operation and
+/// layout falls through to [`Cpu`]. The feature is off by default, so a normal build never
+/// loads CUDA libraries.
+#[cfg(all(feature = "cuda", unix))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cuda;
+
+#[cfg(all(feature = "cuda", unix))]
+impl Backend for Cuda {
+    fn name(&self) -> &'static str {
+        "cuda"
+    }
+
+    fn rows(&self, m: &Mat) -> usize {
+        m.rows()
+    }
+
+    fn gemv(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
+        match self.device_gemv(m, act) {
+            Some(out) => out,
+            None => m.gemv_cpu(act),
+        }
+    }
+
+    fn gemv_batch(&self, m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
+        Some(acts.iter().map(|a| self.gemv(m, a)).collect())
+    }
+
+    fn device_gemv(&self, m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
+        crate::cuda::try_gemv(m, act)
+    }
+
+    fn attention(
+        &self,
+        dims: AttnDims,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        pos: usize,
+    ) -> Vec<f32> {
+        Cpu.attention(dims, q, k_cache, v_cache, pos)
+    }
+
+    fn ssm_step(&self, step: &SsmStep<'_>, state: &mut [f32], y: &mut [f32]) {
+        Cpu.ssm_step(step, state, y)
+    }
+
+    fn alloc(&self, len: usize) -> Buf {
+        Cpu.alloc(len)
+    }
+
+    fn upload(&self, src: &[f32]) -> Buf {
+        Cpu.upload(src)
+    }
+
+    fn sync(&self) {}
+}
+
 /// The backend this build runs on.
 ///
-/// The only place that reads `LLM_RS_VULKAN`: with the switch off (the default) this is
-/// [`Cpu`], with it on it is [`Vulkan`], which still falls back per layout.
+/// The only place that reads `LLM_RS_VULKAN` and `LLM_RS_CUDA`: with the switches off (the
+/// default) this is [`Cpu`]. Vulkan wins when both are on. A device backend still falls back
+/// per operation and per layout.
 pub fn active() -> &'static dyn Backend {
     if crate::config::get().vulkan {
-        &Vulkan
-    } else {
-        &Cpu
+        return &Vulkan;
     }
+    #[cfg(all(feature = "cuda", unix))]
+    if crate::config::get().cuda {
+        return &Cuda;
+    }
+    &Cpu
 }
 
 #[cfg(test)]
