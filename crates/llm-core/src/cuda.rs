@@ -31,6 +31,31 @@ type CublasSgemv = unsafe extern "C" fn(
 unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlinfo(handle: *mut c_void, request: i32, info: *mut c_void) -> i32;
+}
+
+/// Path of the shared object behind a dlopen handle, for diagnostics only.
+unsafe fn loaded_path(handle: *mut c_void) -> String {
+    // RTLD_DI_LINKMAP is 2 on glibc; l_name is the first field of struct link_map.
+    #[repr(C)]
+    struct LinkMap {
+        l_addr: usize,
+        l_name: *const c_char,
+        l_ld: usize,
+        l_next: *mut LinkMap,
+        l_prev: *mut LinkMap,
+    }
+    let mut map: *mut LinkMap = std::ptr::null_mut();
+    if dlinfo(handle, 2, &mut map as *mut _ as *mut c_void) != 0 || map.is_null() {
+        return "unknown".into();
+    }
+    let name = (*map).l_name;
+    if name.is_null() {
+        return "unknown".into();
+    }
+    std::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned()
 }
 
 struct Api {
@@ -83,6 +108,11 @@ unsafe fn symbol<T: Copy>(h: *mut c_void, name: &'static [u8]) -> Result<T, Stri
 
 unsafe fn init() -> Result<Device, String> {
     let runtime = dlopen(c"libcudart.so".as_ptr(), 2);
+    let _runtime_path = if runtime.is_null() {
+        String::new()
+    } else {
+        loaded_path(runtime)
+    };
     if runtime.is_null() {
         return Err("libcudart.so not found".into());
     }
@@ -90,6 +120,7 @@ unsafe fn init() -> Result<Device, String> {
     if blas.is_null() {
         return Err("libcublas.so not found".into());
     }
+    let _blas_path = loaded_path(blas);
     let mut api = Api {
         _runtime: runtime,
         _blas: blas,
@@ -114,7 +145,7 @@ unsafe fn init() -> Result<Device, String> {
     if dev_rc != 0 {
         let msg = std::ffi::CStr::from_ptr((api.error_string)(dev_rc)).to_string_lossy();
         return Err(format!(
-            "cudaSetDevice failed rc={dev_rc} ({msg}); runtime {runtime_ver} rc={rv_rc}, driver {driver_ver} rc={dv_rc}, devices {ndev} rc={dc_rc}"
+            "cudaSetDevice failed rc={dev_rc} ({msg}); runtime {runtime_ver} rc={rv_rc}, driver {driver_ver} rc={dv_rc}, devices {ndev} rc={dc_rc}; cudart {_runtime_path} ({_blas_path})"
         ));
     }
     let rc = (api.create)(&mut api.handle);
@@ -268,10 +299,7 @@ mod tests {
             .map(|i| ((i * 13 % 31) as f32 - 15.0) / 8.0)
             .collect();
         let act = crate::quant::quantize(&x);
-        let Some(gpu) = try_gemv(&mat, &act) else {
-            eprintln!("CUDA unavailable; Q8 backend check skipped");
-            return;
-        };
+        let gpu = try_gemv(&mat, &act).expect("cuda feature is on but the Q8 GEMV did not run");
         let cpu = mat.gemv_cpu(&act);
         for (g, c) in gpu.iter().zip(cpu.iter()) {
             assert!((g - c).abs() <= 2e-5 * (1.0 + c.abs()), "CUDA {g} CPU {c}");
