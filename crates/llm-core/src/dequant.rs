@@ -386,14 +386,14 @@ mod size_contract {
 
     #[test]
     fn a_block_is_never_smaller_than_the_largest_offset_its_decoder_writes() {
-        use crate::dequant::*;
         // The decoder indexes `b[16..144]` for Q4_K and `b[208..210]` for the scales and d of Q6_K.
         // A constant below the highest offset would panic on the last block of a tensor, which is
-        // the least likely block to be covered by a hand-written fixture.
-        assert!(Q4_K_SIZE >= 144, "Q4_K decoder reads up to 144");
-        assert!(Q6_K_SIZE >= 210, "Q6_K decoder reads up to 210");
-        assert!(crate::formats::Q5_K_SIZE >= 176);
-        assert_eq!(QK_K, crate::q5k::QK_K);
-        assert_eq!(QK_K, 256);
+        // the least likely block to be covered by a hand-written fixture. `const {}` makes the
+        // comparison a compile-time check, so it costs nothing at run time and cannot drift.
+        const _: () = assert!(crate::dequant::Q4_K_SIZE >= 144, "Q4_K reads up to 144");
+        const _: () = assert!(crate::dequant::Q6_K_SIZE >= 210, "Q6_K reads up to 210");
+        const _: () = assert!(crate::formats::Q5_K_SIZE >= 176);
+        const _: () = assert!(crate::dequant::QK_K == crate::q5k::QK_K);
+        const _: () = assert!(crate::dequant::QK_K == 256);
     }
 }
