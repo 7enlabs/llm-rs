@@ -34,6 +34,16 @@ fn malformed_invocations_are_usage_errors_not_panics() {
 }
 
 #[test]
+fn empty_segment_in_id_list_is_refused() {
+    let out = bin()
+        .args(["missing.gguf", "1,,2", "out.f32"])
+        .output()
+        .expect("run empty segment");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("empty token id"));
+}
+
+#[test]
 fn empty_ids_are_refused_before_loading_a_model() {
     let out = bin()
         .args(["missing.gguf", ",,,", "out.f32"])
