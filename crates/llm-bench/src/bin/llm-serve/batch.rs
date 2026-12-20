@@ -330,6 +330,7 @@ impl Batcher {
         };
         e.metrics.prefill_seconds += prefill_s;
         e.metrics.prompt_tokens += c.prompt_tokens as u64;
+        e.metrics.cached_prompt_tokens += c.cached_tokens as u64;
         e.metrics.completion_tokens += n as u64;
         e.metrics.decode_seconds += gen_s;
         match (c.reply, c.fmt) {

@@ -243,11 +243,12 @@ impl Scheduler {
             let start = match req.cached.take() {
                 Some(c)
                     if !c.tokens.is_empty()
+                        && c.kv.len == c.tokens.len()
                         && c.tokens.len() < req.prompt.len()
                         && req.prompt[..c.tokens.len()] == c.tokens[..] =>
                 {
-                    match self.pool.import(&mut table, &c.kv, c.kv.len) {
-                        Ok(()) => c.kv.len,
+                    match self.pool.import(&mut table, &c.kv, c.tokens.len()) {
+                        Ok(()) => c.tokens.len(),
                         Err(_) => {
                             table.clear(&mut self.pool);
                             0
@@ -256,9 +257,6 @@ impl Scheduler {
                 }
                 _ => 0,
             };
-            if start > 0 {
-                self.cached_hits.push((req.id, start));
-            }
             let prefill_t0 = std::time::Instant::now();
             for (pos, &tok) in req.prompt.iter().enumerate().skip(start) {
                 match model.forward_blocks(tok, pos, &mut self.pool, &mut table) {
@@ -273,6 +271,9 @@ impl Scheduler {
                 table.clear(&mut self.pool);
                 self.waiting.push_front((req, prefix));
                 break;
+            }
+            if start > 0 {
+                self.cached_hits.push((req.id, start));
             }
             self.snapshot(req.id, &req.prompt, &table);
             self.admit_times

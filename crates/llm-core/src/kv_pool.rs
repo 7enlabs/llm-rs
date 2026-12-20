@@ -82,7 +82,7 @@ impl KvPool {
         cache: &KvCache,
         len: usize,
     ) -> Result<(), String> {
-        if len > cache.len {
+        if len > cache.len || len > cache.ctx {
             return Err(format!(
                 "import {len} positions from a cache holding {}",
                 cache.len
@@ -92,6 +92,25 @@ impl KvPool {
             return Err(format!(
                 "cache widths {}x{} do not match pool {}x{}",
                 cache.kv_dim, cache.v_dim, self.kv_dim, self.v_dim
+            ));
+        }
+        let k_layer_stride = cache
+            .ctx
+            .checked_mul(cache.kv_dim)
+            .ok_or("cache K shape overflow")?;
+        let v_layer_stride = cache
+            .ctx
+            .checked_mul(cache.v_dim)
+            .ok_or("cache V shape overflow")?;
+        if k_layer_stride == 0
+            || cache.k.len() / k_layer_stride != self.layers
+            || cache.v.len() / v_layer_stride != self.layers
+            || !cache.k.len().is_multiple_of(k_layer_stride)
+            || !cache.v.len().is_multiple_of(v_layer_stride)
+        {
+            return Err(format!(
+                "cache layer count does not match pool {}",
+                self.layers
             ));
         }
         for pos in 0..len {
@@ -475,6 +494,16 @@ mod tests {
         (0..8)
             .map(|i| ((seed * 31 + i * 17) % 29) as f32 / 7.0 - 2.0)
             .collect()
+    }
+
+    #[test]
+    fn import_rejects_cache_with_different_layer_count() {
+        let mut pool = KvPool::new(2, 4, 4, BLOCK_TOKENS, 4);
+        let mut table = BlockTable::new();
+        let mut cache = KvCache::new(1, 32, 4);
+        cache.len = 8;
+        assert!(pool.import(&mut table, &cache, 8).is_err());
+        assert_eq!(pool.blocks_in_use(), 0);
     }
 
     #[test]

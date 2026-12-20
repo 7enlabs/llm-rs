@@ -120,7 +120,8 @@ pub fn peek_tokens(path: &Path) -> io::Result<Vec<u32>> {
 ///
 /// The scheduler keeps prompt KV in blocks, so materialising a whole `KvCache` just to save it
 /// would cost `layers * ctx * dim` f16 twice. Here the caller fills one layer's buffers at a
-/// time, and the file is the same format `save` writes.
+/// time, and the file is the same format `save` writes. The file records the live window only,
+/// so the same shape rule applies: `ctx` is the model context the rows belong to.
 pub fn save_rows(
     path: &Path,
     tokens: &[u32],
