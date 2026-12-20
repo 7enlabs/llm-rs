@@ -57,7 +57,16 @@ class Replay(unittest.TestCase):
     def test_refuses_a_different_file(self):
         other = self.dir / "other.gguf"
         other.write_bytes(b"y")
-        args = type("A", (), {"inp": str(self.csv), "model": str(other), "tolerance": 15.0, "binary": "x"})
+        args = type(
+            "A",
+            (),
+            {
+                "inp": str(self.csv),
+                "model": str(other),
+                "tolerance": 15.0,
+                "binary": "x",
+            },
+        )
         with self.assertRaises(SystemExit) as e:
             bench_record.cmd_replay(args)
         self.assertIn("not in", str(e.exception))

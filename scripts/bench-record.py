@@ -64,9 +64,27 @@ def quant_of(model):
     worse than "unknown", and the file sha already pins the bytes."""
     low = model.lower()
     for q in (
-        "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s",
-        "q4_k", "q4_1", "q4_0", "iq4_xs", "iq4_nl", "iq3_s", "iq3_xxs", "iq2_s",
-        "iq2_xs", "q3_k", "f16", "bf16", "f32",
+        "q8_0",
+        "q6_k",
+        "q5_k_m",
+        "q5_k_s",
+        "q5_1",
+        "q5_0",
+        "q4_k_m",
+        "q4_k_s",
+        "q4_k",
+        "q4_1",
+        "q4_0",
+        "iq4_xs",
+        "iq4_nl",
+        "iq3_s",
+        "iq3_xxs",
+        "iq2_s",
+        "iq2_xs",
+        "q3_k",
+        "f16",
+        "bf16",
+        "f32",
     ):
         if q in low:
             return q
@@ -165,7 +183,11 @@ def cmd_replay(a):
         raise SystemExit(
             f"model sha {msha[:12]} not in {a.inp}; refusing to compare different files"
         )
-    last_group = [r for r in same if r["utc"] == same[-1]["utc"] and r["commit"] == same[-1]["commit"]]
+    last_group = [
+        r
+        for r in same
+        if r["utc"] == same[-1]["utc"] and r["commit"] == same[-1]["commit"]
+    ]
     base = last_group or same
     tokens = int(base[0]["tokens"])
     threads = None if base[0]["threads"] == "default" else base[0]["threads"]
@@ -179,7 +201,9 @@ def cmd_replay(a):
         f"recorded commit={base[0]['commit']} median={old_median:.3f} tok/s "
         f"({len(old)} runs, threads={base[0]['threads']}, tokens={tokens})"
     )
-    print(f"now      commit={git_commit()} median={new_median:.3f} tok/s delta={delta:+.1f}%")
+    print(
+        f"now      commit={git_commit()} median={new_median:.3f} tok/s delta={delta:+.1f}%"
+    )
     print(f"host {platform.machine()} {os.cpu_count()} cpus")
     if abs(delta) > a.tolerance:
         print(f"FAIL: delta {delta:+.1f}% outside +/-{a.tolerance:.0f}%")
@@ -189,7 +213,9 @@ def cmd_replay(a):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("record")
     r.add_argument("out")
