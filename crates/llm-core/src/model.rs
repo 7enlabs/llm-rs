@@ -520,11 +520,12 @@ impl Mat {
     }
 
     pub fn gemv(&self, act: &ActQ8) -> Vec<f32> {
-        if crate::config::get().vulkan {
-            if let Some(out) = crate::vulkan::try_gemv(self, act) {
-                return out;
-            }
-        }
+        crate::backend::active().gemv(self, act)
+    }
+
+    /// The CPU kernels for one mat-vec. Called by the CPU backend and by a device backend
+    /// when its layout has no shader, so there is exactly one dispatch decision.
+    pub(crate) fn gemv_cpu(&self, act: &ActQ8) -> Vec<f32> {
         match self {
             Mat::Q8(p) => gemv_fast(p, act),
             Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
