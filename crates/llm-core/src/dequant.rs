@@ -34,20 +34,31 @@ pub fn nbytes(type_id: u32, n: u64) -> Option<u64> {
 
 /// IEEE 754 binary16 to f32, exact for every half value.
 pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h >> 15 == 1 { -1.0f32 } else { 1.0 };
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let frac = (h & 0x3ff) as f32;
-    match exp {
-        0 => sign * frac * 2f32.powi(-24),
-        31 => {
-            if frac == 0.0 {
-                sign * f32::INFINITY
+    // Bit-for-bit construction, not `powi`. `2f32.powi(exp - 15)` is only approximately exact under
+    // Miri's float emulation: 2 * 113 came back as 226.00006 under `cargo miri test`, so a tolerance
+    // that holds on hardware failed there for a reason that has nothing to do with the layout being
+    // checked. Shifting the fields into an f32 is exact by definition, on every target and under any
+    // interpreter.
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = match exp {
+        // Subnormal half: the same value as a normal f32, so renormalise by hand.
+        0 => {
+            if frac == 0 {
+                sign
             } else {
-                f32::NAN
+                let shift = frac.leading_zeros() - 21;
+                let norm = frac << (shift + 1);
+                let e = 127 - 15 - shift;
+                sign | ((e & 0xff) << 23) | ((norm & 0x7ff) << 12)
             }
         }
-        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
-    }
+        // Infinity and NaN keep their payload class; a NaN must stay a NaN.
+        31 => sign | 0x7f80_0000 | (frac << 13),
+        _ => sign | ((exp + 112) << 23) | (frac << 13),
+    };
+    f32::from_bits(bits)
 }
 
 fn d_at(b: &[u8], off: usize) -> f32 {
@@ -350,5 +361,50 @@ mod iq4nl_tests {
             assert!((v[j] + 127.0).abs() < 1e-6, "lo {j}: {}", v[j]);
             assert!((v[j + 16] + 104.0).abs() < 1e-6, "hi {j}: {}", v[j + 16]);
         }
+    }
+}
+
+/// The size constants are also a contract about memory layout, and nothing checked it.
+///
+/// `dequant.rs` slices a block with `&blocks[i * Q4_K_SIZE..]` and then reads `b[16..144]`, so a
+/// constant that drifts from the field layout is an out-of-bounds panic at load time rather than a
+/// compile error. Three formats already carry their own copy of a size (`dequant::Q4_K_SIZE`,
+/// `quant_q4k::Q4_K_SIZE`, `q5k::BLOCK_BYTES`) and the disagreement is silent until a file is read.
+/// A `const` assertion puts the check in the compiler.
+#[cfg(test)]
+mod size_contract {
+    #[test]
+    fn every_block_constant_matches_the_bytes_the_decoder_reads() {
+        use crate::dequant::*;
+        // Q4_0: one f16 scale, 16 bytes of nibbles.
+        assert_eq!(Q4_0_SIZE, 2 + 16);
+        // Q8_0: one f16 scale, 32 int8 values.
+        assert_eq!(Q8_0_SIZE, 2 + 32);
+        // Q4_K: d, dmin, 12 bytes of packed 6-bit scales, 128 nibbles.
+        assert_eq!(Q4_K_SIZE, 2 + 2 + 12 + 128);
+        assert_eq!(Q4_K_SIZE, crate::quant_q4k::Q4_K_SIZE);
+        // Q6_K: ql[128], qh[64], scales[16], f16 d.
+        assert_eq!(Q6_K_SIZE, 128 + 64 + 16 + 2);
+        // Q5_K: d, dmin, 12 scale bytes, qh[32], qs[128].
+        assert_eq!(crate::formats::Q5_K_SIZE, 2 + 2 + 12 + 32 + 128);
+        assert_eq!(crate::formats::Q5_K_SIZE, crate::q5k::BLOCK_BYTES);
+        // Q8_K: f32 d, 256 int8 values, 16 block sums of i16.
+        assert_eq!(crate::formats::Q8_K_SIZE, 4 + 256 + 32);
+        // The two four-bit formats pack one scale per block of values.
+        assert_eq!(crate::mxfp4::BLOCK_SIZE, 1 + crate::mxfp4::QK / 2);
+        assert_eq!(crate::nvfp4::BLOCK_SIZE, 4 + crate::nvfp4::QK / 2);
+    }
+
+    #[test]
+    fn a_block_is_never_smaller_than_the_largest_offset_its_decoder_writes() {
+        // The decoder indexes `b[16..144]` for Q4_K and `b[208..210]` for the scales and d of Q6_K.
+        // A constant below the highest offset would panic on the last block of a tensor, which is
+        // the least likely block to be covered by a hand-written fixture. `const {}` makes the
+        // comparison a compile-time check, so it costs nothing at run time and cannot drift.
+        const _: () = assert!(crate::dequant::Q4_K_SIZE >= 144, "Q4_K reads up to 144");
+        const _: () = assert!(crate::dequant::Q6_K_SIZE >= 210, "Q6_K reads up to 210");
+        const _: () = assert!(crate::formats::Q5_K_SIZE >= 176);
+        const _: () = assert!(crate::dequant::QK_K == crate::q5k::QK_K);
+        const _: () = assert!(crate::dequant::QK_K == 256);
     }
 }
