@@ -88,6 +88,10 @@ pub mod video;
 #[cfg(unix)]
 pub mod vulkan;
 
+/// Optional CUDA/cuBLAS Q8 decode path, selected by the `cuda` feature.
+#[cfg(all(feature = "cuda", unix))]
+pub mod cuda;
+
 #[cfg(not(unix))]
 pub mod vulkan {
     pub fn try_gemv(_m: &crate::model::Mat, _act: &crate::quant::ActQ8) -> Option<Vec<f32>> {

@@ -363,6 +363,121 @@ pub fn dot_iq4_nl_q8_0(row: &[u8], act: &ActQ8) -> Option<f32> {
     Some((r0 + r2) + (r1 + r3))
 }
 
+/// Exact emulation of `ggml_vec_dot_iq3_s_q8_K` AVX2 accumulation.
+///
+/// Integer dot per block in the same lane layout as the AVX2 kernel, converted to f32
+/// per lane and folded into eight f32 accumulators with FMA, then reduced in
+/// `hsum_float_8` order. Returns `None` when the sizes do not line up.
+pub fn dot_iq3_s_q8_k(row: &[u8], q8: &[i8], qd: &[f32]) -> Option<f32> {
+    use crate::dequant::f16_to_f32;
+    use crate::iq3s::{IQ3S_GRID, IQ3_S_SIZE};
+    let nb = qd.len();
+    if row.len() != nb * IQ3_S_SIZE || q8.len() != nb * 256 {
+        return None;
+    }
+    let mut acc = [0f32; 8];
+    for i in 0..nb {
+        let b = &row[i * IQ3_S_SIZE..(i + 1) * IQ3_S_SIZE];
+        let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * qd[i];
+        let qs = &b[2..66];
+        let qh = &b[66..74];
+        let signs = &b[74..106];
+        let scales = &b[106..110];
+        let q8b = &q8[i * 256..(i + 1) * 256];
+        let mut sumi1 = [0i32; 8];
+        let mut sumi2 = [0i32; 8];
+        for ib32 in (0..8usize).step_by(2) {
+            for half in 0..2usize {
+                let qsp = &qs[ib32 * 8 + half * 8..ib32 * 8 + half * 8 + 8];
+                let qhv = qh[ib32 + half] as u32;
+                let mut q2 = [0u8; 32];
+                for j in 0..8 {
+                    let idx = (qsp[j] as usize) | ((((qhv >> j) & 1) as usize) << 8);
+                    q2[4 * j..4 * j + 4].copy_from_slice(&IQ3S_GRID[idx].to_le_bytes());
+                }
+                let sb = &signs[ib32 * 4 + half * 4..ib32 * 4 + half * 4 + 4];
+                let s32 = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+                let q8p = &q8b[ib32 * 32 + half * 32..ib32 * 32 + half * 32 + 32];
+                let mut dot = [0i16; 16];
+                for k in 0..16 {
+                    let a0 = q2[2 * k] as i32;
+                    let a1 = q2[2 * k + 1] as i32;
+                    let b0 = q8p[2 * k] as i32;
+                    let b1 = q8p[2 * k + 1] as i32;
+                    let s0 = if (s32 >> (2 * k)) & 1 == 1 { -b0 } else { b0 };
+                    let s1 = if (s32 >> (2 * k + 1)) & 1 == 1 {
+                        -b1
+                    } else {
+                        b1
+                    };
+                    let v = a0 * s0 + a1 * s1;
+                    dot[k] = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                }
+                let ls = if half == 0 {
+                    (scales[ib32 / 2] & 0x0f) as i32
+                } else {
+                    (scales[ib32 / 2] >> 4) as i32
+                };
+                let mult = 2 * ls + 1;
+                for j in 0..8 {
+                    let p = dot[2 * j] as i32 * mult + dot[2 * j + 1] as i32 * mult;
+                    if half == 0 {
+                        sumi1[j] += p;
+                    } else {
+                        sumi2[j] += p;
+                    }
+                }
+            }
+        }
+        for j in 0..8 {
+            let v = (sumi1[j] + sumi2[j]) as f32;
+            acc[j] = d.mul_add(v, acc[j]);
+        }
+    }
+    let s = [
+        (acc[0] + acc[4]) + (acc[2] + acc[6]),
+        (acc[1] + acc[5]) + (acc[3] + acc[7]),
+    ];
+    Some(s[0] + s[1])
+}
+
+/// Exact emulation of `ggml_vec_dot_q8_0_q8_0` AVX2 accumulation.
+pub fn dot_q8_0_q8_0(row: &[u8], act: &ActQ8) -> Option<f32> {
+    use crate::dequant::f16_to_f32;
+    let nb = act.d.len();
+    if row.len() != nb * 34 || act.q.len() != nb * 32 {
+        return None;
+    }
+    let mut acc = [0f32; 8];
+    for b in 0..nb {
+        let blk = &row[b * 34..(b + 1) * 34];
+        let sf = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * act.d[b];
+        let wq = &blk[2..34];
+        let aq = &act.q[b * 32..(b + 1) * 32];
+        let mut dot = [0i16; 16];
+        for k in 0..16 {
+            let mut v = 0i32;
+            for j in 0..2 {
+                let x = wq[2 * k + j] as i8 as i32;
+                let y = aq[2 * k + j] as i32;
+                let ax = if x < 0 { -x } else { x };
+                let sy = if x < 0 { -y } else { y };
+                v += ax * sy;
+            }
+            dot[k] = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        for j in 0..8 {
+            let q = dot[2 * j] as i32 + dot[2 * j + 1] as i32;
+            acc[j] = sf.mul_add(q as f32, acc[j]);
+        }
+    }
+    let s = [
+        (acc[0] + acc[4]) + (acc[2] + acc[6]),
+        (acc[1] + acc[5]) + (acc[3] + acc[7]),
+    ];
+    Some(s[0] + s[1])
+}
+
 /// Dequantize back to f32, used by tests and by fallback paths.
 pub fn dequantize(a: &ActQ8) -> Vec<f32> {
     let mut out = vec![0f32; a.q.len()];

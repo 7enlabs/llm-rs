@@ -8,10 +8,16 @@ Start the server on that port first: LLM_RS_PORT=<port> target/release/llm-serve
 Prints single-client tok/s, 8-client aggregate tok/s and ratio, p95 latency, and whether a
 cancelled stream leaks KV blocks (llm_serve_kv_blocks_in_use back to its idle value).
 Exit 1 when the 3x ratio, the p95 measurement, or the leak check fails.
+
+--save writes the measured ratio and p95 to JSON. --replay compares this run against
+such a file: a ratio or p95 that moves more than --tolerance percent, or a record from
+another host or another shape, is a failure. Replaying on a busy machine is how a
+"performance fix" that only moved the noise gets caught.
 """
 
 import argparse
 import json
+import os
 import socket
 import statistics
 import sys
@@ -27,6 +33,17 @@ parser.add_argument("port", type=int)
 parser.add_argument("max_tokens", type=int, nargs="?", default=64)
 parser.add_argument(
     "--rounds", type=int, default=1, help="repeat single/batch measurements"
+)
+parser.add_argument("--save", help="write the measured ratio and p95 to this JSON file")
+parser.add_argument(
+    "--replay",
+    help="compare this run against a JSON file written by --save; needs the same host",
+)
+parser.add_argument(
+    "--tolerance",
+    type=float,
+    default=20.0,
+    help="percent a replayed ratio or p95 may move before the gate fails",
 )
 args = parser.parse_args()
 if args.rounds < 1 or args.max_tokens < 1:
@@ -155,50 +172,104 @@ def api_checks():
     return out
 
 
-fails = 0
+def record_json(ratios, p95_s, max_s, peak, after):
+    return {
+        "host": os.uname().nodename,
+        "cpus": os.cpu_count(),
+        "max_tokens": MAX_TOKENS,
+        "clients": N,
+        "rounds": args.rounds,
+        "ratio_median": statistics.median(ratios),
+        "ratio_range": [min(ratios), max(ratios)],
+        "p95_s": p95_s,
+        "max_s": max_s,
+        "kv_peak": peak,
+        "kv_after": after,
+    }
 
 
-def check(name, ok, detail):
+def replay_check(path, ratios, p95_s):
+    try:
+        with open(path) as f:
+            old = json.load(f)
+    except (OSError, ValueError) as e:
+        return False, f"cannot read {path}: {e}"
+    if old.get("host") != os.uname().nodename or old.get("cpus") != os.cpu_count():
+        return (
+            False,
+            f"recorded on {old.get('host')}/{old.get('cpus')} cpus, not this host",
+        )
+    if int(old.get("max_tokens", -1)) != MAX_TOKENS or int(old.get("clients", -1)) != N:
+        return False, "recorded with a different max_tokens or client count"
+    now = statistics.median(ratios)
+    deltas = {
+        "ratio": (now - old["ratio_median"]) / old["ratio_median"] * 100,
+        "p95": (p95_s - old["p95_s"]) / old["p95_s"] * 100,
+    }
+    worst = max(deltas.values(), key=abs)
+    detail = f"ratio {now:.3f} vs {old['ratio_median']:.3f} ({deltas['ratio']:+.1f}%), p95 {p95_s:.2f} vs {old['p95_s']:.2f} s ({deltas['p95']:+.1f}%)"
+    return abs(worst) <= args.tolerance, detail
+
+
+def main():
     global fails
-    print(f"{'PASS' if ok else 'FAIL'}  {name:34s} {detail}")
-    if not ok:
-        fails += 1
+    fails = 0
 
+    def check(name, ok, detail):
+        global fails
+        print(f"{'PASS' if ok else 'FAIL'}  {name:34s} {detail}")
+        if not ok:
+            fails += 1
 
-ratios = []
-all_errs = []
-latencies = []
-for run in range(args.rounds):
-    _, avg1, wall1 = single()
-    agg, wall8, lat, errs = batch()
-    ratio = agg / avg1 if avg1 > 0 else 0
-    ratios.append(ratio)
-    all_errs.extend(errs)
-    latencies.extend(lat)
+    ratios = []
+    all_errs = []
+    latencies = []
+    for run in range(args.rounds):
+        _, avg1, wall1 = single()
+        agg, wall8, lat, errs = batch()
+        ratio = agg / avg1 if avg1 > 0 else 0
+        ratios.append(ratio)
+        all_errs.extend(errs)
+        latencies.extend(lat)
+        print(
+            f"round_{run + 1} single_tok_s {avg1:.2f} agg_tok_s {agg:.2f} "
+            f"ratio {ratio:.3f} wall_s {wall8:.2f} single_wall_s {wall1:.2f}"
+        )
+    median_ratio = statistics.median(ratios)
     print(
-        f"round_{run + 1} single_tok_s {avg1:.2f} agg_tok_s {agg:.2f} "
-        f"ratio {ratio:.3f} wall_s {wall8:.2f} single_wall_s {wall1:.2f}"
+        f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}"
     )
-median_ratio = statistics.median(ratios)
-print(
-    f"ratio_median {median_ratio:.3f} ratio_range {min(ratios):.3f}..{max(ratios):.3f}"
-)
-check("8 concurrent clients", not all_errs, f"runs={args.rounds} errs={all_errs}")
-check("scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x")
-latencies.sort()
-p = p95(latencies)
-check("p95 latency measured", p > 0, f"p95 {p:.2f} s, max {latencies[-1]:.2f} s")
-peak, after = cancel_leak()
-check("cancel returns KV blocks", after == 0, f"peak {peak}, after {after}")
-api = api_checks()
-check(
-    "API checks",
-    api["health"] == 200
-    and api["models"] == 200
-    and api["chat"] == 200
-    and api["bad_max_tokens"] == 400
-    and api["unknown_route"] == 404,
-    json.dumps(api),
-)
-print("FAILS", fails)
-sys.exit(1 if fails else 0)
+    check("8 concurrent clients", not all_errs, f"runs={args.rounds} errs={all_errs}")
+    check(
+        "scaling ratio median >= 3x", median_ratio >= 3.0, f"median {median_ratio:.2f}x"
+    )
+    latencies.sort()
+    p = p95(latencies)
+    check("p95 latency measured", p > 0, f"p95 {p:.2f} s, max {latencies[-1]:.2f} s")
+    peak, after = cancel_leak()
+    check("cancel returns KV blocks", after == 0, f"peak {peak}, after {after}")
+    api = api_checks()
+    check(
+        "API checks",
+        api["health"] == 200
+        and api["models"] == 200
+        and api["chat"] == 200
+        and api["bad_max_tokens"] == 400
+        and api["unknown_route"] == 404,
+        json.dumps(api),
+    )
+    if args.replay:
+        ok, detail = replay_check(args.replay, ratios, p)
+        check(f"replay within +/-{args.tolerance:.0f}%", ok, detail)
+    elif args.save:
+        with open(args.save, "w") as f:
+            json.dump(record_json(ratios, p, latencies[-1], peak, after), f, indent=2)
+            f.write("\n")
+        print(f"saved {args.save}")
+
+    print("FAILS", fails)
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

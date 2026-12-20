@@ -1,0 +1,68 @@
+"""Checks for the replay half of serve-gate.py. No server needed."""
+
+import importlib.util
+import json
+import os
+import pathlib
+import statistics
+import sys
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.argv = ["serve-gate.py", "1"]  # the module parses argv at import time
+spec = importlib.util.spec_from_file_location("serve_gate", HERE / "serve-gate.py")
+serve_gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(serve_gate)
+
+
+def record(**over):
+    base = {
+        "host": os.uname().nodename,
+        "cpus": os.cpu_count(),
+        "max_tokens": serve_gate.MAX_TOKENS,
+        "clients": serve_gate.N,
+        "ratio_median": 3.0,
+        "p95_s": 4.0,
+    }
+    base.update(over)
+    return base
+
+
+class Replay(unittest.TestCase):
+    def write(self, data):
+        p = pathlib.Path("gate-record.json")
+        p.write_text(json.dumps(data))
+        self.addCleanup(p.unlink)
+        return str(p)
+
+    def test_matching_record_passes(self):
+        ok, detail = serve_gate.replay_check(self.write(record()), [2.9, 3.0, 3.1], 4.0)
+        self.assertTrue(ok, detail)
+
+    def test_ratio_drop_fails(self):
+        ok, detail = serve_gate.replay_check(self.write(record()), [2.0], 2.0)
+        self.assertFalse(ok)
+        self.assertIn("ratio", detail)
+
+    def test_other_host_fails(self):
+        ok, detail = serve_gate.replay_check(
+            self.write(record(host="some-other-box")), [3.0], 3.0
+        )
+        self.assertFalse(ok)
+        self.assertIn("not this host", detail)
+
+    def test_other_shape_fails(self):
+        ok, detail = serve_gate.replay_check(
+            self.write(record(max_tokens=serve_gate.MAX_TOKENS + 1)), [3.0], 3.0
+        )
+        self.assertFalse(ok)
+        self.assertIn("different max_tokens", detail)
+
+    def test_missing_file_fails(self):
+        ok, detail = serve_gate.replay_check("/nonexistent/gate.json", [3.0], 3.0)
+        self.assertFalse(ok)
+        self.assertIn("cannot read", detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

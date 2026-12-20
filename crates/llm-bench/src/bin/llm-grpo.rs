@@ -3,7 +3,7 @@
 //!
 //! usage:
 //!   llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64]
-//!                  [--temperature 1.0] [--seed 7]
+//!                  [--temperature 1.0] [--seed 7] [--reward verifier|random]
 //!   llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10]
 //!                  [--clip-low 0.01] [--clip-high 0.01] [--kl-beta 0.001] [--temperature T]
 //!                  [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]
@@ -29,7 +29,7 @@ use llm_core::Gguf;
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]";
+const USAGE: &str = "llm-grpo cache --model M.gguf --prompts p.tsv --out cache.bin [--group 4] [--max-new 64] [--temperature 1.0] [--seed 7] [--reward verifier|random]\n       llm-grpo train --student S.gguf --cache cache.bin --save out.gguf [--lr 1e-3] [--steps 10] [--kl-beta 0.001] [--adv grpo|mean] [--filter-same-reward] [--value-head] [--v-weight 0.5] [--moments4] [--quant q4k]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-grpo: {msg}");
@@ -121,6 +121,7 @@ fn cache_group(
     max_new: usize,
     temperature: f32,
     seed: u64,
+    reward_kind: RewardKind,
 ) -> Group {
     let batch = llm_core::config::get().prefill_batch;
     let ctx = ids.len() + max_new + 8;
@@ -164,7 +165,25 @@ fn cache_group(
             logits = m.forward_pooled(next, pos, &mut kv, None);
         }
         let text = tk.decode(&sampled);
-        let reward = if text.contains(answer) { 1.0 } else { 0.0 };
+        let reward = match reward_kind {
+            RewardKind::Verifier => {
+                if text.contains(answer) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            // A control arm. If a model improves as much with this reward as with the
+            // verifier, the measured gain came from the optimizer or the base model, not
+            // from the training signal.
+            RewardKind::Random => {
+                let mut h = seed ^ (r as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                h ^= h >> 33;
+                h = h.wrapping_mul(0xff51afd7ed558ccd);
+                h ^= h >> 33;
+                (h & 1) as f32
+            }
+        };
         rollouts.push(Rollout {
             sampled,
             logprobs,
@@ -178,6 +197,29 @@ fn cache_group(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewardKind {
+    Verifier,
+    Random,
+}
+
+impl RewardKind {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "verifier" => Ok(Self::Verifier),
+            "random" => Ok(Self::Random),
+            other => Err(format!("unknown reward {other:?}; use verifier or random")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Verifier => "verifier",
+            Self::Random => "random",
+        }
+    }
+}
+
 fn run_cache(args: &[String]) {
     let model_path = need(args, "--model");
     let prompts_path = need(args, "--prompts");
@@ -186,6 +228,10 @@ fn run_cache(args: &[String]) {
     let max_new: usize = number(args, "--max-new", 64);
     let temperature: f32 = number(args, "--temperature", 1.0);
     let seed: u64 = number(args, "--seed", 7);
+    let reward_kind = match value(args, "--reward") {
+        None => RewardKind::Verifier,
+        Some(v) => RewardKind::parse(&v).unwrap_or_else(|e| die(&e)),
+    };
     if group < 2 {
         die("--group must be at least 2 (GRPO compares rollouts inside a group)");
     }
@@ -243,6 +289,7 @@ fn run_cache(args: &[String]) {
             max_new,
             temperature,
             seed,
+            reward_kind,
         ));
     }
     let bytes = grpo::encode(&groups, temperature);
@@ -259,7 +306,8 @@ fn run_cache(args: &[String]) {
         .count();
     let rollouts: usize = groups.iter().map(|g| g.rollouts.len()).sum();
     println!(
-        "cache: {} prompts, {} rollouts, {} tokens, {}/{} correct, {} bytes, {:.2} s -> {out}",
+        "cache[{}]: {} prompts, {} rollouts, {} tokens, {}/{} correct, {} bytes, {:.2} s -> {out}",
+        reward_kind.name(),
         groups.len(),
         rollouts,
         tokens,
@@ -594,6 +642,35 @@ fn run_train(args: &[String]) {
     match save_for_training_with(&model, &student, &save, quant) {
         Ok(n) => println!("saved: {save} ({n} bytes)"),
         Err(e) => die(&format!("save {save}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod reward_kind_tests {
+    use super::RewardKind;
+
+    #[test]
+    fn parses_both_arms_and_rejects_the_rest() {
+        assert_eq!(RewardKind::parse("verifier"), Ok(RewardKind::Verifier));
+        assert_eq!(RewardKind::parse("random"), Ok(RewardKind::Random));
+        assert!(RewardKind::parse("shrinking").is_err());
+    }
+
+    #[test]
+    fn the_random_arm_is_reproducible_from_the_seed() {
+        // Two caches built with the same seed must be the same control arm, otherwise the
+        // comparison against the verifier arm measures sampler noise instead.
+        let draw = |seed: u64, r: usize| {
+            let mut h = seed ^ (r as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51afd7ed558ccd);
+            h ^= h >> 33;
+            (h & 1) as f32
+        };
+        assert_eq!(draw(7, 0), draw(7, 0));
+        assert_ne!(draw(7, 0), draw(8, 0));
+        let half = (0..64).filter(|r| draw(7, *r) == 1.0).count();
+        assert!((20..=44).contains(&half), "32 of 64 expected, got {half}");
     }
 }
 

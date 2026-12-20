@@ -520,11 +520,12 @@ impl Mat {
     }
 
     pub fn gemv(&self, act: &ActQ8) -> Vec<f32> {
-        if crate::config::get().vulkan {
-            if let Some(out) = crate::vulkan::try_gemv(self, act) {
-                return out;
-            }
-        }
+        crate::backend::active().gemv(self, act)
+    }
+
+    /// The CPU kernels for one mat-vec. Called by the CPU backend and by a device backend
+    /// when its layout has no shader, so there is exactly one dispatch decision.
+    pub(crate) fn gemv_cpu(&self, act: &ActQ8) -> Vec<f32> {
         match self {
             Mat::Q8(p) => gemv_fast(p, act),
             Mat::Q8x4(p) => crate::packed4::gemv_x4(p, act),
@@ -670,12 +671,39 @@ impl Mat {
                 } else {
                     None
                 };
+                let q8s = if kind == "Q8_0" {
+                    Some(crate::quant::quantize_q8_0_ggml(x))
+                } else {
+                    None
+                };
+                let q8k = if kind == "IQ3_S" || kind == "IQ2_S" {
+                    Some(crate::quant::quantize_q8_k(x))
+                } else {
+                    None
+                };
                 let mut out = vec![0f32; *rows];
                 for r in 0..*rows {
                     let bytes = &raw[r * row_bytes..(r + 1) * row_bytes];
                     if let Some(aq) = &exact {
                         if let Some(v) = crate::quant::dot_iq4_nl_q8_0(bytes, aq) {
                             out[r] = v;
+                            continue;
+                        }
+                    }
+                    if let Some(aq) = &q8s {
+                        if let Some(v) = crate::quant::dot_q8_0_q8_0(bytes, aq) {
+                            out[r] = v;
+                            continue;
+                        }
+                    }
+                    if let Some((q8, qd)) = &q8k {
+                        if kind == "IQ3_S" {
+                            if let Some(v) = crate::quant::dot_iq3_s_q8_k(bytes, q8, qd) {
+                                out[r] = v;
+                                continue;
+                            }
+                        } else if kind == "IQ2_S" {
+                            out[r] = crate::iq2s::dot_iq2_s_q8_k(bytes, q8, qd);
                             continue;
                         }
                     }
@@ -689,6 +717,7 @@ impl Mat {
                 }
                 out
             }
+            Mat::Q8(p) => crate::packed::gemv_q8_ggml(p, &crate::quant::quantize_q8_0_ggml(x)),
             _ => self.gemv(&crate::quant::quantize_q8_0_ggml(x)),
         }
     }
@@ -1183,7 +1212,8 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
         return sign | 0x7c00;
     }
     let mut half = ((exp as u32) << 10) as u16 | (man >> 13) as u16;
-    if man & 0x1000 != 0 {
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (half & 1) == 1) {
         half += 1;
     }
     sign | half
@@ -3774,12 +3804,44 @@ impl Model {
             let group = &acts[i..end];
             let mut done = false;
             if group.len() >= 2 {
+                let wides: Vec<crate::q4k_v2::ActQ8K> =
+                    group.iter().map(crate::q4k_v2::requantize).collect();
                 if let Some(p) = pool {
-                    let wides: Vec<crate::q4k_v2::ActQ8K> =
-                        group.iter().map(crate::q4k_v2::requantize).collect();
                     if let Some(v) = p.gemm_batch(m, &wides) {
                         out.extend(v);
                         done = true;
+                    }
+                }
+                // Without a worker pool the batched call used to give up here and run one
+                // matvec per token, so two to four tokens walked the weights two to four times.
+                // The fused wide kernel needs no pool, and using it is what makes batch decode
+                // share a weight pass on a single thread.
+                if !done {
+                    match m {
+                        Mat::Q4KV2(pack) => {
+                            let len = wides.len();
+                            if (2..=4).contains(&len) || len == 8 || len == 16 {
+                                out.extend(crate::q4k_v2::gemm(pack, &wides));
+                                done = true;
+                            }
+                        }
+                        // The vocabulary projection is Q6_K and is a quarter of the weight
+                        // traffic for a small model. Without a pool it ran once per slot, so
+                        // eight slots streamed that matrix eight times per token.
+                        Mat::Q6KV2(pack) if (2..=4).contains(&wides.len()) => {
+                            let refs: Vec<&crate::q4k_v2::ActQ8K> = wides.iter().collect();
+                            let cols = crate::q6k_v2::gemv4(pack, &refs);
+                            let n = wides.len();
+                            let mut per = vec![Vec::with_capacity(pack.rows); n];
+                            for row in cols {
+                                for k in 0..n {
+                                    per[k].push(row[k]);
+                                }
+                            }
+                            out.extend(per);
+                            done = true;
+                        }
+                        _ => {}
                     }
                 }
             }
