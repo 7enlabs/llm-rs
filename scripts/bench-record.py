@@ -59,9 +59,78 @@ def git_commit():
         return "unknown"
 
 
+FILE_TYPE = {
+    0: "f32",
+    1: "f16",
+    2: "q4_0",
+    3: "q4_1",
+    7: "q8_0",
+    8: "q5_0",
+    9: "q5_1",
+    10: "q2_k",
+    11: "q3_k_s",
+    12: "q3_k_m",
+    13: "q3_k_l",
+    14: "q4_k_s",
+    15: "q4_k_m",
+    16: "q5_k_s",
+    17: "q5_k_m",
+    18: "q6_k",
+    19: "iq2_xxs",
+    20: "iq2_xs",
+    21: "q2_k_s",
+    22: "iq3_xs",
+    23: "iq3_xxs",
+    24: "iq1_s",
+    25: "iq4_nl",
+    26: "iq3_s",
+    27: "iq2_s",
+    28: "iq4_xs",
+    29: "iq1_m",
+    30: "bf16",
+}
+SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+def gguf_file_type(path):
+    """`general.file_type` from the GGUF header, or None when it is not there."""
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            return None
+        f.read(4)  # version
+        f.read(8)  # tensor count
+        n_kv = int.from_bytes(f.read(8), "little")
+        for _ in range(n_kv):
+            key = f.read(int.from_bytes(f.read(8), "little")).decode("utf-8", "replace")
+            kind = int.from_bytes(f.read(4), "little")
+            if kind == 8:  # string
+                f.read(int.from_bytes(f.read(8), "little"))
+            elif kind == 9:  # array
+                sub = int.from_bytes(f.read(4), "little")
+                for _ in range(int.from_bytes(f.read(8), "little")):
+                    if sub == 8:
+                        f.read(int.from_bytes(f.read(8), "little"))
+                    else:
+                        f.read(SCALAR.get(sub, 0))
+            else:
+                raw = f.read(SCALAR.get(kind, 0))
+                if key == "general.file_type":
+                    return FILE_TYPE.get(int.from_bytes(raw, "little"))
+    return None
+
+
 def quant_of(model):
-    """Quant from the file name. The GGUF header is not parsed: a wrong guess is
-    worse than "unknown", and the file sha already pins the bytes."""
+    """Quant from the GGUF header, then from the file name.
+
+    The header is authoritative: a file named `q4_k_m` can hold anything. The name
+    is the fallback for a file that is not readable as GGUF."""
+    if os.path.exists(model):
+        try:
+            by_header = gguf_file_type(model)
+        except (OSError, ValueError):
+            by_header = None
+        if by_header:
+            return by_header
     low = model.lower()
     for q in (
         "q8_0",
