@@ -27,6 +27,7 @@ step "fmt" cargo fmt --all -- --check
 step "clippy" cargo clippy --all-targets --all-features -- -D warnings
 step "build" cargo build --release
 step "test" cargo test --release
+step "script tests" python3 -m unittest discover -s scripts -p 'test_*.py'
 step "eval audio" bash scripts/eval_audio.sh
 step "eval media" bash scripts/eval_media.sh
 step "eval media model" bash scripts/eval_media_model.sh
