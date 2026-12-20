@@ -330,9 +330,109 @@ pub fn row4(p: &PackedQ6KV2, r: usize, acts: &[&ActQ8K]) -> [f32; 4] {
     acc
 }
 
+/// Four activations through one row on AVX2: same unpack as `row_avx2`, four accumulators.
+///
+/// # Safety
+/// The caller checked AVX2 and FMA; row `r` is inside the packed buffers and every activation
+/// covers `cols` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row4_avx2(p: &PackedQ6KV2, r: usize, acts: &[&ActQ8K], out: &mut [f32; 4]) {
+    use std::arch::x86_64::*;
+    let bpr = p.blocks_per_row();
+    let n = acts.len().min(4);
+    let m0f = _mm256_set1_epi8(0x0f);
+    let m03 = _mm256_set1_epi8(0x03);
+    let c32 = _mm256_set1_epi8(32);
+    let mut acc = [_mm256_setzero_ps(); 4];
+
+    for b in 0..bpr {
+        let bi = r * bpr + b;
+        let lp = p.ql.as_ptr().add(bi * 128);
+        let hp = p.qh.as_ptr().add(bi * 64);
+        let sp = p.si.as_ptr().add(bi * 16);
+        let mut iacc = [_mm256_setzero_si256(); 4];
+
+        for chunk in 0..2 {
+            let qa = _mm256_loadu_si256(lp.add(chunk * 64) as *const __m256i);
+            let qb = _mm256_loadu_si256(lp.add(chunk * 64 + 32) as *const __m256i);
+            let h = _mm256_loadu_si256(hp.add(chunk * 32) as *const __m256i);
+
+            let lo_a = _mm256_and_si256(qa, m0f);
+            let lo_b = _mm256_and_si256(qb, m0f);
+            let hi_a = _mm256_and_si256(_mm256_srli_epi16(qa, 4), m0f);
+            let hi_b = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m0f);
+
+            let g0 = _mm256_sub_epi8(
+                _mm256_or_si256(lo_a, _mm256_slli_epi16(_mm256_and_si256(h, m03), 4)),
+                c32,
+            );
+            let g1 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    lo_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), m03), 4),
+                ),
+                c32,
+            );
+            let g2 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_a,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), m03), 4),
+                ),
+                c32,
+            );
+            let g3 = _mm256_sub_epi8(
+                _mm256_or_si256(
+                    hi_b,
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m03), 4),
+                ),
+                c32,
+            );
+
+            let sb = chunk * 8;
+            for (gi, gv) in [g0, g1, g2, g3].into_iter().enumerate() {
+                let qv = _mm256_sign_epi8(gv, gv);
+                let s0 = _mm256_set1_epi16(*sp.add(sb + gi * 2) as i16);
+                let s1 = _mm256_set1_epi16(*sp.add(sb + gi * 2 + 1) as i16);
+                let sv = _mm256_blend_epi32(s0, s1, 0b1111_0000);
+                for k in 0..n {
+                    let ap = acts[k].q.as_ptr().add(b * 256 + chunk * 128 + gi * 32);
+                    let av = _mm256_loadu_si256(ap as *const __m256i);
+                    let av = _mm256_sign_epi8(av, gv);
+                    let sums = _mm256_maddubs_epi16(qv, av);
+                    let scaled = _mm256_madd_epi16(sums, sv);
+                    iacc[k] = _mm256_add_epi32(iacc[k], scaled);
+                }
+            }
+        }
+
+        for k in 0..n {
+            let factor = _mm256_set1_ps(p.d[bi] * acts[k].d[b]);
+            acc[k] = _mm256_fmadd_ps(factor, _mm256_cvtepi32_ps(iacc[k]), acc[k]);
+        }
+    }
+
+    for k in 0..n {
+        let lo = _mm256_castps256_ps128(acc[k]);
+        let hi = _mm256_extractf128_ps(acc[k], 1);
+        let q = _mm_add_ps(lo, hi);
+        let q = _mm_hadd_ps(q, q);
+        let q = _mm_hadd_ps(q, q);
+        out[k] = _mm_cvtss_f32(q);
+    }
+}
+
 /// Every row, four activations at a time.
 pub fn gemv4(p: &PackedQ6KV2, acts: &[&ActQ8K]) -> Vec<[f32; 4]> {
     let mut out = vec![[0f32; 4]; p.rows];
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        for (r, slot) in out.iter_mut().enumerate() {
+            // SAFETY: row r is inside the packed buffers, activations cover cols.
+            unsafe { row4_avx2(p, r, acts, slot) };
+        }
+        return out;
+    }
     for (r, slot) in out.iter_mut().enumerate() {
         *slot = row4(p, r, acts);
     }
