@@ -77,6 +77,11 @@ Machine for the rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
   runs; load average is not a measure of an idle box.
 - Until a run reports its spread, a difference under 15% between two builds is
   noise.
+- `scripts/bench-record.py record out.csv model.gguf` stores each run with the
+  commit, the model sha256, the quant and the thread count, and refuses to write
+  when the spread is over 20%. `replay` re-measures from that file and fails when
+  the median leaves +/-15% of the record, so a published number always has a
+  baseline it can be diffed against.
 - `scripts/production_gate.sh` prints PASS/FAIL for the production targets;
   what is still open is in issue #262.
 
