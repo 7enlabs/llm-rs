@@ -82,6 +82,10 @@ Machine for the rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
   when the spread is over 20%. `replay` re-measures from that file and fails when
   the median leaves +/-15% of the record, so a published number always has a
   baseline it can be diffed against.
+- `scripts/serve-gate.py <port> --model <gguf>` records the model sha256 and quant
+  with the ratio, and refuses to replay a record made on a different file. The 3x
+  line is `--min-ratio` because it is quant dependent: Q4_K_M reaches 3.5-4.0x on
+  this box, Q8_0 has no batched kernel and does not.
 - `scripts/scale-probe.py <port>` measures aggregate tok/s at 1, 2, 4 and 8
   concurrent clients against a running `llm-serve` and prints the ratio to one
   client, so a scaling claim shows its whole curve instead of its best point.
