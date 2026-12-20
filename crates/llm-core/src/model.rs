@@ -3775,12 +3775,25 @@ impl Model {
             let group = &acts[i..end];
             let mut done = false;
             if group.len() >= 2 {
+                let wides: Vec<crate::q4k_v2::ActQ8K> =
+                    group.iter().map(crate::q4k_v2::requantize).collect();
                 if let Some(p) = pool {
-                    let wides: Vec<crate::q4k_v2::ActQ8K> =
-                        group.iter().map(crate::q4k_v2::requantize).collect();
                     if let Some(v) = p.gemm_batch(m, &wides) {
                         out.extend(v);
                         done = true;
+                    }
+                }
+                // Without a worker pool the batched call used to give up here and run one
+                // matvec per token, so two to four tokens walked the weights two to four times.
+                // The fused wide kernel needs no pool, and using it is what makes batch decode
+                // share a weight pass on a single thread.
+                if !done {
+                    if let Mat::Q4KV2(pack) = m {
+                        let len = wides.len();
+                        if (2..=4).contains(&len) || len == 8 || len == 16 {
+                            out.extend(crate::q4k_v2::gemm(pack, &wides));
+                            done = true;
+                        }
                     }
                 }
             }
