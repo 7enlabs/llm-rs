@@ -64,12 +64,7 @@ fn main() {
         config.force_raw, config.kv_packed
     );
     let cfg = model.cfg.clone();
-    if ids.iter().any(|&id| id as usize >= cfg.vocab) {
-        let bad = ids
-            .iter()
-            .find(|&&id| id as usize >= cfg.vocab)
-            .copied()
-            .unwrap();
+    if let Some(&bad) = ids.iter().find(|&&id| id as usize >= cfg.vocab) {
         eprintln!(
             "llm-ids-logits: token id {bad} is outside the vocabulary ({})",
             cfg.vocab
