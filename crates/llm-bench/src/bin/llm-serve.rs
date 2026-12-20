@@ -66,7 +66,7 @@ fn main() {
         usage::print(
             "llm-serve",
             "llm-serve <model.gguf>",
-            "GET /health, POST /v1/completions, listens on 127.0.0.1:$LLM_RS_PORT",
+            "GET /health, /ready and /readyz; POST /v1/completions, listens on 127.0.0.1:$LLM_RS_PORT",
         );
         return;
     }
@@ -136,13 +136,31 @@ fn handle_job(e: &mut Engine, batch: &mut batch::Batcher, job: Job) {
             "/v1/completions" | "/v1/chat/completions"
         )
     {
+        if rejects_new_work(
+            SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed),
+            &job.method,
+            &job.route,
+        ) {
+            let message = r#"{"error":"server is draining"}"#;
+            match job.reply {
+                Reply::One(out) => {
+                    let _ = out.send((503, message.to_string()));
+                }
+                Reply::Stream(out) => {
+                    let _ = out.send(StreamItem::Error(503, message.to_string()));
+                }
+            }
+            return;
+        }
         batch.generation(e, job);
         return;
     }
     match job.reply {
         Reply::One(out) => {
             let (code, payload) = route(e, &job.method, &job.route, &job.body);
-            if code != 200 {
+            let is_readiness =
+                job.method == "GET" && matches!(job.route.as_str(), "/ready" | "/readyz");
+            if code != 200 && !is_readiness {
                 e.metrics.errors += 1;
             }
             let _ = out.send((code, payload));
@@ -490,6 +508,12 @@ fn health_json(n_embd: usize, simd: &str, workers: usize, ctx: usize) -> String 
     )
 }
 
+/// Shutdown rejection for generation requests: liveness and readiness checks remain serviceable,
+/// but new completions must not prolong the drain or displace in-flight work.
+fn rejects_new_work(draining: bool, method: &str, route_path: &str) -> bool {
+    draining && method == "POST" && matches!(route_path, "/v1/completions" | "/v1/chat/completions")
+}
+
 /// The `/ready` answer. Kept as a function of one bool so the draining branch is testable without
 /// building an engine: the signal handler sets `SHUTDOWN` and this reads it.
 fn ready_status(draining: bool) -> (u16, String) {
@@ -515,7 +539,7 @@ fn route(e: &mut Engine, method: &str, route_path: &str, _body: &str) -> (u16, S
         // Readiness is not liveness. `/health` says the engine loaded; `/ready` says it is still
         // taking work. A load balancer that rotates on `/health` alone keeps sending requests to a
         // process that has already seen SIGTERM and is draining, so this flips on the signal.
-        ("GET", "/ready") | ("GET", "/healthz") => ready_status(
+        ("GET", "/ready") | ("GET", "/readyz") => ready_status(
             SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed),
         ),
         ("GET", "/v1/models") => (
@@ -886,14 +910,26 @@ mod tests {
         assert!(!body.contains("\"model\""), "{body}");
     }
 
-    /// A draining process must stop taking traffic without dropping what it already accepted.
-    /// `/health` answers 200 either way, so a proxy that rotates on it keeps sending work.
+    /// A draining process refuses new generation work while preserving liveness.
     #[test]
     fn ready_reports_draining_after_the_shutdown_signal() {
         assert_eq!(
             ready_status(false),
             (200, r#"{"status":"ready"}"#.to_string())
         );
+        assert_eq!(
+            ready_status(true),
+            (503, r#"{"status":"draining"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn draining_routes_refuse_new_generation_but_preserve_probes() {
+        assert!(rejects_new_work(true, "POST", "/v1/completions"));
+        assert!(rejects_new_work(true, "POST", "/v1/chat/completions"));
+        assert!(!rejects_new_work(true, "GET", "/health"));
+        assert!(!rejects_new_work(true, "GET", "/ready"));
+        assert!(!rejects_new_work(false, "POST", "/v1/completions"));
         assert_eq!(
             ready_status(true),
             (503, r#"{"status":"draining"}"#.to_string())
