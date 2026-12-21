@@ -11,6 +11,7 @@ type CudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -
 type CudaVersion = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaErrorString = unsafe extern "C" fn(i32) -> *const c_char;
+type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
 type CublasCreate = unsafe extern "C" fn(*mut Handle) -> i32;
 type CublasDestroy = unsafe extern "C" fn(Handle) -> i32;
 type CublasSgemv = unsafe extern "C" fn(
@@ -66,6 +67,7 @@ struct Api {
     driver_version: CudaVersion,
     device_count: CudaDeviceCount,
     error_string: CudaErrorString,
+    mem_get_info: CudaMemGetInfo,
     handle: Handle,
 }
 unsafe impl Send for Api {}
@@ -138,6 +140,7 @@ unsafe fn init() -> Result<Device, String> {
         driver_version: symbol(runtime, b"cudaDriverGetVersion\0")?,
         device_count: symbol(runtime, b"cudaGetDeviceCount\0")?,
         error_string: symbol(runtime, b"cudaGetErrorString\0")?,
+        mem_get_info: symbol(runtime, b"cudaMemGetInfo\0")?,
         handle: std::ptr::null_mut(),
     };
     let (mut runtime_ver, mut driver_ver, mut ndev) = (0i32, 0i32, 0i32);
@@ -275,6 +278,30 @@ impl Device {
         }
         Ok(self.dy.0)
     }
+}
+
+/// Free and total device memory in bytes, as the runtime reports them.
+///
+/// Issue #413 asks for VRAM and the only defensible answer is the number the driver
+/// returns on the card that ran the measurement, not a calculation from tensor sizes.
+/// `None` when CUDA is not loaded or the device did not initialise.
+pub fn vram_bytes() -> Option<(usize, usize)> {
+    let mut guard = DEVICE.lock().ok()?;
+    if guard.is_none() {
+        let res = unsafe { init() };
+        if let Err(e) = &res {
+            eprintln!("llm-rs cuda: init failed ({e})");
+        }
+        *guard = Some(res);
+    }
+    let device = guard.as_mut()?.as_mut().ok()?;
+    let (mut free, mut total) = (0usize, 0usize);
+    let rc = unsafe { (device.api.mem_get_info)(&mut free, &mut total) };
+    if rc != 0 {
+        eprintln!("llm-rs cuda: cudaMemGetInfo failed rc={rc}");
+        return None;
+    }
+    Some((free, total))
 }
 
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
