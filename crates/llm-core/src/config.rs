@@ -71,6 +71,13 @@ pub struct Config {
     pub ascend: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
+    /// `LLM_RS_CUDA_F16=1`: hold device weights as f16 and multiply with `cublasGemmEx`,
+    /// halving resident bytes. Off by default so the f32 path stays the reference.
+    pub cuda_f16: bool,
+    /// `LLM_RS_REQUIRE_CUDA=1`: a GPU job asserting it really had a card. When set, the
+    /// device tests panic instead of skipping on a machine with no CUDA device, so a
+    /// green run on a GPU runner cannot silently mean "nothing was checked".
+    pub require_cuda: bool,
     /// `LLM_RS_KV=k8v4` asks for the packed cache: INT8 keys, Q4_0 values. Off by default, because
     /// it trades a quantisation error in the attention logits for memory.
     pub kv_packed: bool,
@@ -200,6 +207,8 @@ fn read() -> Config {
             Ok(v) => v == "1",
             Err(_) => avx512_for_i8(),
         },
+        cuda_f16: std::env::var("LLM_RS_CUDA_F16").ok().as_deref() == Some("1"),
+        require_cuda: std::env::var("LLM_RS_REQUIRE_CUDA").ok().as_deref() == Some("1"),
         kv_packed: std::env::var("LLM_RS_KV").ok().as_deref() == Some("k8v4"),
         pipe: std::env::var("LLM_RS_PIPE").ok().as_deref() == Some("1"),
         q6_to_q4: match std::env::var("LLM_RS_Q6_TO_Q4").ok().as_deref() {

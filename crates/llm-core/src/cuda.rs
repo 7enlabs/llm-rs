@@ -14,6 +14,32 @@ type CudaErrorString = unsafe extern "C" fn(i32) -> *const c_char;
 type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
 type CublasCreate = unsafe extern "C" fn(*mut Handle) -> i32;
 type CublasDestroy = unsafe extern "C" fn(Handle) -> i32;
+/// FP16 storage, FP32 accumulate: `cublasGemmEx` with `CUDA_R_16F` operands and
+/// `CUBLAS_COMPUTE_32F`. Halves both the resident weight bytes and the bytes moved per
+/// matvec, which is the limit a decode step hits on a small model.
+type CublasGemmEx = unsafe extern "C" fn(
+    Handle,
+    i32,           // opA
+    i32,           // opB
+    i32,           // m
+    i32,           // n
+    i32,           // k
+    *const c_void, // alpha
+    *const c_void, // A
+    i32,           // Atype
+    i32,           // lda
+    *const c_void, // B
+    i32,           // Btype
+    i32,           // ldb
+    *const c_void, // beta
+    *mut c_void,   // C
+    i32,           // Ctype
+    i32,           // ldc
+    i32,           // computeType
+    i32,           // algo  <- present in the real signature; omitting it shifts every
+                   // argument after ldc and cuBLAS reports computeType as illegal.
+) -> i32;
+
 type CublasSgemv = unsafe extern "C" fn(
     Handle,
     i32,
@@ -62,6 +88,7 @@ struct Api {
     create: CublasCreate,
     destroy: CublasDestroy,
     gemv: CublasSgemv,
+    gemm_ex: CublasGemmEx,
     set_device: unsafe extern "C" fn(i32) -> i32,
     runtime_version: CudaVersion,
     driver_version: CudaVersion,
@@ -72,9 +99,20 @@ struct Api {
 }
 unsafe impl Send for Api {}
 
+/// A dequantised weight on the host, in the format that is about to be uploaded.
+/// One enum rather than a Vec<f32> plus a conversion step, so a f16 upload never
+/// materialises the f32 copy at all.
+enum HostWeight {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
 struct Device {
     api: Api,
     weights: HashMap<usize, (usize, usize, *mut c_void)>,
+    /// Store weights as f16 and call `cublasGemmEx`. Off by default so the f32 path
+    /// stays the reference; `LLM_RS_CUDA_F16=1` turns it on.
+    f16: bool,
     /// Activation staging buffer, reused across calls.
     ///
     /// A decode step is ~49 matvecs per layer times 28 layers, and the measured cost of
@@ -83,6 +121,8 @@ struct Device {
     /// and are freed in `Drop`.
     dx: (*mut c_void, usize),
     dy: (*mut c_void, usize),
+    /// f16 activation staging, used when `f16` is on.
+    dh: (*mut c_void, usize),
 }
 unsafe impl Send for Device {}
 
@@ -92,7 +132,7 @@ impl Drop for Device {
             for (_, _, ptr) in self.weights.drain().map(|(_, v)| v) {
                 let _ = (self.api.free)(ptr);
             }
-            for (ptr, cap) in [self.dx, self.dy] {
+            for (ptr, cap) in [self.dx, self.dy, self.dh] {
                 if cap > 0 && !ptr.is_null() {
                     let _ = (self.api.free)(ptr);
                 }
@@ -135,6 +175,7 @@ unsafe fn init() -> Result<Device, String> {
         create: symbol(blas, b"cublasCreate_v2\0")?,
         destroy: symbol(blas, b"cublasDestroy_v2\0")?,
         gemv: symbol(blas, b"cublasSgemv_v2\0")?,
+        gemm_ex: symbol(blas, b"cublasGemmEx\0")?,
         set_device: symbol(runtime, b"cudaSetDevice\0")?,
         runtime_version: symbol(runtime, b"cudaRuntimeGetVersion\0")?,
         driver_version: symbol(runtime, b"cudaDriverGetVersion\0")?,
@@ -161,8 +202,10 @@ unsafe fn init() -> Result<Device, String> {
     Ok(Device {
         api,
         weights: HashMap::new(),
+        f16: crate::config::get().cuda_f16,
         dx: (std::ptr::null_mut(), 0),
         dy: (std::ptr::null_mut(), 0),
+        dh: (std::ptr::null_mut(), 0),
     })
 }
 
@@ -173,7 +216,11 @@ impl Device {
         // back to the CPU with the card idle and no error: measured on a T4, `llm-gen`
         // stayed at 0 MiB VRAM until this arm existed. `LLM_RS_NO_REPACK=1` reached the
         // GPU only because it is the one setting that keeps `Mat::Q8`.
-        let (rows, cols, key, dequant): (usize, usize, usize, Box<dyn Fn() -> Vec<f32> + '_>) =
+        // The weight is dequantised straight into the format that gets uploaded, one pass
+        // and one buffer. Building an f32 copy and converting it afterwards costs a second
+        // full pass over every weight and doubled prefill on the T4 (7.26 s against 2.52 s).
+        let want_f16 = self.f16;
+        let (rows, cols, key, dequant): (usize, usize, usize, Box<dyn Fn() -> HostWeight + '_>) =
             match m {
                 Mat::Q8(p) => {
                     let (rows, cols) = (p.rows, p.cols);
@@ -182,14 +229,30 @@ impl Device {
                         cols,
                         p.q.as_ptr() as usize,
                         Box::new(move || {
-                            let mut w = vec![0f32; rows * cols];
-                            for r in 0..rows {
-                                for k in 0..cols {
-                                    w[r * cols + k] = p.q[r * cols + k] as f32
-                                        * p.scales[r * (cols / 32) + k / 32];
+                            let bpr = cols / 32;
+                            if want_f16 {
+                                let mut h = Vec::with_capacity(rows * cols);
+                                for r in 0..rows {
+                                    for b in 0..bpr {
+                                        let sc = p.scales[r * bpr + b];
+                                        for k in b * 32..b * 32 + 32 {
+                                            h.push(crate::model::f32_to_f16(
+                                                p.q[r * cols + k] as f32 * sc,
+                                            ));
+                                        }
+                                    }
                                 }
+                                HostWeight::F16(h)
+                            } else {
+                                let mut w = vec![0f32; rows * cols];
+                                for r in 0..rows {
+                                    for k in 0..cols {
+                                        w[r * cols + k] =
+                                            p.q[r * cols + k] as f32 * p.scales[r * bpr + k / 32];
+                                    }
+                                }
+                                HostWeight::F32(w)
                             }
-                            w
                         }),
                     )
                 }
@@ -200,12 +263,22 @@ impl Device {
                         cols,
                         p.q.as_ptr() as usize,
                         Box::new(move || {
-                            let mut w = vec![0f32; rows * cols];
-                            for r in 0..rows {
-                                let row = crate::packed4::row_x4(p, r);
-                                w[r * cols..(r + 1) * cols].copy_from_slice(&row);
+                            if want_f16 {
+                                let mut h = Vec::with_capacity(rows * cols);
+                                for r in 0..rows {
+                                    for v in crate::packed4::row_x4(p, r) {
+                                        h.push(crate::model::f32_to_f16(v));
+                                    }
+                                }
+                                HostWeight::F16(h)
+                            } else {
+                                let mut w = vec![0f32; rows * cols];
+                                for r in 0..rows {
+                                    let row = crate::packed4::row_x4(p, r);
+                                    w[r * cols..(r + 1) * cols].copy_from_slice(&row);
+                                }
+                                HostWeight::F32(w)
                             }
-                            w
                         }),
                     )
                 }
@@ -222,12 +295,25 @@ impl Device {
         if !self.weights.contains_key(&key) {
             let w = dequant();
             let mut dw = std::ptr::null_mut();
-            if (self.api.malloc)(&mut dw, w.len() * 4) != 0 {
-                return Err("cudaMalloc weights failed".into());
-            }
-            if (self.api.memcpy)(dw, w.as_ptr() as *const c_void, w.len() * 4, 1) != 0 {
-                let _ = (self.api.free)(dw);
-                return Err("cudaMemcpy weights failed".into());
+            match &w {
+                HostWeight::F16(h) => {
+                    if (self.api.malloc)(&mut dw, h.len() * 2) != 0 {
+                        return Err("cudaMalloc weights failed".into());
+                    }
+                    if (self.api.memcpy)(dw, h.as_ptr() as *const c_void, h.len() * 2, 1) != 0 {
+                        let _ = (self.api.free)(dw);
+                        return Err("cudaMemcpy weights failed".into());
+                    }
+                }
+                HostWeight::F32(f) => {
+                    if (self.api.malloc)(&mut dw, f.len() * 4) != 0 {
+                        return Err("cudaMalloc weights failed".into());
+                    }
+                    if (self.api.memcpy)(dw, f.as_ptr() as *const c_void, f.len() * 4, 1) != 0 {
+                        let _ = (self.api.free)(dw);
+                        return Err("cudaMemcpy weights failed".into());
+                    }
+                }
             }
             self.weights.insert(key, (rows, cols, dw));
         }
@@ -238,6 +324,9 @@ impl Device {
         let mut x = vec![0f32; cols];
         for k in 0..cols {
             x[k] = act.q[k] as f32 * act.d[k / 32];
+        }
+        if self.f16 {
+            return self.gemv_f16(rows, cols, dw, &x);
         }
         let dx = self.slot_activation(cols)?;
         let dy = self.slot_output(rows)?;
@@ -278,6 +367,102 @@ impl Device {
             }
             Ok(out)
         })()
+    }
+
+    /// Let a test choose the storage without a process-wide env var, since `init`
+    /// reads it once. Only compiled for tests.
+    #[cfg(test)]
+    pub(crate) fn set_f16_for_test(&mut self, on: bool) {
+        self.f16 = on;
+        self.weights.clear();
+    }
+
+    /// `y = W x` with W stored as f16 on the device and FP32 accumulation.
+    ///
+    /// cuBLAS is column-major. The host uploads W row-major, which is exactly W^T in
+    /// column-major terms, so a column-major `C = A * B` with `A = W^T`, `B = x`
+    /// (length `cols`, which column-major sees as a cols x 1 matrix) gives the row
+    /// vector `y` with `m = rows`, `n = 1`, `k = cols`.
+    unsafe fn gemv_f16(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        dw: *mut c_void,
+        x: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let mut hx = Vec::with_capacity(x.len());
+        crate::model::f32_to_f16_vec(x, &mut hx);
+        let dx = self.slot_activation_h(cols)?;
+        let dy = self.slot_output(rows)?;
+        (|| {
+            if (self.api.memcpy)(dx, hx.as_ptr() as *const c_void, hx.len() * 2, 1) != 0 {
+                return Err("cudaMemcpy activation failed".into());
+            }
+            let alpha = 1.0f32;
+            let beta = 0.0f32;
+            // CUDA_R_16F = 2, CUBLAS_COMPUTE_32F = 68, CUBLAS_OP_N = 0
+            // Measured on a T4 (cuBLAS 13.1.1.3), a 1024x1024 all-ones weight and an
+            // all-ones activation, expecting 1024.0:
+            //   transA=N, lda=rows  -> rc=15 NOT_SUPPORTED
+            //   transA=T, lda=cols  -> rc=0, 1024.0
+            // The host buffer is W row-major, which column-major reads as a cols x rows
+            // matrix, so its leading dimension is `cols`, not `rows`. Passing `rows` was
+            // the bug in the first attempt, not a missing library mode.
+            let rc = (self.api.gemm_ex)(
+                self.api.handle,
+                1, // CUBLAS_OP_T
+                0, // CUBLAS_OP_N
+                rows as i32,
+                1,
+                cols as i32,
+                &alpha as *const f32 as *const c_void,
+                dw as *const c_void,
+                2, // CUDA_R_16F
+                cols as i32,
+                dx as *const c_void,
+                2,
+                cols as i32,
+                &beta as *const f32 as *const c_void,
+                dy,
+                0, // CUDA_R_32F: the output buffer is f32, and this version pairs
+                // COMPUTE_32F with an f32 C. Declaring C as 16F here returned
+                // rc=7 "parameter number 18 had an illegal value" even with the
+                // stride fixed.
+                rows as i32,
+                68, // CUBLAS_COMPUTE_32F
+                0,  // CUBLAS_GEMM_DEFAULT
+            );
+            if rc != 0 {
+                return Err(format!("cublasGemmEx failed rc={rc}"));
+            }
+            let mut out = vec![0f32; rows];
+            if (self.api.memcpy)(
+                out.as_mut_ptr() as *mut c_void,
+                dy as *const c_void,
+                rows * 4,
+                2,
+            ) != 0
+            {
+                return Err("cudaMemcpy output failed".into());
+            }
+            Ok(out)
+        })()
+    }
+
+    /// f16 staging buffer for the activation, same reuse rule as `slot_activation`.
+    unsafe fn slot_activation_h(&mut self, len: usize) -> Result<*mut c_void, String> {
+        if self.dh.1 < len {
+            if !self.dh.0.is_null() {
+                let _ = (self.api.free)(self.dh.0);
+            }
+            let mut p = std::ptr::null_mut();
+            if (self.api.malloc)(&mut p, len * 2) != 0 {
+                self.dh = (std::ptr::null_mut(), 0);
+                return Err("cudaMalloc activation failed".into());
+            }
+            self.dh = (p, len);
+        }
+        Ok(self.dh.0)
     }
 
     /// Device scratch for one activation vector, allocated once and kept.
@@ -477,6 +662,33 @@ mod tests {
         )
     }
 
+    /// Whether this machine can run the kernel at all. `--features cuda` is a build
+    /// option, not a promise that a GPU is attached: a laptop, a CI container and any
+    /// box doing a cross-check have the feature on and no device. Failing there says
+    /// "your machine is not this one", which is not what a test is for.
+    ///
+    /// Not `#[ignore]`: with a device present these run, and they fail loudly if the
+    /// kernel is wrong. The skip is the absence of a device, detected rather than assumed.
+    /// `LLM_RS_REQUIRE_CUDA=1` turns the skip into a panic, so a GPU job can assert that
+    /// it really had a card instead of quietly measuring nothing. This helper is adapted
+    /// from Grover Review's PR #482, which proposed the same idea for three tests.
+    fn device_ready() -> bool {
+        if vram_bytes().is_some() {
+            return true;
+        }
+        if crate::config::get().require_cuda {
+            panic!(
+                "LLM_RS_REQUIRE_CUDA=1 but no usable CUDA device initialised, so the GEMV \
+                 parity tests cannot run: this machine is supposed to have a card"
+            );
+        }
+        eprintln!(
+            "cuda: no usable device on this machine, so the GEMV parity tests are skipped; \
+             the kernel is unverified here, not proven wrong"
+        );
+        false
+    }
+
     fn assert_structural(mat: &Mat, tag: &str) {
         let (gpu, cpu) = gemv(mat, true);
         let (g, at) = worst_rel(&gpu, &cpu);
@@ -492,6 +704,9 @@ mod tests {
 
     #[test]
     fn q8_gemv_is_exact_without_cancellation() {
+        if !device_ready() {
+            return;
+        }
         let (rows, cols) = (1024, 1024);
         let mat = Mat::Q8(pack_q8_0(
             &q8_bytes(rows, cols, rows % 31, true),
@@ -503,34 +718,140 @@ mod tests {
 
     #[test]
     fn q8x4_gemv_is_exact_without_cancellation() {
+        if !device_ready() {
+            return;
+        }
         let (rows, cols) = (1024, 1024);
         let raw = q8_bytes(rows, cols, cols % 17, true);
         let mat = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols));
         assert_structural(&mat, "Q8x4");
     }
 
+    /// Per-row sum of |term| in f64. This is the quantity that decides how much
+    /// rounding a dot product can accumulate, so it is what the tolerance is measured
+    /// against. A fixture with heavy cancellation has a large bound even when the
+    /// answer is small, and a flat relative threshold then calls correct arithmetic
+    /// wrong: on a T4 the GPU came out at 1.146e-3 on a row whose |sum| was 23122,
+    /// which is inside the error the fp32 sum of that row can make.
+    fn row_abs_sums(bytes: &[u8], rows: usize, cols: usize, act: &[f32]) -> Vec<f64> {
+        let bpr = cols / 32;
+        let mut out = vec![0f64; rows];
+        for (r, slot) in out.iter_mut().enumerate() {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 34;
+                let d = crate::dequant::f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+                    as f64;
+                let mut acc = 0f64;
+                for i in 0..32 {
+                    acc += (bytes[off + 2 + i] as i8 as f64 * act[b * 32 + i] as f64).abs();
+                }
+                *slot += acc * d.abs();
+            }
+        }
+        out
+    }
+
+    /// fp32 summation error for one row of `cols` products: `gamma_n * sum|term|` with
+    /// `gamma_n = n*eps/(1 - n*eps)` and eps = 2^-24. The factor 4 covers the split
+    /// accumulators both implementations use instead of one straight running sum.
+    fn error_bound(abs_sum: f64, cols: usize) -> f64 {
+        let eps = f64::from(f32::EPSILON) / 2.0;
+        let n = cols as f64;
+        let gamma = n * eps / (1.0 - n * eps);
+        4.0 * gamma * abs_sum
+    }
+
+    /// f16 weight storage halves the bytes but must not change the answer beyond f16
+    /// quantisation of each weight. Checked against the f64 reference on the positive
+    /// fixture, where the only error source is that quantisation.
     #[test]
-    fn both_paths_track_the_f64_reference_with_mixed_signs() {
+    fn f16_storage_tracks_the_f64_reference() {
+        let (rows, cols) = (512, 1024);
+        let raw = q8_bytes(rows, cols, cols % 23, true);
+        let act_q = crate::quant::quantize(&activation(cols, rows % 89, true));
+        let act_deq = crate::quant::dequantize(&act_q);
+        let want = reference_f64(&raw, rows, cols, &act_deq);
+
+        if !device_ready() {
+            return;
+        }
+        let mat = Mat::Q8(pack_q8_0(&raw, rows, cols));
+        let f32_out = try_gemv(&mat, &act_q).expect("cuda GEMV did not run");
+        let (g32, at32) = worst_rel(
+            &f32_out.iter().map(|v| *v as f64).collect::<Vec<_>>(),
+            &want,
+        );
+
+        let mut guard = DEVICE.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(unsafe { init() });
+        }
+        let dev = guard
+            .as_mut()
+            .expect("no device slot")
+            .as_mut()
+            .expect("cuda feature is on but no device initialised");
+        dev.set_f16_for_test(true);
+        let f16_out = unsafe { dev.run(&mat, &act_q) }.expect("f16 GEMV did not run");
+        let (g16, at16) = worst_rel(
+            &f16_out.iter().map(|v| *v as f64).collect::<Vec<_>>(),
+            &want,
+        );
+        dev.set_f16_for_test(false);
+
+        println!("vs f64: f32 {g32:.3e} (row {at32}) | f16 {g16:.3e} (row {at16})");
+        // f16 holds 11 significand bits, so each weight carries ~5e-4 relative error.
+        // The dot product averages it down; the bound is generous enough to catch a
+        // wrong call and tight enough to catch a broken conversion.
+        assert!(
+            g32 <= 1e-6,
+            "f32 path should be exact without cancellation, got {g32:.3e}"
+        );
+        assert!(
+            g16 <= 5e-3,
+            "f16 path drifted {g16:.3e} from f64 at row {at16}, which is more than f16 storage explains"
+        );
+    }
+
+    #[test]
+    fn both_paths_stay_inside_the_fp32_summation_bound() {
+        if !device_ready() {
+            return;
+        }
         let (rows, cols) = (1024, 1024);
         let raw = q8_bytes(rows, cols, cols % 29, false);
         let act_q = crate::quant::quantize(&activation(cols, rows % 89, false));
         let act_deq = crate::quant::dequantize(&act_q);
         let want = reference_f64(&raw, rows, cols, &act_deq);
+        let abs_sum = row_abs_sums(&raw, rows, cols, &act_deq);
 
         let q8 = Mat::Q8(pack_q8_0(&raw, rows, cols));
         let q8x4 = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols));
         let to_f64 = |v: Vec<f32>| v.into_iter().map(|x| x as f64).collect::<Vec<_>>();
         let gpu = to_f64(try_gemv(&q8x4, &act_q).expect("cuda GEMV did not run"));
         let cpu = to_f64(q8.gemv_cpu(&act_q));
-        let (g_err, g_at) = worst_rel(&gpu, &want);
-        let (c_err, c_at) = worst_rel(&cpu, &want);
+
+        let (mut worst_g, mut worst_c, mut at) = (0f64, 0f64, 0usize);
+        for r in 0..rows {
+            let lim = error_bound(abs_sum[r], cols);
+            let g = (gpu[r] - want[r]).abs() / lim;
+            let c = (cpu[r] - want[r]).abs() / lim;
+            if g > worst_g {
+                worst_g = g;
+                at = r;
+            }
+            worst_c = worst_c.max(c);
+            assert!(
+                g <= 1.0 && c <= 1.0,
+                "row {r}: gpu {g:.3} and cpu {c:.3} of the summation bound \
+                 (want {}, gpu {}, cpu {}, bound {lim:.3e})",
+                want[r],
+                gpu[r],
+                cpu[r]
+            );
+        }
         println!(
-            "gpu vs f64 {g_err:.3e} at {g_at} | cpu vs f64 {c_err:.3e} at {c_at} | max |value| {:.4}",
-            want.iter().fold(0f64, |m, v| m.max(v.abs()))
-        );
-        assert!(
-            g_err <= 1e-4 && c_err <= 1e-4,
-            "GPU {g_err:.3e} / CPU {c_err:.3e} against the f64 reference"
+            "share of the summation bound used: gpu {worst_g:.3} (worst row {at}), cpu {worst_c:.3}"
         );
     }
 

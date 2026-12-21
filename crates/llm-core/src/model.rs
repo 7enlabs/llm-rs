@@ -1191,6 +1191,16 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 /// f32 to f16 and back, in software so the crate keeps zero dependencies. Used for the KV
 /// cache: one token reads about 44 MB of KV at 192 positions, twice the cost of storing it
 /// in half the bytes, and f16 is the normal precision for a cache like this.
+/// Whole-slice f32 to f16, for the activation vector on its way to the device.
+#[cfg(feature = "cuda")]
+pub(crate) fn f32_to_f16_vec(src: &[f32], dst: &mut Vec<u16>) {
+    dst.clear();
+    dst.reserve(src.len());
+    for s in src {
+        dst.push(f32_to_f16(*s));
+    }
+}
+
 pub(crate) fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
