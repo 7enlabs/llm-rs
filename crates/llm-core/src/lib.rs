@@ -69,6 +69,7 @@ pub mod q6k_v2;
 pub mod quality;
 pub mod quant;
 mod quant_q4k;
+pub mod redteam;
 pub mod robot;
 pub mod safetensors;
 pub mod safetensors_shards;
