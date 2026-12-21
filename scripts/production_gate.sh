@@ -71,6 +71,25 @@ calibrate() {
   /tmp/stream_bw 2>/dev/null | grep -oE '[0-9.]+' | head -1
 }
 
+# How many threads a core actually has, so a scaling number can be read against the
+# hardware it was measured on. Two boxes in this project disagreed on T2 (1.98 on a
+# four-core box, 1.65 / 1.55 / 1.49 on a two-core SMT box) and neither was a kernel
+# difference: on the SMT box a thread sweep reads 1 thread 34.6 tok/s, 2 threads 55.2
+# (1.60x), 3 threads 49.4, 4 threads 52.0 - the gain arrives at two threads and the rest
+# is a sibling of a core already busy. A gate that demands 2.0 there reports the machine.
+physical_cores() {
+  python3 -c '
+import os
+try:
+    sib = open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").read().strip()
+    per = len([x for x in sib.replace("-", ",").split(",") if x])
+    print(max(1, os.cpu_count() // max(1, per)))
+except Exception:
+    print(os.cpu_count() or 1)'
+}
+phys=$(physical_cores)
+note "box topology" "$(nproc) vCPU, $phys physical core(s)$( [ "$phys" -lt "$(nproc)" ] && printf ', so SMT is on' )"
+
 # Measure the box before measuring ourselves: on a shared machine a slow reading means
 # nothing until you know how fast the machine was streaming at that moment.
 ceiling=$(calibrate)
@@ -134,7 +153,12 @@ for t in 1 4; do
     # on the absolute rate moved with the neighbour; this one does not.
     if [ -n "$t1_got" ]; then
       scale=$(python3 -c "print(f'{float('$got') / float('$t1_got'):.2f}')")
-      if python3 -c "import sys; raise SystemExit(0 if float('$scale') >= float('$t2_scale_target') else 1)"; then
+      if [ "${phys:-4}" -lt 4 ]; then
+        # The 2.0 target needs four physical cores to be reachable. On a two-core SMT box
+        # the sweep above peaks at 1.60x with two threads and falls back at 3 and 4, so the
+        # number cannot reach 2.0 and failing it would blame the kernels for the box.
+        skip "$label, scaling over 1 thread" "$scale x ($got over $t1_got tok/s) - needs 4 physical cores, this box has $phys"
+      elif python3 -c "import sys; raise SystemExit(0 if float('$scale') >= float('$t2_scale_target') else 1)"; then
         pass "$label, scaling over 1 thread" "$scale x ($got over $t1_got tok/s, target $t2_scale_target)"
       else
         fail "$label, scaling over 1 thread" "$scale x ($got over $t1_got tok/s, target $t2_scale_target)"
