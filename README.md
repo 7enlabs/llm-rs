@@ -90,7 +90,7 @@ Machine for the rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
   concurrent clients against a running `llm-serve` and prints the ratio to one
   client, so a scaling claim shows its whole curve instead of its best point.
 - `scripts/production_gate.sh` prints PASS/FAIL for the production targets;
-  what is still open is in issue #262.
+  what is still open is in issue #488.
 
 ## Layout
 
