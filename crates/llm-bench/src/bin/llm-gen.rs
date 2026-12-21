@@ -36,6 +36,17 @@ fn main() {
     for d in llm_core::pool::devices() {
         eprintln!("[device {} simd={} workers={}]", d.name, d.simd, d.workers);
     }
+    // A tok/s number on a GPU is only comparable together with the card's memory, and the
+    // only honest source for it is the driver. Printed before the model loads, so it is the
+    // idle figure, and again at the end, so both ends of the run are on the record.
+    #[cfg(all(feature = "cuda", unix))]
+    if let Some((free, total)) = llm_core::cuda::vram_bytes() {
+        eprintln!(
+            "[vram idle {:.2} / {:.2} GiB free]",
+            free as f64 / 1073741824.0,
+            total as f64 / 1073741824.0
+        );
+    }
     // A typo in a number used to fall back to the default without a word, so `llm-gen m "p" 9б`
     // measured 32 tokens and reported it as a reading. This tool exists to produce numbers;
     // a number nobody asked for is worse than an error.
@@ -619,6 +630,14 @@ fn main() {
         (ids.len() - start) as f64 / prefill_s.max(1e-9),
         out_ids.len()
     );
+    #[cfg(all(feature = "cuda", unix))]
+    if let Some((free, total)) = llm_core::cuda::vram_bytes() {
+        eprintln!(
+            "[vram after decode {:.2} / {:.2} GiB free]",
+            free as f64 / 1073741824.0,
+            total as f64 / 1073741824.0
+        );
+    }
     if let (Some(p), Some(half)) = (state_path.as_ref(), kv.as_half()) {
         let mut all = ids.clone();
         all.extend(out_ids.iter().copied());
