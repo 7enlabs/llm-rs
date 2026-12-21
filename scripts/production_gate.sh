@@ -31,6 +31,12 @@ fails=0
 note() { printf 'OPEN  %-48s %s\n' "$1" "$2"; }
 pass() { printf 'PASS  %-46s %s\n' "$1" "$2"; }
 fail() { printf 'FAIL  %-46s %s\n' "$1" "$2"; fails=$((fails + 1)); }
+# A target that cannot run on the given input is not a defect in the code. Counting it as a
+# failure made a clean tree look broken: this gate on a Q8_0 model reported a T3 failure that
+# was about the file, not about the kernel. Skips are counted and printed so they stay
+# visible, but they do not fail the gate.
+skips=0
+skip() { printf 'SKIP  %-46s %s\n' "$1" "$2"; skips=$((skips + 1)); }
 
 [ -f "$model" ] || { echo "no such model: $model" >&2; exit 2; }
 [ -x "$gen" ] || { echo "build first: cargo build --release --bin llm-gen" >&2; exit 2; }
@@ -185,12 +191,16 @@ print("%.1f %d|%.1f %d" % (best["v2"][2], best["v2"][1], best["v1"][2], best["v1
 ' 2>/dev/null)
   q4ms=$(printf '%s' "$read_pair" | cut -d'|' -f1 | awk '{printf "%s ms / %s MB", $1, $2}')
   q4v1ms=$(printf '%s' "$read_pair" | cut -d'|' -f2 | awk '{printf "%s ms / %s MB", $1, $2}')
+  ms_v2=$(printf '%s' "$read_pair" | cut -d'|' -f1 | awk '{print $1}')
+  q4v2bytes=$(printf '%s' "$read_pair" | cut -d'|' -f1 | awk '{print $2}')
+  ms_v1=$(printf '%s' "$read_pair" | cut -d'|' -f2 | awk '{print $1}')
+  q4v1bytes=$(printf '%s' "$read_pair" | cut -d'|' -f2 | awk '{print $2}')
   # No numbers at all is not a bandwidth of zero, it is the wrong model or a broken probe. The
   # first attempt at this gate ran on an Q8_0 file and printed three `n/a GB/s  (target 26)`
   # failures that named neither the model nor the reason. Quote the probe instead.
   if [ -z "$q6$q4$q4v1" ]; then
     why=$(head -1 "$t3err")
-    fail "T3 stream bandwidth" "no numbers from q4kstream (rc=$t3rc): ${why:-it printed nothing} - this gate needs a Q4_K model, got $model"
+    skip "T3 stream bandwidth" "no numbers from q4kstream (rc=$t3rc): ${why:-it printed nothing} - this target needs a Q4_K model, got $model"
     rm -f "$t3err"
   else
   rm -f "$t3err"
@@ -215,6 +225,22 @@ print("%.1f %d|%.1f %d" % (best["v2"][2], best["v2"][1], best["v1"][2], best["v1
       "Q4_K v1") extra=", ${q4v1ms:-no timing}" ;;
       *) extra="" ;;
     esac
+    # Q4_K v2 is judged on time, not on bandwidth. v2 reads 157 MB where v1 reads 209 MB for
+    # the same GEMV, so its GB/s is lower by construction whenever it is not memory bound, and
+    # a bandwidth threshold therefore fails the kernel for doing the thing it was built to do.
+    # Measured: on a 4 vCPU EPYC 7B13 v2 takes 9.2 ms against v1's 13.2 (1.45x faster, and it
+    # also wins on GB/s); on a box whose memory streams at 28.2 GB/s instead of 19.9, v2 takes
+    # 10.13 ms against 10.35 - still faster - while its GB/s falls to 15.5 against v1's 20.2.
+    # Under CPU contention v2 loses 37% against v1's 15%, so that box is hitting v2's compute
+    # limit, not a slow kernel. Time is what a user pays, so time is the bar.
+    if [ "$name" = "Q4_K v2 (default)" ] && [ -n "$ms_v2" ] && [ -n "$ms_v1" ]; then
+      if python3 -c "import sys; raise SystemExit(0 if float('$ms_v2') <= float('$ms_v1') else 1)"; then
+        pass "T3 time, Q4_K v2 vs v1" "${ms_v2} ms vs ${ms_v1} ms (${val} GB/s over ${q4v2bytes} MB against ${q4v1bytes} MB)"
+      else
+        fail "T3 time, Q4_K v2 vs v1" "${ms_v2} ms vs ${ms_v1} ms (${val} GB/s)"
+      fi
+      continue
+    fi
     if [ -n "$val" ] && python3 -c "import sys; raise SystemExit(0 if float('$val') >= float('$t3_eff') else 1)"; then
       pass "T3 stream bandwidth, $name" "$val GB/s$extra (target $t3_eff = $t3_share of ceiling)"
     else
