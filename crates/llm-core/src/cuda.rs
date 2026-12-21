@@ -73,6 +73,14 @@ unsafe impl Send for Api {}
 struct Device {
     api: Api,
     weights: HashMap<usize, (usize, usize, *mut c_void)>,
+    /// Activation staging buffer, reused across calls.
+    ///
+    /// A decode step is ~49 matvecs per layer times 28 layers, and the measured cost of
+    /// `cudaMalloc` + `cudaMemcpy` + `cudaFree` on each of them was the whole reason the
+    /// T4 measured 1.00x against the CPU. These two buffers grow to the largest shape seen
+    /// and are freed in `Drop`.
+    dx: (*mut c_void, usize),
+    dy: (*mut c_void, usize),
 }
 unsafe impl Send for Device {}
 
@@ -81,6 +89,11 @@ impl Drop for Device {
         unsafe {
             for (_, _, ptr) in self.weights.drain().map(|(_, v)| v) {
                 let _ = (self.api.free)(ptr);
+            }
+            for (ptr, cap) in [self.dx, self.dy] {
+                if cap > 0 && !ptr.is_null() {
+                    let _ = (self.api.free)(ptr);
+                }
             }
             let _ = (self.api.destroy)(self.api.handle);
         }
@@ -145,6 +158,8 @@ unsafe fn init() -> Result<Device, String> {
     Ok(Device {
         api,
         weights: HashMap::new(),
+        dx: (std::ptr::null_mut(), 0),
+        dy: (std::ptr::null_mut(), 0),
     })
 }
 
@@ -188,16 +203,9 @@ impl Device {
         for k in 0..cols {
             x[k] = act.q[k] as f32 * act.d[k / 32];
         }
-        let mut dx = std::ptr::null_mut();
-        let mut dy = std::ptr::null_mut();
-        if (self.api.malloc)(&mut dx, cols * 4) != 0 {
-            return Err("cudaMalloc activation failed".into());
-        }
-        if (self.api.malloc)(&mut dy, rows * 4) != 0 {
-            let _ = (self.api.free)(dx);
-            return Err("cudaMalloc output failed".into());
-        }
-        let result = (|| {
+        let dx = self.slot_activation(cols)?;
+        let dy = self.slot_output(rows)?;
+        (|| {
             if (self.api.memcpy)(dx, x.as_ptr() as *const c_void, cols * 4, 1) != 0 {
                 return Err("cudaMemcpy activation failed".into());
             }
@@ -233,10 +241,39 @@ impl Device {
                 return Err("cudaMemcpy output failed".into());
             }
             Ok(out)
-        })();
-        let _ = (self.api.free)(dx);
-        let _ = (self.api.free)(dy);
-        result
+        })()
+    }
+
+    /// Device scratch for one activation vector, allocated once and kept.
+    unsafe fn slot_activation(&mut self, len: usize) -> Result<*mut c_void, String> {
+        if self.dx.1 < len {
+            if !self.dx.0.is_null() {
+                let _ = (self.api.free)(self.dx.0);
+            }
+            let mut p = std::ptr::null_mut();
+            if (self.api.malloc)(&mut p, len * 4) != 0 {
+                self.dx = (std::ptr::null_mut(), 0);
+                return Err("cudaMalloc activation failed".into());
+            }
+            self.dx = (p, len);
+        }
+        Ok(self.dx.0)
+    }
+
+    /// Device scratch for one output vector, allocated once and kept.
+    unsafe fn slot_output(&mut self, len: usize) -> Result<*mut c_void, String> {
+        if self.dy.1 < len {
+            if !self.dy.0.is_null() {
+                let _ = (self.api.free)(self.dy.0);
+            }
+            let mut p = std::ptr::null_mut();
+            if (self.api.malloc)(&mut p, len * 4) != 0 {
+                self.dy = (std::ptr::null_mut(), 0);
+                return Err("cudaMalloc output failed".into());
+            }
+            self.dy = (p, len);
+        }
+        Ok(self.dy.0)
     }
 }
 
