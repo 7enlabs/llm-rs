@@ -118,14 +118,30 @@ pub struct Config {
     pub mem_available: Option<u64>,
 }
 
+/// Whether the int8 prefill kernels may run.
+///
+/// Every flag the kernels are compiled with has to be in this list, `avx512vnni`
+/// included: the matmul body is `#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]`
+/// and its inner loop is `vpdpbusd`. A machine with avx512f/bw/vl but no VNNI
+/// (Xeon Scalable 1st/2nd gen, and the CPU on a Kaggle T4 image) passes the shorter
+/// test, enters the kernel and dies with SIGILL on the first `vpdpbusd`. Measured
+/// on Kaggle: `illegal instruction (core dumped)` after "int8 repack", with
+/// `LLM_RS_I8=0` running fine at 24.5 tok/s.
+fn i8_gate(f: bool, bw: bool, vl: bool, vnni: bool, f16c: bool, fma: bool) -> bool {
+    f && bw && vl && vnni && f16c && fma
+}
+
 fn avx512_for_i8() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("f16c")
-            && std::is_x86_feature_detected!("fma")
+        i8_gate(
+            std::is_x86_feature_detected!("avx512f"),
+            std::is_x86_feature_detected!("avx512bw"),
+            std::is_x86_feature_detected!("avx512vl"),
+            std::is_x86_feature_detected!("avx512vnni"),
+            std::is_x86_feature_detected!("f16c"),
+            std::is_x86_feature_detected!("fma"),
+        )
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -270,4 +286,31 @@ pub fn max_ctx() -> usize {
 pub fn get() -> Config {
     static CFG: OnceLock<Config> = OnceLock::new();
     *CFG.get_or_init(read)
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::i8_gate;
+
+    /// The int8 kernels are compiled `avx512f,avx512bw,avx512vnni` and their inner
+    /// loop is `vpdpbusd`. A Xeon with avx512f/bw/vl but no VNNI passed the old gate
+    /// and died with SIGILL on Kaggle (measured: "illegal instruction (core dumped)"
+    /// right after "int8 repack"; `LLM_RS_I8=0` ran at 24.5 tok/s on the same box).
+    #[test]
+    fn avx512_without_vnni_is_refused() {
+        assert!(!i8_gate(true, true, true, false, true, true));
+    }
+
+    #[test]
+    fn every_flag_is_required() {
+        for missing in 0..6 {
+            let mut flags = [true; 6];
+            flags[missing] = false;
+            assert!(
+                !i8_gate(flags[0], flags[1], flags[2], flags[3], flags[4], flags[5]),
+                "flag {missing} missing was still accepted"
+            );
+        }
+        assert!(i8_gate(true, true, true, true, true, true));
+    }
 }
