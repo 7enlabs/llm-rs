@@ -9,6 +9,8 @@
 
 ## Environment variables, as config.rs reads them
 
+`LLM_RS_ASCEND`
+
 `LLM_RS_ATTN_POOL`
 
 `LLM_RS_ATTN_STATS`

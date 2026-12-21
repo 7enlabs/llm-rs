@@ -9,3 +9,4 @@ description = "Minimal CPU inference primitives: GGUF reader, quantized dequant,
 
 [features]
 cuda = []
+ascend = []
