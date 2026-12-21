@@ -133,6 +133,102 @@ pub(crate) unsafe fn row_avx2(
     acc
 }
 
+/// Eight activations through one AVX2 row: one unpack per 32-value block, eight
+/// accumulators.
+///
+/// Same accumulation order as [`row_avx2`] per lane, so the values are bit identical to
+/// eight separate `gemv` calls. Q8_0 needs no repack for this: the block is already
+/// 32 bytes of i8, and the eight activations share the weight load.
+///
+/// # Safety
+/// AVX2 is available, row `r` is inside the packed buffers, and every activation buffer
+/// covers `cols` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn row8_avx2(
+    w: *const i8,
+    s: *const f32,
+    aq: [*const i8; 8],
+    ad: [*const f32; 8],
+    nblk: usize,
+    out: &mut [f32; 8],
+) {
+    use std::arch::x86_64::*;
+    let mut acc = [0f32; 8];
+    let ones = _mm256_set1_epi16(1);
+    for b in 0..nblk {
+        let wv = _mm256_loadu_si256(w.add(b * QK8_0) as *const __m256i);
+        let abs_w = _mm256_sign_epi8(wv, wv);
+        for j in 0..8 {
+            let av = _mm256_loadu_si256(aq[j].add(b * QK8_0) as *const __m256i);
+            let signed_a = _mm256_sign_epi8(av, wv);
+            let prod = _mm256_maddubs_epi16(abs_w, signed_a);
+            let sum16 = _mm256_madd_epi16(prod, ones);
+            let lo = _mm256_castsi256_si128(sum16);
+            let hi = _mm256_extracti128_si256(sum16, 1);
+            let s32 = _mm_add_epi32(lo, hi);
+            let s32 = _mm_hadd_epi32(s32, s32);
+            let s32 = _mm_hadd_epi32(s32, s32);
+            // Same left-to-right order as row_avx2, so every lane is bit identical to the
+            // single-activation kernel.
+            acc[j] += *s.add(b) * *ad[j].add(b) * _mm_cvtsi128_si32(s32) as f32;
+        }
+    }
+    *out = acc;
+}
+
+/// One weight pass for eight activations over a whole packed matrix. Returns `None` when
+/// AVX2 is missing, and the caller keeps the one-at-a-time path.
+pub fn gemv8(p: &PackedQ8, acts: &[&ActQ8]) -> Option<Vec<[f32; 8]>> {
+    if acts.len() != 8 {
+        return None;
+    }
+    for a in acts {
+        if a.q.len() < p.cols {
+            return None;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let bpr = p.blocks_per_row();
+        let mut out = vec![[0f32; 8]; p.rows];
+        for (r, slot) in out.iter_mut().enumerate() {
+            // SAFETY: row r is inside the packed buffers and every activation covers cols.
+            unsafe {
+                row8_avx2(
+                    p.q.as_ptr().add(r * p.cols),
+                    p.scales.as_ptr().add(r * bpr),
+                    [
+                        acts[0].q.as_ptr(),
+                        acts[1].q.as_ptr(),
+                        acts[2].q.as_ptr(),
+                        acts[3].q.as_ptr(),
+                        acts[4].q.as_ptr(),
+                        acts[5].q.as_ptr(),
+                        acts[6].q.as_ptr(),
+                        acts[7].q.as_ptr(),
+                    ],
+                    [
+                        acts[0].d.as_ptr(),
+                        acts[1].d.as_ptr(),
+                        acts[2].d.as_ptr(),
+                        acts[3].d.as_ptr(),
+                        acts[4].d.as_ptr(),
+                        acts[5].d.as_ptr(),
+                        acts[6].d.as_ptr(),
+                        acts[7].d.as_ptr(),
+                    ],
+                    bpr,
+                    slot,
+                );
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// Whole matmul with AVX2, so the ISA check runs once per call instead of once
 /// per row. The embedding table alone is 151936 rows, and a branch plus an
 /// atomic load on every row costs more than it looks.
@@ -291,6 +387,59 @@ pub fn gemv_parallel(p: &PackedQ8, act: &ActQ8, threads: usize) -> Vec<f32> {
         }
     });
     out
+}
+
+#[cfg(test)]
+mod gemv8_tests {
+    use super::*;
+
+    /// Raw Q8_0 bytes: an f16 scale of 1.0 then 32 i8 per block, which is what `pack_q8_0`
+    /// expects.
+    fn q8_bytes(rows: usize, cols: usize) -> Vec<u8> {
+        let bpr = cols / QK8_0;
+        let mut raw = Vec::with_capacity(rows * bpr * Q8_0_SIZE);
+        for r in 0..rows {
+            for b in 0..bpr {
+                raw.extend_from_slice(&0x3C00u16.to_le_bytes());
+                for i in 0..QK8_0 {
+                    let v = ((r * cols + b * QK8_0 + i) % 17) as i32 - 8;
+                    raw.push(v as i8 as u8);
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn eight_lanes_match_eight_single_gemvs_bit_for_bit() {
+        let (rows, cols) = (6usize, 128usize);
+        let p = pack_q8_0(&q8_bytes(rows, cols), rows, cols);
+        let acts: Vec<ActQ8> = (0..8)
+            .map(|j| {
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| ((i * (j + 3) % 53) as f32 - 26.0) / 7.0)
+                    .collect();
+                crate::quant::quantize(&x)
+            })
+            .collect();
+        let views: Vec<&ActQ8> = acts.iter().collect();
+        let Some(wide) = gemv8(&p, &views) else {
+            // No AVX2 on this machine: the caller keeps the scalar path, nothing to compare.
+            return;
+        };
+        for (j, act) in acts.iter().enumerate() {
+            let single = gemv_fast(&p, act);
+            for r in 0..rows {
+                assert_eq!(
+                    wide[r][j].to_bits(),
+                    single[r].to_bits(),
+                    "row {r} lane {j}: wide {} single {}",
+                    wide[r][j],
+                    single[r]
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
