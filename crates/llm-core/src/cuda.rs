@@ -99,6 +99,14 @@ struct Api {
 }
 unsafe impl Send for Api {}
 
+/// A dequantised weight on the host, in the format that is about to be uploaded.
+/// One enum rather than a Vec<f32> plus a conversion step, so a f16 upload never
+/// materialises the f32 copy at all.
+enum HostWeight {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
 struct Device {
     api: Api,
     weights: HashMap<usize, (usize, usize, *mut c_void)>,
@@ -208,7 +216,11 @@ impl Device {
         // back to the CPU with the card idle and no error: measured on a T4, `llm-gen`
         // stayed at 0 MiB VRAM until this arm existed. `LLM_RS_NO_REPACK=1` reached the
         // GPU only because it is the one setting that keeps `Mat::Q8`.
-        let (rows, cols, key, dequant): (usize, usize, usize, Box<dyn Fn() -> Vec<f32> + '_>) =
+        // The weight is dequantised straight into the format that gets uploaded, one pass
+        // and one buffer. Building an f32 copy and converting it afterwards costs a second
+        // full pass over every weight and doubled prefill on the T4 (7.26 s against 2.52 s).
+        let want_f16 = self.f16;
+        let (rows, cols, key, dequant): (usize, usize, usize, Box<dyn Fn() -> HostWeight + '_>) =
             match m {
                 Mat::Q8(p) => {
                     let (rows, cols) = (p.rows, p.cols);
@@ -217,14 +229,30 @@ impl Device {
                         cols,
                         p.q.as_ptr() as usize,
                         Box::new(move || {
-                            let mut w = vec![0f32; rows * cols];
-                            for r in 0..rows {
-                                for k in 0..cols {
-                                    w[r * cols + k] = p.q[r * cols + k] as f32
-                                        * p.scales[r * (cols / 32) + k / 32];
+                            let bpr = cols / 32;
+                            if want_f16 {
+                                let mut h = Vec::with_capacity(rows * cols);
+                                for r in 0..rows {
+                                    for b in 0..bpr {
+                                        let sc = p.scales[r * bpr + b];
+                                        for k in b * 32..b * 32 + 32 {
+                                            h.push(crate::model::f32_to_f16(
+                                                p.q[r * cols + k] as f32 * sc,
+                                            ));
+                                        }
+                                    }
                                 }
+                                HostWeight::F16(h)
+                            } else {
+                                let mut w = vec![0f32; rows * cols];
+                                for r in 0..rows {
+                                    for k in 0..cols {
+                                        w[r * cols + k] =
+                                            p.q[r * cols + k] as f32 * p.scales[r * bpr + k / 32];
+                                    }
+                                }
+                                HostWeight::F32(w)
                             }
-                            w
                         }),
                     )
                 }
@@ -235,12 +263,22 @@ impl Device {
                         cols,
                         p.q.as_ptr() as usize,
                         Box::new(move || {
-                            let mut w = vec![0f32; rows * cols];
-                            for r in 0..rows {
-                                let row = crate::packed4::row_x4(p, r);
-                                w[r * cols..(r + 1) * cols].copy_from_slice(&row);
+                            if want_f16 {
+                                let mut h = Vec::with_capacity(rows * cols);
+                                for r in 0..rows {
+                                    for v in crate::packed4::row_x4(p, r) {
+                                        h.push(crate::model::f32_to_f16(v));
+                                    }
+                                }
+                                HostWeight::F16(h)
+                            } else {
+                                let mut w = vec![0f32; rows * cols];
+                                for r in 0..rows {
+                                    let row = crate::packed4::row_x4(p, r);
+                                    w[r * cols..(r + 1) * cols].copy_from_slice(&row);
+                                }
+                                HostWeight::F32(w)
                             }
-                            w
                         }),
                     )
                 }
@@ -257,24 +295,25 @@ impl Device {
         if !self.weights.contains_key(&key) {
             let w = dequant();
             let mut dw = std::ptr::null_mut();
-            if self.f16 {
-                // Half the bytes on the card and half the bytes read per matvec. The
-                // dequantised f32 matrix is built on the host either way; only the
-                // resident copy and the traffic change.
-                let mut h = Vec::with_capacity(w.len());
-                crate::model::f32_to_f16_vec(&w, &mut h);
-                if (self.api.malloc)(&mut dw, h.len() * 2) != 0 {
-                    return Err("cudaMalloc weights failed".into());
+            match &w {
+                HostWeight::F16(h) => {
+                    if (self.api.malloc)(&mut dw, h.len() * 2) != 0 {
+                        return Err("cudaMalloc weights failed".into());
+                    }
+                    if (self.api.memcpy)(dw, h.as_ptr() as *const c_void, h.len() * 2, 1) != 0 {
+                        let _ = (self.api.free)(dw);
+                        return Err("cudaMemcpy weights failed".into());
+                    }
                 }
-                if (self.api.memcpy)(dw, h.as_ptr() as *const c_void, h.len() * 2, 1) != 0 {
-                    let _ = (self.api.free)(dw);
-                    return Err("cudaMemcpy weights failed".into());
+                HostWeight::F32(f) => {
+                    if (self.api.malloc)(&mut dw, f.len() * 4) != 0 {
+                        return Err("cudaMalloc weights failed".into());
+                    }
+                    if (self.api.memcpy)(dw, f.as_ptr() as *const c_void, f.len() * 4, 1) != 0 {
+                        let _ = (self.api.free)(dw);
+                        return Err("cudaMemcpy weights failed".into());
+                    }
                 }
-            } else if (self.api.malloc)(&mut dw, w.len() * 4) != 0 {
-                return Err("cudaMalloc weights failed".into());
-            } else if (self.api.memcpy)(dw, w.as_ptr() as *const c_void, w.len() * 4, 1) != 0 {
-                let _ = (self.api.free)(dw);
-                return Err("cudaMemcpy weights failed".into());
             }
             self.weights.insert(key, (rows, cols, dw));
         }
