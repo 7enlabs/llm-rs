@@ -304,8 +304,23 @@ pub fn vram_bytes() -> Option<(usize, usize)> {
     Some((free, total))
 }
 
+/// How many Q8 matvecs the device actually executed, and how many attempts returned
+/// `None`. Printed by `llm-gen` at exit, because a tok/s number is only a GPU number if
+/// this counter is non-zero: a silent fallback looks exactly like a slow GPU otherwise.
+static DEVICE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DEVICE_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `(executed on the device, handed back to the CPU)` since process start.
+pub fn device_runs() -> (usize, usize) {
+    (
+        DEVICE_RUNS.load(std::sync::atomic::Ordering::Relaxed),
+        DEVICE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
     if !matches!(m, Mat::Q8(_)) {
+        DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     let mut guard = DEVICE.lock().ok()?;
@@ -316,11 +331,21 @@ pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
         }
         *guard = Some(res);
     }
-    let device = guard.as_mut()?.as_mut().ok()?;
+    let device = match guard.as_mut() {
+        Some(Ok(d)) => d,
+        _ => {
+            DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    };
     match unsafe { device.run(m, act) } {
-        Ok(v) => Some(v),
+        Ok(v) => {
+            DEVICE_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(v)
+        }
         Err(e) => {
             eprintln!("llm-rs cuda: fallback ({e})");
+            DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             None
         }
     }

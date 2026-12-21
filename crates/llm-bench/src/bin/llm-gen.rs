@@ -623,6 +623,15 @@ fn main() {
         println!("{}", llm_core::model::phase::dump());
     }
     println!("{text}");
+    // A tok/s figure is a GPU figure only if the device actually executed the matvecs.
+    // Printing the counters makes a silent fallback impossible to mistake for a slow GPU.
+    #[cfg(all(feature = "cuda", unix))]
+    {
+        let (ran, missed) = llm_core::cuda::device_runs();
+        if ran + missed > 0 {
+            eprintln!("[cuda gemv on device {ran}, fell back {missed}]");
+        }
+    }
     eprintln!(
         "\nprefill {:.2} s for {} tokens ({:.1} tok/s), decode {} tokens",
         prefill_s,
