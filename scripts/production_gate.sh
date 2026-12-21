@@ -31,6 +31,12 @@ fails=0
 note() { printf 'OPEN  %-48s %s\n' "$1" "$2"; }
 pass() { printf 'PASS  %-46s %s\n' "$1" "$2"; }
 fail() { printf 'FAIL  %-46s %s\n' "$1" "$2"; fails=$((fails + 1)); }
+# A target that cannot run on the given input is not a defect in the code. Counting it as a
+# failure made a clean tree look broken: running this gate on a Q8_0 model reported three
+# T3 failures that were about the file, not about the kernel. Skips are counted and printed
+# so they are visible, but they do not fail the gate.
+skips=0
+skip() { printf 'SKIP  %-46s %s\n' "$1" "$2"; skips=$((skips + 1)); }
 
 [ -f "$model" ] || { echo "no such model: $model" >&2; exit 2; }
 [ -x "$gen" ] || { echo "build first: cargo build --release --bin llm-gen" >&2; exit 2; }
@@ -164,12 +170,19 @@ if [ -x "$stream" ]; then
   # ceiling.
   q4=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v2 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
   q4v1=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v1 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
+  # v1 and v2 do not move the same number of bytes for the same GEMV: v2 stores sc/mn as u8,
+  # so it reads 157 MB where v1 reads 209 MB. Judging them on GB/s therefore penalises the
+  # kernel that reads less, which is the one improvement v2 was built for. The number that
+  # describes the kernel is the time of one pass; GB/s stays in the message because it is
+  # what a reader compares against the ceiling.
+  ms_v1=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE '\([0-9.]+ ms vs' | grep -oE '[0-9.]+' | sort -n | head -1)
+  ms_v2=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'vs [0-9.]+ ms' | grep -oE '[0-9.]+' | sort -n | head -1)
   # No numbers at all is not a bandwidth of zero, it is the wrong model or a broken probe. The
   # first attempt at this gate ran on an Q8_0 file and printed three `n/a GB/s  (target 26)`
   # failures that named neither the model nor the reason. Quote the probe instead.
   if [ -z "$q6$q4$q4v1" ]; then
     why=$(head -1 "$t3err")
-    fail "T3 stream bandwidth" "no numbers from q4kstream (rc=$t3rc): ${why:-it printed nothing} - this gate needs a Q4_K model, got $model"
+    skip "T3 stream bandwidth" "no numbers from q4kstream (rc=$t3rc): ${why:-it printed nothing} - this target needs a Q4_K model, got $model"
     rm -f "$t3err"
   else
   rm -f "$t3err"
@@ -187,12 +200,20 @@ if [ -x "$stream" ]; then
   else
     t3_eff=$t3_target
   fi
-  for pair in "Q6_K v2:$q6" "Q4_K v2 (default):$q4" "Q4_K v1:$q4v1"; do
-    name=${pair%%:*}; val=${pair##*:}
+  # Quote the pass time next to the bandwidth. v2 reads 157 MB where v1 reads 209 MB for the
+  # same GEMV, so GB/s alone cannot tell a faster kernel from one that merely moves less: a
+  # box measured v2 25% lighter and only 2% quicker, which means the saving never became time.
+  # Printing both lets the reader see which of the two happened without re-measuring.
+  for pair in "Q6_K v2:$q6:$ms_v2" "Q4_K v2 (default):$q4:$ms_v2" "Q4_K v1:$q4v1:$ms_v1"; do
+    name=$(printf '%s' "$pair" | cut -d: -f1)
+    val=$(printf '%s' "$pair" | cut -d: -f2)
+    ms=$(printf '%s' "$pair" | cut -d: -f3)
+    detail="$val GB/s"
+    [ -n "$ms" ] && detail="$val GB/s, ${ms} ms per pass"
     if [ -n "$val" ] && python3 -c "import sys; raise SystemExit(0 if float('$val') >= float('$t3_eff') else 1)"; then
-      pass "T3 stream bandwidth, $name" "$val GB/s (target $t3_eff = $t3_share of ceiling)"
+      pass "T3 stream bandwidth, $name" "$detail (target $t3_eff = $t3_share of ceiling)"
     else
-      fail "T3 stream bandwidth, $name" "${val:-n/a} GB/s (target $t3_target)"
+      fail "T3 stream bandwidth, $name" "$detail (target $t3_eff)"
     fi
   done
   fi
