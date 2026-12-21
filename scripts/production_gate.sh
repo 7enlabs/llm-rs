@@ -164,6 +164,27 @@ if [ -x "$stream" ]; then
   # ceiling.
   q4=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v2 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
   q4v1=$(printf '%s\n' "$out" | grep -E '^round' | grep -oE 'v1 +[0-9.]+ GB/s real' | grep -oE '[0-9.]+' | sort -rn | head -1)
+  # ms per pass and MB read, so the reader can tell a slow kernel from a narrow one before
+  # calling a low GB/s a regression. Measured on q4k.gguf: v1 14.80 ms over 209 MB, v2
+  # 14.60 ms over 157 MB, which is the same wall time with 25% fewer bytes, not a slow
+  # kernel. Published GB/s alone made that read backwards once.
+  read_pair=$(printf '%s\n' "$out" | python3 -c '
+import re, sys
+best = {"v1": (0.0, 0, 0.0), "v2": (0.0, 0, 0.0)}
+for line in sys.stdin:
+    m = re.search(r"v1 +([\d.]+) GB/s.*v2 +([\d.]+) GB/s.*"
+                  r"\( *([\d.]+) ms vs *([\d.]+) ms per pass, *(\d+) MB vs *(\d+) MB read\)", line)
+    if not m:
+        continue
+    g1, g2, t1, t2, b1, b2 = m.groups()
+    if float(g1) > best["v1"][0]:
+        best["v1"] = (float(g1), int(b1), float(t1))
+    if float(g2) > best["v2"][0]:
+        best["v2"] = (float(g2), int(b2), float(t2))
+print("%.1f %d|%.1f %d" % (best["v2"][2], best["v2"][1], best["v1"][2], best["v1"][1]))
+' 2>/dev/null)
+  q4ms=$(printf '%s' "$read_pair" | cut -d'|' -f1 | awk '{printf "%s ms / %s MB", $1, $2}')
+  q4v1ms=$(printf '%s' "$read_pair" | cut -d'|' -f2 | awk '{printf "%s ms / %s MB", $1, $2}')
   # No numbers at all is not a bandwidth of zero, it is the wrong model or a broken probe. The
   # first attempt at this gate ran on an Q8_0 file and printed three `n/a GB/s  (target 26)`
   # failures that named neither the model nor the reason. Quote the probe instead.
@@ -189,10 +210,17 @@ if [ -x "$stream" ]; then
   fi
   for pair in "Q6_K v2:$q6" "Q4_K v2 (default):$q4" "Q4_K v1:$q4v1"; do
     name=${pair%%:*}; val=${pair##*:}
+    case "$name" in
+      "Q4_K v2 (default)") extra=", ${q4ms:-no timing}" ;;
+      "Q4_K v1") extra=", ${q4v1ms:-no timing}" ;;
+      *) extra="" ;;
+    esac
     if [ -n "$val" ] && python3 -c "import sys; raise SystemExit(0 if float('$val') >= float('$t3_eff') else 1)"; then
-      pass "T3 stream bandwidth, $name" "$val GB/s (target $t3_eff = $t3_share of ceiling)"
+      pass "T3 stream bandwidth, $name" "$val GB/s$extra (target $t3_eff = $t3_share of ceiling)"
     else
-      fail "T3 stream bandwidth, $name" "${val:-n/a} GB/s (target $t3_target)"
+      # Same number the pass branch prints. The comparison is against t3_eff, so quoting
+      # t3_target here showed a reader two different bars for one check.
+      fail "T3 stream bandwidth, $name" "${val:-n/a} GB/s$extra (target ${t3_eff:-$t3_target})"
     fi
   done
   fi
