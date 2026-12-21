@@ -389,6 +389,36 @@ mod tests {
     use super::*;
     use crate::packed::pack_q8_0;
 
+    /// Whether this machine can run the kernel at all, asked once per test process.
+    ///
+    /// These tests used to assert `try_gemv(..).expect("cuda feature is on but the GEMV did not
+    /// run")`, which is correct on a machine with a card and a failure on a machine without one.
+    /// `--features cuda` is a build option, not a promise that a GPU is attached: a laptop, a CI
+    /// container, and any box doing a cross-check have the feature on and no device. Failing there
+    /// says "your machine is not this one", which is not what a test is for.
+    ///
+    /// It is deliberately not a `#[ignore]`: with a device present these run, and they fail loudly
+    /// if the kernel does not. The skip is the absence of a device, detected rather than assumed.
+    fn device_ready() -> bool {
+        if unsafe { init() }.is_ok() {
+            return true;
+        }
+        // A GPU runner sets this, so "no device" cannot quietly become "nothing was checked" there:
+        // the whole point of running on a card is that these assertions run. Unset, as on every
+        // machine without one, the skip is reported and the rest of the suite still has meaning.
+        if std::env::var("LLM_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+            panic!(
+                "LLM_RS_REQUIRE_CUDA=1 but no usable CUDA device initialised, so the GEMV parity \
+                 tests cannot run: this machine is supposed to have a card"
+            );
+        }
+        eprintln!(
+            "cuda: no usable device on this machine, so the GEMV parity tests are skipped; \
+             the kernel is unverified here, not proven wrong"
+        );
+        false
+    }
+
     /// The default build repacks Q8_0 into the four-row layout, so `Mat::Q8x4` is what
     /// the backend sees in a normal run. Accepting only `Mat::Q8` left the GPU idle at
     /// 0 MiB VRAM with no error until that arm was added.
@@ -492,6 +522,9 @@ mod tests {
 
     #[test]
     fn q8_gemv_is_exact_without_cancellation() {
+        if !device_ready() {
+            return;
+        }
         let (rows, cols) = (1024, 1024);
         let mat = Mat::Q8(pack_q8_0(
             &q8_bytes(rows, cols, rows % 31, true),
@@ -503,6 +536,9 @@ mod tests {
 
     #[test]
     fn q8x4_gemv_is_exact_without_cancellation() {
+        if !device_ready() {
+            return;
+        }
         let (rows, cols) = (1024, 1024);
         let raw = q8_bytes(rows, cols, cols % 17, true);
         let mat = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols));
@@ -545,6 +581,9 @@ mod tests {
 
     #[test]
     fn both_paths_stay_inside_the_fp32_summation_bound() {
+        if !device_ready() {
+            return;
+        }
         let (rows, cols) = (1024, 1024);
         let raw = q8_bytes(rows, cols, cols % 29, false);
         let act_q = crate::quant::quantize(&activation(cols, rows % 89, false));
