@@ -242,10 +242,11 @@ impl Device {
     }
 
     unsafe fn run(&mut self, m: &Mat, act: &ActQ8) -> Result<Vec<f32>, String> {
-        let Mat::Q8(p) = m else {
-            return Err("Ascend backend currently supports Q8 only".into());
+        let (rows, cols, key) = match m {
+            Mat::Q8(p) => (p.rows, p.cols, p.q.as_ptr() as usize),
+            Mat::Q8x4(p) => (p.rows, p.cols, p.q.as_ptr() as usize),
+            _ => return Err("Ascend backend supports Q8_0 layouts only".into()),
         };
-        let (rows, cols) = (p.rows, p.cols);
         if cols == 0
             || rows == 0
             || cols % 32 != 0
@@ -255,13 +256,25 @@ impl Device {
             return Err("invalid Q8 GEMV shape".into());
         }
 
-        let key = p.q.as_ptr() as usize;
         if !self.weights.contains_key(&key) {
+            // Either layout dequantises to the same f32 upload; only the unpacking differs.
             let mut w = vec![0f32; rows * cols];
-            for r in 0..rows {
-                for k in 0..cols {
-                    w[r * cols + k] = p.q[r * cols + k] as f32 * p.scales[r * (cols / 32) + k / 32];
+            match m {
+                Mat::Q8(p) => {
+                    let bpr = cols / 32;
+                    for r in 0..rows {
+                        for k in 0..cols {
+                            w[r * cols + k] = p.q[r * cols + k] as f32 * p.scales[r * bpr + k / 32];
+                        }
+                    }
                 }
+                Mat::Q8x4(p) => {
+                    for r in 0..rows {
+                        let row = crate::packed4::row_x4(p, r);
+                        w[r * cols..(r + 1) * cols].copy_from_slice(&row);
+                    }
+                }
+                _ => return Err("Ascend backend supports Q8_0 layouts only".into()),
             }
             let mut dw = std::ptr::null_mut();
             if (self.api.malloc)(&mut dw, w.len() * 4, MEM_HUGE_FIRST) != 0 {
@@ -415,10 +428,32 @@ impl Device {
     }
 }
 
+/// Does the NPU path know this layout?
+///
+/// Two, for the same reason as the CUDA backend: the loader repacks Q8_0 into `Mat::Q8x4`
+/// unless `LLM_RS_NO_REPACK` is set, so a check for `Mat::Q8` alone sends every matvec of a
+/// normal model to the CPU while still looking like a working backend. The CUDA side had
+/// exactly this defect and it cost three rounds of measurements that were CPU against CPU.
+pub fn supports(m: &Mat) -> bool {
+    matches!(m, Mat::Q8(_) | Mat::Q8x4(_))
+}
+
+static DEVICE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DEVICE_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `(executed on the NPU, handed back to the CPU)` since process start.
+pub fn device_runs() -> (usize, usize) {
+    (
+        DEVICE_RUNS.load(std::sync::atomic::Ordering::Relaxed),
+        DEVICE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// One Q8 decode mat-vec on the NPU, or `None` when the layout, the libraries or the
 /// device are not there. `None` is the normal answer on a machine without an Ascend NPU.
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
-    if !matches!(m, Mat::Q8(_)) {
+    if !supports(m) {
+        DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     let mut guard = DEVICE.lock().ok()?;
@@ -429,11 +464,21 @@ pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
         }
         *guard = Some(res);
     }
-    let device = guard.as_mut()?.as_mut().ok()?;
+    let device = match guard.as_mut() {
+        Some(Ok(d)) => d,
+        _ => {
+            DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    };
     match unsafe { device.run(m, act) } {
-        Ok(v) => Some(v),
+        Ok(v) => {
+            DEVICE_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(v)
+        }
         Err(e) => {
             eprintln!("llm-rs ascend: fallback ({e})");
+            DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             None
         }
     }
@@ -457,4 +502,70 @@ pub fn soc_name() -> Option<String> {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q8_bytes(rows: usize, cols: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+        for r in 0..rows {
+            for b in 0..cols / 32 {
+                raw.extend_from_slice(&[0x00, 0x3C]); // f16 1.0
+                for i in 0..32 {
+                    raw.push((((r * cols + b * 32 + i) * 7) % 61) as i8 as u8);
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn the_npu_path_accepts_both_q8_layouts() {
+        // The loader repacks Q8_0 into Q8x4 by default, so matching Mat::Q8 alone left the
+        // NPU idle on every normal model. Same defect as cuda.rs, same fix.
+        let raw = q8_bytes(4, 64);
+        let plain = Mat::Q8(crate::packed::pack_q8_0(&raw, 4, 64));
+        let packed = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, 4, 64));
+        assert!(supports(&plain), "plain Q8 must be accepted");
+        assert!(supports(&packed), "repacked Q8x4 must be accepted");
+        assert!(
+            !supports(&Mat::F32 {
+                data: vec![0.0; 8],
+                rows: 2,
+                cols: 4
+            }),
+            "F32 has no NPU kernel yet"
+        );
+    }
+
+    #[test]
+    fn both_q8_layouts_dequantise_to_the_same_rows() {
+        let (rows, cols) = (4usize, 64usize);
+        let raw = q8_bytes(rows, cols);
+        let plain = crate::packed::pack_q8_0(&raw, rows, cols);
+        let packed = crate::packed4::pack_q8_0_x4(&raw, rows, cols);
+        for r in 0..rows {
+            let a: Vec<f32> = (0..cols)
+                .map(|k| plain.q[r * cols + k] as f32 * plain.scales[r * (cols / 32) + k / 32])
+                .collect();
+            let b = crate::packed4::row_x4(&packed, r);
+            assert_eq!(a.len(), b.len());
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "row {r} element {i}: {x} vs {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_counters_start_at_zero_without_hardware() {
+        // Nothing ran, so nothing may claim to have run. This is the number #414 will need
+        // to prove the NPU executed something, exactly as #479 did for CUDA.
+        let (ran, missed) = device_runs();
+        assert_eq!(ran, 0, "no NPU executed anything in this test process");
+        //  is a usize, so it cannot be negative; the point of reading it is that the
+        // pair is obtainable at all before any hardware exists.
+        let _ = missed;
+    }
 }
