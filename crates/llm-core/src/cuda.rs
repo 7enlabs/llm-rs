@@ -509,28 +509,76 @@ mod tests {
         assert_structural(&mat, "Q8x4");
     }
 
+    /// Per-row sum of |term| in f64. This is the quantity that decides how much
+    /// rounding a dot product can accumulate, so it is what the tolerance is measured
+    /// against. A fixture with heavy cancellation has a large bound even when the
+    /// answer is small, and a flat relative threshold then calls correct arithmetic
+    /// wrong: on a T4 the GPU came out at 1.146e-3 on a row whose |sum| was 23122,
+    /// which is inside the error the fp32 sum of that row can make.
+    fn row_abs_sums(bytes: &[u8], rows: usize, cols: usize, act: &[f32]) -> Vec<f64> {
+        let bpr = cols / 32;
+        let mut out = vec![0f64; rows];
+        for (r, slot) in out.iter_mut().enumerate() {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 34;
+                let d = crate::dequant::f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+                    as f64;
+                let mut acc = 0f64;
+                for i in 0..32 {
+                    acc += (bytes[off + 2 + i] as i8 as f64 * act[b * 32 + i] as f64).abs();
+                }
+                *slot += acc * d.abs();
+            }
+        }
+        out
+    }
+
+    /// fp32 summation error for one row of `cols` products: `gamma_n * sum|term|` with
+    /// `gamma_n = n*eps/(1 - n*eps)` and eps = 2^-24. The factor 4 covers the split
+    /// accumulators both implementations use instead of one straight running sum.
+    fn error_bound(abs_sum: f64, cols: usize) -> f64 {
+        let eps = f64::from(f32::EPSILON) / 2.0;
+        let n = cols as f64;
+        let gamma = n * eps / (1.0 - n * eps);
+        4.0 * gamma * abs_sum
+    }
+
     #[test]
-    fn both_paths_track_the_f64_reference_with_mixed_signs() {
+    fn both_paths_stay_inside_the_fp32_summation_bound() {
         let (rows, cols) = (1024, 1024);
         let raw = q8_bytes(rows, cols, cols % 29, false);
         let act_q = crate::quant::quantize(&activation(cols, rows % 89, false));
         let act_deq = crate::quant::dequantize(&act_q);
         let want = reference_f64(&raw, rows, cols, &act_deq);
+        let abs_sum = row_abs_sums(&raw, rows, cols, &act_deq);
 
         let q8 = Mat::Q8(pack_q8_0(&raw, rows, cols));
         let q8x4 = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols));
         let to_f64 = |v: Vec<f32>| v.into_iter().map(|x| x as f64).collect::<Vec<_>>();
         let gpu = to_f64(try_gemv(&q8x4, &act_q).expect("cuda GEMV did not run"));
         let cpu = to_f64(q8.gemv_cpu(&act_q));
-        let (g_err, g_at) = worst_rel(&gpu, &want);
-        let (c_err, c_at) = worst_rel(&cpu, &want);
+
+        let (mut worst_g, mut worst_c, mut at) = (0f64, 0f64, 0usize);
+        for r in 0..rows {
+            let lim = error_bound(abs_sum[r], cols);
+            let g = (gpu[r] - want[r]).abs() / lim;
+            let c = (cpu[r] - want[r]).abs() / lim;
+            if g > worst_g {
+                worst_g = g;
+                at = r;
+            }
+            worst_c = worst_c.max(c);
+            assert!(
+                g <= 1.0 && c <= 1.0,
+                "row {r}: gpu {g:.3} and cpu {c:.3} of the summation bound \
+                 (want {}, gpu {}, cpu {}, bound {lim:.3e})",
+                want[r],
+                gpu[r],
+                cpu[r]
+            );
+        }
         println!(
-            "gpu vs f64 {g_err:.3e} at {g_at} | cpu vs f64 {c_err:.3e} at {c_at} | max |value| {:.4}",
-            want.iter().fold(0f64, |m, v| m.max(v.abs()))
-        );
-        assert!(
-            g_err <= 1e-4 && c_err <= 1e-4,
-            "GPU {g_err:.3e} / CPU {c_err:.3e} against the f64 reference"
+            "share of the summation bound used: gpu {worst_g:.3} (worst row {at}), cpu {worst_c:.3}"
         );
     }
 
