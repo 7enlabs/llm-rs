@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "GEMV benchmark against a real GGUF tensor."
 
+[features]
+# Passthrough so a binary can be built against the device backends:
+#   cargo build --release --features cuda -p llm-bench --bin llm-gen
+# Without these, `--features cuda` on this package is an error and the CUDA
+# backend can only be exercised from llm-core unit tests.
+cuda = ["llm-core/cuda"]
+ascend = ["llm-core/ascend"]
+
 [dependencies]
 llm-core = { path = "../llm-core" }
 
