@@ -168,10 +168,49 @@ unsafe fn init() -> Result<Device, String> {
 
 impl Device {
     unsafe fn run(&mut self, m: &Mat, act: &ActQ8) -> Result<Vec<f32>, String> {
-        let Mat::Q8(p) = m else {
-            return Err("CUDA backend currently supports Q8 only".into());
-        };
-        let (rows, cols) = (p.rows, p.cols);
+        // Both Q8 layouts reach the device. The default build repacks Q8_0 into the
+        // four-row layout at load, so accepting only `Mat::Q8` meant every matvec fell
+        // back to the CPU with the card idle and no error: measured on a T4, `llm-gen`
+        // stayed at 0 MiB VRAM until this arm existed. `LLM_RS_NO_REPACK=1` reached the
+        // GPU only because it is the one setting that keeps `Mat::Q8`.
+        let (rows, cols, key, dequant): (usize, usize, usize, Box<dyn Fn() -> Vec<f32> + '_>) =
+            match m {
+                Mat::Q8(p) => {
+                    let (rows, cols) = (p.rows, p.cols);
+                    (
+                        rows,
+                        cols,
+                        p.q.as_ptr() as usize,
+                        Box::new(move || {
+                            let mut w = vec![0f32; rows * cols];
+                            for r in 0..rows {
+                                for k in 0..cols {
+                                    w[r * cols + k] = p.q[r * cols + k] as f32
+                                        * p.scales[r * (cols / 32) + k / 32];
+                                }
+                            }
+                            w
+                        }),
+                    )
+                }
+                Mat::Q8x4(p) => {
+                    let (rows, cols) = (p.rows, p.cols);
+                    (
+                        rows,
+                        cols,
+                        p.q.as_ptr() as usize,
+                        Box::new(move || {
+                            let mut w = vec![0f32; rows * cols];
+                            for r in 0..rows {
+                                let row = crate::packed4::row_x4(p, r);
+                                w[r * cols..(r + 1) * cols].copy_from_slice(&row);
+                            }
+                            w
+                        }),
+                    )
+                }
+                _ => return Err("CUDA backend supports Q8_0 layouts only".into()),
+            };
         if cols == 0
             || rows == 0
             || cols % 32 != 0
@@ -180,14 +219,8 @@ impl Device {
         {
             return Err("invalid Q8 GEMV shape".into());
         }
-        let key = p.q.as_ptr() as usize;
         if !self.weights.contains_key(&key) {
-            let mut w = vec![0f32; rows * cols];
-            for r in 0..rows {
-                for k in 0..cols {
-                    w[r * cols + k] = p.q[r * cols + k] as f32 * p.scales[r * (cols / 32) + k / 32];
-                }
-            }
+            let w = dequant();
             let mut dw = std::ptr::null_mut();
             if (self.api.malloc)(&mut dw, w.len() * 4) != 0 {
                 return Err("cudaMalloc weights failed".into());
@@ -319,7 +352,7 @@ pub fn device_runs() -> (usize, usize) {
 }
 
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
-    if !matches!(m, Mat::Q8(_)) {
+    if !matches!(m, Mat::Q8(_) | Mat::Q8x4(_)) {
         DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
@@ -356,32 +389,164 @@ mod tests {
     use super::*;
     use crate::packed::pack_q8_0;
 
-    /// Q8_0 blocks built from plain values: f16 scale 1.0 for every block, int8 payloads.
-    fn q8_matrix(rows: usize, cols: usize) -> Mat {
-        let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+    /// The default build repacks Q8_0 into the four-row layout, so `Mat::Q8x4` is what
+    /// the backend sees in a normal run. Accepting only `Mat::Q8` left the GPU idle at
+    /// 0 MiB VRAM with no error until that arm was added.
+    ///
+    /// Two fixtures, because they answer different questions:
+    ///
+    /// - `positive`: every weight and activation is non-negative, so the dot product has
+    ///   no cancellation. A transpose, a wrong stride or a wrong scale index shows up
+    ///   here as a large relative error; fp32 summation-order noise stays near 1e-7.
+    /// - `signed`: what a real model has. Cancellation amplifies rounding, so each path
+    ///   is compared against an f64 reference built from the same int8 payload and f16
+    ///   scales, not against the other fp32 path.
+    fn q8_bytes(rows: usize, cols: usize, vary: usize, positive: bool) -> Vec<u8> {
+        let bpr = cols / 32;
+        let mut raw = Vec::with_capacity(rows * bpr * 34);
         for r in 0..rows {
-            for b in 0..cols / 32 {
-                raw.extend_from_slice(&[0x00, 0x3C]);
+            for b in 0..bpr {
+                // A different positive scale per block: if the reader picks the wrong
+                // scale index, or reads the matrix transposed, the blocks stop agreeing
+                // and the test says so. Built from a float rather than a bit pattern so
+                // the fixture reads as a value, not as an encoded secret.
+                let scale = 0.0625 * (1.0 + ((r * 7 + b * 3 + vary) % 127) as f32);
+                raw.extend_from_slice(&crate::model::f32_to_f16(scale).to_le_bytes());
                 for i in 0..32 {
-                    raw.push((((r * cols + b * 32 + i) * 7) % 61) as i8 as u8);
+                    let v = ((r * 131 + b * 17 + i * 5 + vary) % 255) as i32 - 127;
+                    raw.push((if positive { v.abs() } else { v }) as i8 as u8);
                 }
             }
         }
-        Mat::Q8(pack_q8_0(&raw, rows, cols))
+        raw
+    }
+
+    fn activation(cols: usize, vary: usize, positive: bool) -> Vec<f32> {
+        (0..cols)
+            .map(|i| {
+                let v = (((i * 37 + vary) % 97) as f32 - 48.0) / 13.0;
+                if positive {
+                    v.abs() + 0.01
+                } else {
+                    v
+                }
+            })
+            .collect()
+    }
+
+    /// The same arithmetic in f64, straight from the int8 payload and the f16 scale, so
+    /// it is independent of both fp32 implementations and of their summation order.
+    fn reference_f64(bytes: &[u8], rows: usize, cols: usize, act: &[f32]) -> Vec<f64> {
+        let bpr = cols / 32;
+        let mut out = vec![0f64; rows];
+        for (r, slot) in out.iter_mut().enumerate() {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 34;
+                let d = crate::dequant::f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+                    as f64;
+                let mut acc = 0f64;
+                for i in 0..32 {
+                    acc += bytes[off + 2 + i] as i8 as f64 * act[b * 32 + i] as f64;
+                }
+                *slot += acc * d;
+            }
+        }
+        out
+    }
+
+    fn worst_rel(got: &[f64], want: &[f64]) -> (f64, usize) {
+        let mut worst = 0f64;
+        let mut at = 0usize;
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            let e = (g - w).abs() / (1.0 + w.abs());
+            if e > worst {
+                worst = e;
+                at = i;
+            }
+        }
+        (worst, at)
+    }
+
+    fn gemv(mat: &Mat, positive: bool) -> (Vec<f64>, Vec<f64>) {
+        let act = crate::quant::quantize(&activation(mat.cols(), mat.rows() % 89, positive));
+        let gpu = try_gemv(mat, &act).expect("cuda feature is on but the GEMV did not run");
+        let cpu = mat.gemv_cpu(&act);
+        (
+            gpu.iter().map(|v| *v as f64).collect(),
+            cpu.iter().map(|v| *v as f64).collect(),
+        )
+    }
+
+    fn assert_structural(mat: &Mat, tag: &str) {
+        let (gpu, cpu) = gemv(mat, true);
+        let (g, at) = worst_rel(&gpu, &cpu);
+        assert!(
+            g <= 1e-6,
+            "{tag}: gpu vs cpu {g:.3e} at row {at} (gpu {}, cpu {}) rows={} cols={}",
+            gpu[at],
+            cpu[at],
+            mat.rows(),
+            mat.cols()
+        );
     }
 
     #[test]
-    fn q8_gemv_matches_cpu_when_cuda_is_present() {
-        let (rows, cols) = (3, 256);
-        let mat = q8_matrix(rows, cols);
-        let x: Vec<f32> = (0..cols)
-            .map(|i| ((i * 13 % 31) as f32 - 15.0) / 8.0)
-            .collect();
-        let act = crate::quant::quantize(&x);
-        let gpu = try_gemv(&mat, &act).expect("cuda feature is on but the Q8 GEMV did not run");
-        let cpu = mat.gemv_cpu(&act);
-        for (g, c) in gpu.iter().zip(cpu.iter()) {
-            assert!((g - c).abs() <= 2e-5 * (1.0 + c.abs()), "CUDA {g} CPU {c}");
-        }
+    fn q8_gemv_is_exact_without_cancellation() {
+        let (rows, cols) = (1024, 1024);
+        let mat = Mat::Q8(pack_q8_0(
+            &q8_bytes(rows, cols, rows % 31, true),
+            rows,
+            cols,
+        ));
+        assert_structural(&mat, "Q8");
+    }
+
+    #[test]
+    fn q8x4_gemv_is_exact_without_cancellation() {
+        let (rows, cols) = (1024, 1024);
+        let raw = q8_bytes(rows, cols, cols % 17, true);
+        let mat = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols));
+        assert_structural(&mat, "Q8x4");
+    }
+
+    #[test]
+    fn both_paths_track_the_f64_reference_with_mixed_signs() {
+        let (rows, cols) = (1024, 1024);
+        let raw = q8_bytes(rows, cols, cols % 29, false);
+        let act_q = crate::quant::quantize(&activation(cols, rows % 89, false));
+        let act_deq = crate::quant::dequantize(&act_q);
+        let want = reference_f64(&raw, rows, cols, &act_deq);
+
+        let q8 = Mat::Q8(pack_q8_0(&raw, rows, cols));
+        let q8x4 = Mat::Q8x4(crate::packed4::pack_q8_0_x4(&raw, rows, cols));
+        let to_f64 = |v: Vec<f32>| v.into_iter().map(|x| x as f64).collect::<Vec<_>>();
+        let gpu = to_f64(try_gemv(&q8x4, &act_q).expect("cuda GEMV did not run"));
+        let cpu = to_f64(q8.gemv_cpu(&act_q));
+        let (g_err, g_at) = worst_rel(&gpu, &want);
+        let (c_err, c_at) = worst_rel(&cpu, &want);
+        println!(
+            "gpu vs f64 {g_err:.3e} at {g_at} | cpu vs f64 {c_err:.3e} at {c_at} | max |value| {:.4}",
+            want.iter().fold(0f64, |m, v| m.max(v.abs()))
+        );
+        assert!(
+            g_err <= 1e-4 && c_err <= 1e-4,
+            "GPU {g_err:.3e} / CPU {c_err:.3e} against the f64 reference"
+        );
+    }
+
+    /// `pack_q8_0_x4` refuses a row count that is not a multiple of four, so the four-row
+    /// layout has no tail to get wrong. Pinned here so a future tail path cannot land
+    /// without coverage of its own.
+    #[test]
+    fn the_four_row_layout_rejects_a_row_remainder() {
+        let (rows, cols) = (1023, 1024);
+        let raw = q8_bytes(rows, cols, rows % 37, true);
+        let caught = std::panic::catch_unwind(|| {
+            crate::packed4::pack_q8_0_x4(&raw, rows, cols);
+        });
+        assert!(
+            caught.is_err(),
+            "1023 rows must not pack into the four-row layout"
+        );
     }
 }
