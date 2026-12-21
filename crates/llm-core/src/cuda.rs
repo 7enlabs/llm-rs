@@ -166,12 +166,43 @@ unsafe fn init() -> Result<Device, String> {
     })
 }
 
+/// Does the device path know this layout?
+///
+/// Two layouts, not one: the loader repacks Q8_0 into `Mat::Q8x4` by default, so a check
+/// for `Mat::Q8` alone sends every matvec of a normal model to the CPU while still looking
+/// like a working backend. That is exactly what `[cuda gemv on device 0, fell back 3349]`
+/// was reporting before this function existed.
+pub fn supports(m: &Mat) -> bool {
+    matches!(m, Mat::Q8(_) | Mat::Q8x4(_))
+}
+
+/// Rows, columns, cache key and the weights as f32, for either packable Q8 layout.
+fn weights_f32(m: &Mat) -> Option<(usize, usize, usize, Vec<f32>)> {
+    match m {
+        Mat::Q8(p) => {
+            let bpr = p.cols / 32;
+            let mut w = vec![0f32; p.rows * p.cols];
+            for r in 0..p.rows {
+                for k in 0..p.cols {
+                    w[r * p.cols + k] = p.q[r * p.cols + k] as f32 * p.scales[r * bpr + k / 32];
+                }
+            }
+            Some((p.rows, p.cols, p.q.as_ptr() as usize, w))
+        }
+        Mat::Q8x4(p) => {
+            let mut w = Vec::with_capacity(p.rows * p.cols);
+            for r in 0..p.rows {
+                w.extend_from_slice(&crate::packed4::row_x4(p, r));
+            }
+            Some((p.rows, p.cols, p.q.as_ptr() as usize, w))
+        }
+        _ => None,
+    }
+}
+
 impl Device {
     unsafe fn run(&mut self, m: &Mat, act: &ActQ8) -> Result<Vec<f32>, String> {
-        let Mat::Q8(p) = m else {
-            return Err("CUDA backend currently supports Q8 only".into());
-        };
-        let (rows, cols) = (p.rows, p.cols);
+        let (rows, cols, key, _) = weights_f32(m).ok_or("CUDA backend: unsupported layout")?;
         if cols == 0
             || rows == 0
             || cols % 32 != 0
@@ -180,14 +211,8 @@ impl Device {
         {
             return Err("invalid Q8 GEMV shape".into());
         }
-        let key = p.q.as_ptr() as usize;
         if !self.weights.contains_key(&key) {
-            let mut w = vec![0f32; rows * cols];
-            for r in 0..rows {
-                for k in 0..cols {
-                    w[r * cols + k] = p.q[r * cols + k] as f32 * p.scales[r * (cols / 32) + k / 32];
-                }
-            }
+            let w = weights_f32(m).ok_or("CUDA backend: unsupported layout")?.3;
             let mut dw = std::ptr::null_mut();
             if (self.api.malloc)(&mut dw, w.len() * 4) != 0 {
                 return Err("cudaMalloc weights failed".into());
@@ -319,7 +344,7 @@ pub fn device_runs() -> (usize, usize) {
 }
 
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
-    if !matches!(m, Mat::Q8(_)) {
+    if !supports(m) {
         DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
@@ -357,7 +382,10 @@ mod tests {
     use crate::packed::pack_q8_0;
 
     /// Q8_0 blocks built from plain values: f16 scale 1.0 for every block, int8 payloads.
-    fn q8_matrix(rows: usize, cols: usize) -> Mat {
+    ///
+    /// One generator for both layouts. Two different byte patterns made the layout
+    /// comparison below meaningless the first time it was written.
+    fn q8_bytes(rows: usize, cols: usize) -> Vec<u8> {
         let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
         for r in 0..rows {
             for b in 0..cols / 32 {
@@ -367,18 +395,91 @@ mod tests {
                 }
             }
         }
-        Mat::Q8(pack_q8_0(&raw, rows, cols))
+        raw
+    }
+
+    fn q8_matrix(rows: usize, cols: usize) -> Mat {
+        Mat::Q8(pack_q8_0(&q8_bytes(rows, cols), rows, cols))
+    }
+
+    /// Same weights in both Q8 layouts: the four-row interleaved pack is bit identical to
+    /// the plain one by construction, and the loader picks it by default.
+    fn q8_matrix_x4(rows: usize, cols: usize) -> Mat {
+        Mat::Q8x4(crate::packed4::pack_q8_0_x4(
+            &q8_bytes(rows, cols),
+            rows,
+            cols,
+        ))
+    }
+
+    #[test]
+    fn the_device_path_accepts_both_q8_layouts() {
+        // The loader repacks Q8_0 into Q8x4 unless LLM_RS_NO_REPACK is set, so a backend
+        // that only matched Mat::Q8 sat idle on every normal model while reporting nothing.
+        let a = q8_matrix(4, 64);
+        let b = q8_matrix_x4(4, 64);
+        assert!(supports(&a), "plain Q8 must be accepted");
+        assert!(supports(&b), "repacked Q8x4 must be accepted");
+        let f32m = Mat::F32 {
+            data: vec![0f32; 8],
+            rows: 2,
+            cols: 4,
+        };
+        assert!(!supports(&f32m), "F32 has no device kernel yet");
+    }
+
+    #[test]
+    fn the_two_q8_layouts_agree_on_the_cpu() {
+        let (rows, cols) = (4usize, 128usize);
+        let a = q8_matrix(rows, cols);
+        let b = q8_matrix_x4(rows, cols);
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 7 % 23) as f32 - 11.0) / 5.0)
+            .collect();
+        let act = crate::quant::quantize(&x);
+        // `to_f32` only covers the layouts that need requantising, so compare rows instead.
+        let flat = |m: &Mat| -> Vec<f32> {
+            let mut v = Vec::new();
+            for r in 0..m.rows() {
+                v.extend_from_slice(&m.row(r));
+            }
+            v
+        };
+        let (ha, hb) = (flat(&a), flat(&b));
+        assert_eq!(ha.len(), hb.len());
+        for (i, (u, v)) in ha.iter().zip(hb.iter()).enumerate() {
+            assert_eq!(u.to_bits(), v.to_bits(), "element {i}: {u} vs {v}");
+        }
+        let (ga, gb) = (a.gemv_cpu(&act), b.gemv_cpu(&act));
+        for (i, (u, v)) in ga.iter().zip(gb.iter()).enumerate() {
+            assert!(
+                (u - v).abs() <= 2e-5 * (1.0 + u.abs()),
+                "row {i}: {u} vs {v}"
+            );
+        }
     }
 
     #[test]
     fn q8_gemv_matches_cpu_when_cuda_is_present() {
-        let (rows, cols) = (3, 256);
-        let mat = q8_matrix(rows, cols);
+        let (rows, cols) = (4, 256);
+        let mat = q8_matrix_x4(rows, cols);
         let x: Vec<f32> = (0..cols)
             .map(|i| ((i * 13 % 31) as f32 - 15.0) / 8.0)
             .collect();
         let act = crate::quant::quantize(&x);
-        let gpu = try_gemv(&mat, &act).expect("cuda feature is on but the Q8 GEMV did not run");
+        // A CPU box cannot run this. The gate is explicit rather than automatic: on a GPU
+        // machine the harness sets LLM_RS_REQUIRE_CUDA=1, and then a silent fallback is a
+        // failure instead of a skip.
+        let gpu = match try_gemv(&mat, &act) {
+            Some(v) => v,
+            None => {
+                if std::env::var("LLM_RS_REQUIRE_CUDA").is_ok() {
+                    panic!("LLM_RS_REQUIRE_CUDA is set but the Q8 GEMV did not run");
+                }
+                eprintln!("no CUDA device here; Q8 device check skipped");
+                return;
+            }
+        };
         let cpu = mat.gemv_cpu(&act);
         for (g, c) in gpu.iter().zip(cpu.iter()) {
             assert!((g - c).abs() <= 2e-5 * (1.0 + c.abs()), "CUDA {g} CPU {c}");
