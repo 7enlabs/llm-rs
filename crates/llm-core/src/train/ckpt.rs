@@ -29,22 +29,41 @@ fn le64(b: &[u8]) -> u64 {
 }
 
 /// Write weights, moments and the step clock. Returns the bytes written.
+///
+/// The bytes go to a sibling temp file, are flushed to disk, and only then replace the
+/// target by `rename`. Writing straight into the target is what a crashed or killed run
+/// leaves behind as a short file: measured on a Lightning box, a run killed while saving
+/// left a 32768-byte checkpoint where 56088 bytes was the only valid length, and the next
+/// resume failed with "is 32768 bytes, expected 56088". A rename is atomic on the same
+/// filesystem, so a reader sees either the previous complete checkpoint or the new one.
 pub fn save(path: &Path, model: &Model<Layer>, opt: &AdamW) -> io::Result<u64> {
     let weights = model.flatten();
     let (m, v) = opt.state();
     if m.len() != weights.len() || v.len() != weights.len() {
         return Err(bad("optimiser state and weights disagree on size".into()));
     }
-    let mut f = BufWriter::new(File::create(path)?);
-    f.write_all(&MAGIC)?;
-    f.write_all(&VERSION.to_le_bytes())?;
-    f.write_all(&opt.step_count.to_le_bytes())?;
-    f.write_all(&opt.lr.to_le_bytes())?;
-    f.write_all(&(weights.len() as u64).to_le_bytes())?;
-    for x in weights.iter().chain(m.iter()).chain(v.iter()) {
-        f.write_all(&x.to_le_bytes())?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    {
+        let mut f = BufWriter::new(File::create(&tmp)?);
+        f.write_all(&MAGIC)?;
+        f.write_all(&VERSION.to_le_bytes())?;
+        f.write_all(&opt.step_count.to_le_bytes())?;
+        f.write_all(&opt.lr.to_le_bytes())?;
+        f.write_all(&(weights.len() as u64).to_le_bytes())?;
+        for x in weights.iter().chain(m.iter()).chain(v.iter()) {
+            f.write_all(&x.to_le_bytes())?;
+        }
+        f.flush()?;
+        // BufWriter::flush only reaches the OS; the durability that matters here is the
+        // file's contents, so sync them before the rename makes the name point at them.
+        f.get_ref().sync_all()?;
     }
-    f.flush()?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(HEADER + 12 * weights.len() as u64)
 }
 
@@ -130,6 +149,43 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ckpt-tests");
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
+    }
+
+    /// A save must not expose a partially written file under the target name. The old
+    /// writer opened the target directly, so a kill during a save left a short file: a
+    /// Lightning box produced "is 32768 bytes, expected 56088" from exactly that. Here the
+    /// target is pre-populated with a valid checkpoint and the directory is inspected
+    /// after a save, so a leftover temp file or a truncated target is visible.
+    #[test]
+    fn a_save_leaves_no_partial_file_and_replaces_atomically() {
+        let path = tmp("atomic.ckpt");
+        let mut m = model(&cfg());
+        let b = batches();
+        let (_, opt) = run_with(
+            &mut m,
+            &b,
+            &TrainConfig {
+                epochs: 1,
+                ..Default::default()
+            },
+            None,
+        );
+        let opt = opt.expect("a step allocates the optimiser");
+        let n = save(&path, &m, &opt).expect("save");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), n);
+
+        // A reader that opened the old name keeps a complete old file, and after the
+        // rename the name points at a complete new one. The length is the whole contract.
+        save(&path, &m, &opt).expect("save again");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), n);
+
+        // Nothing named "<target>.tmp" may survive a successful save.
+        let mut leftover = path.as_os_str().to_owned();
+        leftover.push(".tmp");
+        assert!(
+            !std::path::Path::new(&leftover).exists(),
+            "a temp file was left behind: {leftover:?}"
+        );
     }
 
     #[test]
