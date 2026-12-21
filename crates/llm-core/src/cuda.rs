@@ -406,7 +406,7 @@ mod tests {
         // A GPU runner sets this, so "no device" cannot quietly become "nothing was checked" there:
         // the whole point of running on a card is that these assertions run. Unset, as on every
         // machine without one, the skip is reported and the rest of the suite still has meaning.
-        if std::env::var("LLM_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+        if crate::config::get().require_cuda {
             panic!(
                 "LLM_RS_REQUIRE_CUDA=1 but no usable CUDA device initialised, so the GEMV parity \
                  tests cannot run: this machine is supposed to have a card"
