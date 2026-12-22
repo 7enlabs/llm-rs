@@ -815,6 +815,21 @@ fn dump_f32(name: &str, v: &[f32]) {
     let _ = std::fs::write(dir.join(name), b);
 }
 
+fn expert_offset(base: u64, expert: usize, per_bytes: usize) -> io::Result<u64> {
+    let delta = expert.checked_mul(per_bytes).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "expert tensor offset overflows")
+    })?;
+    crate::gguf::checked_tensor_start(
+        base,
+        u64::try_from(delta).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expert tensor offset exceeds u64",
+            )
+        })?,
+    )
+}
+
 fn experts(
     g: &Gguf,
     path: &str,
@@ -837,7 +852,7 @@ fn experts(
     if crate::config::get().expert_stream {
         // Read each expert's rows from the file when a token uses them: 64 experts of 1408 by 2048
         // is most of the model, and a token uses 6.
-        let base = g.data_start + info.offset;
+        let base = crate::gguf::checked_tensor_start(g.data_start, info.offset)?;
         let per = info
             .checked_n_elements()
             .and_then(|n| n.checked_div(n_expert as u64))
@@ -846,10 +861,26 @@ fn experts(
         // width of one row, which for a quantised type is cols/block_values * block_size.
         let bs = crate::formats::block_size(info.kind).unwrap_or(0);
         let bv = crate::formats::block_values(info.kind).max(1);
-        let row_bytes = (cols / bv) * bs;
+        let row_bytes = (cols / bv).checked_mul(bs).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "expert row byte size overflows")
+        })?;
         // The step between two experts is in bytes too, not in values.
-        let per_bytes = (per as usize / bv) * bs;
-        if row_bytes == 0 || rows * row_bytes == 0 {
+        let per_bytes = usize::try_from(per)
+            .ok()
+            .and_then(|n| (n / bv).checked_mul(bs))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expert tensor byte size overflows",
+                )
+            })?;
+        let expert_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expert tensor byte size overflows",
+            )
+        })?;
+        if row_bytes == 0 || expert_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{name}: cannot work out the size of one expert row"),
@@ -866,7 +897,7 @@ fn experts(
             out.push(Mat::File(std::sync::Arc::new(crate::model::FileMat {
                 file: std::sync::Arc::clone(&file),
                 map: map.clone(),
-                offset: base + (e * per_bytes) as u64,
+                offset: expert_offset(base, e, per_bytes)?,
                 row_bytes,
                 rows,
                 cols,

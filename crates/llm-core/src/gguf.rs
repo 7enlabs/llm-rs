@@ -182,6 +182,26 @@ fn read_value_at<R: Read>(r: &mut R, t: u32, depth: u32) -> io::Result<Value> {
     })
 }
 
+fn checked_data_start(pos: u64, alignment: u64) -> io::Result<u64> {
+    let units = pos / alignment;
+    let units = if pos.is_multiple_of(alignment) {
+        units
+    } else {
+        units.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "GGUF data alignment overflows")
+        })?
+    };
+    units
+        .checked_mul(alignment)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF data alignment overflows"))
+}
+
+pub(crate) fn checked_tensor_start(data_start: u64, offset: u64) -> io::Result<u64> {
+    data_start
+        .checked_add(offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF tensor offset overflows"))
+}
+
 impl Gguf {
     pub fn open(path: &str) -> io::Result<Gguf> {
         let mut f = File::open(path)?;
@@ -237,7 +257,7 @@ impl Gguf {
             _ => 32,
         };
         let pos = f.stream_position()?;
-        let data_start = pos.div_ceil(alignment) * alignment;
+        let data_start = checked_data_start(pos, alignment)?;
 
         Ok(Gguf {
             version,
@@ -260,7 +280,10 @@ impl Gguf {
             .tensor(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor {name}")))?;
         let mut f = File::open(path)?;
-        f.seek(SeekFrom::Start(self.data_start + t.offset))?;
+        f.seek(SeekFrom::Start(checked_tensor_start(
+            self.data_start,
+            t.offset,
+        )?))?;
         Ok(io::BufReader::with_capacity(1 << 20, f))
     }
 
@@ -286,7 +309,7 @@ impl Gguf {
                 ),
             )
         })?;
-        Ok((self.data_start + t.offset, n))
+        Ok((checked_tensor_start(self.data_start, t.offset)?, n))
     }
 
     /// The tensor as a slice into a map of the same file: no copy, no allocation. The span is
@@ -360,7 +383,59 @@ mod tests {
         b
     }
 
-    // Measured before the bound existed: this 37 byte file asked for 34 GB and the process died
+    #[test]
+    fn aligned_data_start_rejects_overflow() {
+        assert_eq!(checked_data_start(33, 32).unwrap(), 64);
+        let err = checked_data_start(u64::MAX - 10, 16).expect_err("overflow must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("alignment"), "{err}");
+    }
+
+    #[test]
+    fn tensor_span_rejects_offset_overflow() {
+        let gguf = Gguf {
+            version: 3,
+            alignment: 32,
+            data_start: u64::MAX - 7,
+            kv: BTreeMap::new(),
+            tensors: vec![TensorInfo {
+                name: "x".into(),
+                dims: vec![1],
+                type_id: 0,
+                kind: "F32",
+                offset: 8,
+            }],
+        };
+        let err = gguf.tensor_span("x").expect_err("offset must not wrap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("offset"), "{err}");
+    }
+
+    #[test]
+    fn tensor_reader_rejects_offset_overflow_before_seek() {
+        let path = write_file("lrs-gguf-offset-reader.bin", &[]);
+        let gguf = Gguf {
+            version: 3,
+            alignment: 32,
+            data_start: u64::MAX - 7,
+            kv: BTreeMap::new(),
+            tensors: vec![TensorInfo {
+                name: "x".into(),
+                dims: vec![1],
+                type_id: 0,
+                kind: "F32",
+                offset: 8,
+            }],
+        };
+        let err = match gguf.tensor_reader(&path, "x") {
+            Ok(_) => panic!("offset overflow must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("offset"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
     // with SIGABRT instead of returning an error.
     #[test]
     fn a_tensor_claiming_more_dimensions_than_ggml_allows_is_refused() {

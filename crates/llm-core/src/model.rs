@@ -177,7 +177,15 @@ impl FileMat {
 
     fn read_row(&self, r: usize, buf: &mut Vec<u8>) -> io::Result<()> {
         buf.resize(self.row_bytes, 0);
-        let at = self.offset + (r * self.row_bytes) as u64;
+        let delta = r
+            .checked_mul(self.row_bytes)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "tensor row offset overflows")
+            })?;
+        let at = self.offset.checked_add(delta).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "tensor row offset overflows")
+        })?;
         self.read_at(buf, at)
     }
 
@@ -6615,8 +6623,53 @@ mod slab_read_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A matrix past the cap reports that it cannot be read in one go, so the caller keeps the row
-    /// path instead of allocating it all.
+    #[test]
+    fn a_row_offset_overflow_is_refused() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/row-offset-test.bin");
+        std::fs::create_dir_all(path.parent().expect("fixture parent")).unwrap();
+        std::fs::write(&path, [0u8]).unwrap();
+        let f = FileMat {
+            file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+            map: None,
+            offset: u64::MAX,
+            row_bytes: 1,
+            rows: 1,
+            cols: 1,
+            kind: "Q8_0".to_string(),
+        };
+        let mut row = Vec::new();
+        let err = f
+            .read_row(1, &mut row)
+            .expect_err("row offset must not wrap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("row offset"), "{err}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_row_offset_rejects_stride_multiplication_overflow() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/row-offset-stride-test.bin");
+        std::fs::create_dir_all(path.parent().expect("fixture parent")).unwrap();
+        std::fs::write(&path, [0u8]).unwrap();
+        let f = FileMat {
+            file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+            map: None,
+            offset: 0,
+            row_bytes: 2,
+            rows: usize::MAX,
+            cols: 1,
+            kind: "Q8_0".to_string(),
+        };
+        let mut row = Vec::new();
+        let err = f
+            .read_row(usize::MAX, &mut row)
+            .expect_err("stride multiplication must not wrap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn a_matrix_past_the_cap_refuses_the_slab() {
         let dir = std::path::Path::new("target/slab-test");
