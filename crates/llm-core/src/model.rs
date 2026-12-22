@@ -1220,12 +1220,10 @@ unsafe fn f32_to_f16_vec_f16c(src: &[f32], dst: &mut Vec<u16>) {
     let spare = dst.spare_capacity_mut();
     while i + 8 <= src.len() {
         let v = _mm256_loadu_ps(src.as_ptr().add(i));
-        let h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        // `_mm256_cvtps_ph` writes the eight halves as two groups of four in lane order.
-        let lo = _mm256_castsi256_si128(h);
-        let hi = _mm256_extracti128_si256(h, 1);
-        _mm_storel_epi64(spare.as_mut_ptr().add(i) as *mut __m128i, lo);
-        _mm_storel_epi64(spare.as_mut_ptr().add(i + 4) as *mut __m128i, hi);
+        // The 256-bit form returns the eight halves packed into one 128-bit register, already in
+        // lane order, so a single 16-byte store is the whole write.
+        let h: __m128i = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(spare.as_mut_ptr().add(i) as *mut __m128i, h);
         i += 8;
     }
     dst.set_len(i);
@@ -7125,7 +7123,7 @@ mod mv_t_tests {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod f16_vec_tests {
-    use super::{f32_to_f16, f32_to_f16_vec};
+    use crate::model::{f32_to_f16, f32_to_f16_vec};
 
     /// The vector path replaced a hand-written scalar converter, so it has to agree with it bit
     /// for bit, including the rounding tie, the subnormal tail and the values that overflow to
