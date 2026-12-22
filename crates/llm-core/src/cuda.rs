@@ -716,7 +716,6 @@ pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
 mod tests {
     use super::*;
     use crate::packed::pack_q8_0;
-    use crate::quant::ActQ8;
 
     /// The default build repacks Q8_0 into the four-row layout, so `Mat::Q8x4` is what
     /// the backend sees in a normal run. Accepting only `Mat::Q8` left the GPU idle at
