@@ -41,7 +41,7 @@ NEW_LITERAL_LIMIT = 3
 
 ASSERT_RE = re.compile(r"assert(?:_eq|_ne)?!\s*\(")
 TEST_FN_RE = re.compile(r"#\[(?:tokio::)?test\]")
-LITERAL_RE = re.compile(r'"((?:[^"\\\n]|\\.){%d,})"' % MIN_LITERAL_LEN)
+LITERAL_RE = re.compile(rf'"((?:[^"\\\n]|\\.){{{MIN_LITERAL_LEN},}})"')
 FLOAT_RE = re.compile(r"\b\d+\.\d{4,}\b")
 
 # `assert_eq!("X", "X")`: hai vế giống hệt nhau. Test như vậy xanh vô điều kiện, và đây
@@ -55,7 +55,11 @@ def rs_files(*patterns: str) -> list[Path]:
     seen: dict[str, Path] = {}
     for pattern in patterns:
         out = subprocess.run(
-            ["git", "ls-files", pattern], cwd=ROOT, capture_output=True, text=True, check=True
+            ["git", "ls-files", pattern],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.split()
         for p in out:
             seen[p] = ROOT / p
@@ -137,7 +141,9 @@ def measure() -> dict:
             asserts += len(ASSERT_RE.findall(text))
             body = split_test_blocks(text) or text
             test_literals |= literals_in(body)
-            self_compare += [f"{p.as_posix()}: {m.group(1)}" for m in SELF_COMPARE_RE.finditer(text)]
+            self_compare += [
+                f"{p.as_posix()}: {m.group(1)}" for m in SELF_COMPARE_RE.finditer(text)
+            ]
         else:
             src_bodies.append(strip_test_module(text))
             at = text.find("#[cfg(test)]")
@@ -148,7 +154,8 @@ def measure() -> dict:
                 body = split_test_blocks(tail) or tail
                 test_literals |= literals_in(body)
                 self_compare += [
-                    f"{p.as_posix()}: {m.group(1)}" for m in SELF_COMPARE_RE.finditer(tail)
+                    f"{p.as_posix()}: {m.group(1)}"
+                    for m in SELF_COMPARE_RE.finditer(tail)
                 ]
 
     shared = sorted(lit for lit in test_literals if any(lit in b for b in src_bodies))
@@ -213,13 +220,13 @@ def main() -> int:
     new_literals = [x for x in cur["literals"] if x not in known]
     if len(new_literals) >= NEW_LITERAL_LIMIT:
         failed.append(
-            "literal mới xuất hiện ở cả test và src (%d cái): %s"
-            % (len(new_literals), ", ".join(repr(x) for x in new_literals[:5]))
+            f"literal mới xuất hiện ở cả test và src ({len(new_literals)} cái): "
+            + ", ".join(repr(x) for x in new_literals[:5])
         )
     elif new_literals:
         print(
-            "note: literal mới, chỉ nêu tên (%d): %s"
-            % (len(new_literals), ", ".join(repr(x) for x in new_literals[:5]))
+            f"note: literal mới, chỉ nêu tên ({len(new_literals)}): "
+            + ", ".join(repr(x) for x in new_literals[:5])
         )
 
     # Luật 4: literal lạ chỉ nằm trong src, không có trong test. Một cái là chuyện
@@ -228,8 +235,8 @@ def main() -> int:
     new_src = [x for x in cur["src_literals"] if x not in known_src]
     if len(new_src) >= NEW_LITERAL_LIMIT:
         failed.append(
-            "literal lạ mới chỉ nằm trong src (%d cái): %s"
-            % (len(new_src), ", ".join(repr(x) for x in new_src[:5]))
+            f"literal lạ mới chỉ nằm trong src ({len(new_src)} cái): "
+            + ", ".join(repr(x) for x in new_src[:5])
         )
 
     if failed:
