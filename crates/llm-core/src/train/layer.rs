@@ -776,6 +776,98 @@ mod layer_tests {
         }
     }
 
+    #[test]
+    fn threaded_expert_forward_with_lora_matches_serial() {
+        let (d, d_hid) = (67usize, 4099usize);
+        let mk = |seed: u64, din: usize, dout: usize| crate::lora::Update {
+            name: "exp".into(),
+            rank: 2,
+            d_in: din,
+            d_out: dout,
+            scale: 1.0,
+            a: vals(2 * din, seed, -0.3, 0.3),
+            b: vals(dout * 2, seed + 40, -0.3, 0.3),
+        };
+        let ex = Expert {
+            gate: vals(d_hid * d, 920, -0.5, 0.5),
+            up: vals(d_hid * d, 921, -0.5, 0.5),
+            down: vals(d * d_hid, 922, -0.5, 0.5),
+            lora: Some(Box::new([
+                mk(930, d, d_hid),
+                mk(931, d, d_hid),
+                mk(932, d_hid, d),
+            ])),
+        };
+        let x = vals(d, 933, -1.0, 1.0);
+        let serial = expert_forward_with_threads(&x, &ex, d, d_hid, 1);
+        let parallel = expert_forward_with_threads(&x, &ex, d, d_hid, 4);
+        for (o, (actual, expected)) in parallel.iter().zip(&serial).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "output row {o}");
+        }
+    }
+
+    #[test]
+    fn layer_forward_expert_output_matches_one_worker() {
+        let (d, n_head, d_hid, n_expert) = (1024usize, 8usize, 1536usize, 2usize);
+        let layer = Layer {
+            d,
+            d_hid,
+            eps: 1e-6,
+            attn: AttnBlock {
+                d,
+                n_head,
+                n_head_kv: n_head,
+                wq: vals(d * d, 940, -0.05, 0.05),
+                wk: vals(d * d, 941, -0.05, 0.05),
+                wv: vals(d * d, 942, -0.05, 0.05),
+                wo: vals(d * d, 943, -0.05, 0.05),
+                rope_base: 10_000.0,
+                rope_interleaved: true,
+                q_norm: None,
+                k_norm: None,
+                lora: None,
+            },
+            norm1: vals(d, 944, 1.0, 1.6),
+            norm2: vals(d, 945, 1.0, 1.6),
+            router: (0..n_expert)
+                .map(|e| vals(d, 946 + e as u64, -0.5, 0.5))
+                .collect(),
+            experts: (0..n_expert)
+                .map(|e| Expert {
+                    gate: vals(d_hid * d, 950 + e as u64, -0.5, 0.5),
+                    up: vals(d_hid * d, 960 + e as u64, -0.5, 0.5),
+                    down: vals(d * d_hid, 970 + e as u64, -0.5, 0.5),
+                    lora: None,
+                })
+                .collect(),
+            top_k: 1,
+            expert_scale: 1.0,
+            shexp: None,
+            resid_scale: 1.0,
+        };
+        assert!(
+            expert_threads(d, d_hid) > 1,
+            "fixture must take the threaded path"
+        );
+        let xs = vec![vals(d, 980, -0.5, 0.5), vals(d, 981, -0.5, 0.5)];
+        let cache = layer.forward(&xs);
+        for i in 0..xs.len() {
+            for (slot, &e) in cache.selected[i].iter().enumerate() {
+                let serial =
+                    expert_forward_with_threads(&cache.hn2[i], &layer.experts[e], d, d_hid, 1);
+                for (c, (actual, expected)) in
+                    cache.expert_out[i][slot].iter().zip(&serial).enumerate()
+                {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "token {i} slot {slot} expert {e} row {c}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Every parameter of a whole layer against a central difference: two norms, the routing, the experts,
     /// and the four attention projections. The residuals are included by construction, because dropping
     /// one changes `dxs` and every norm gradient.
