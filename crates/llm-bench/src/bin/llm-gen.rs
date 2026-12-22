@@ -126,10 +126,10 @@ fn main() {
     #[cfg(all(feature = "cuda", unix))]
     {
         let t = Instant::now();
-        let (mats, bytes) = llm_core::cuda::warm_weights(&model);
-        if mats > 0 {
+        let (visited, uploaded, bytes) = llm_core::cuda::warm_weights(&model);
+        if visited > 0 {
             eprintln!(
-                "[cuda weights uploaded at load: {mats} matrices, {:.0} MiB, {:.2} s]",
+                "[cuda weights at load: {uploaded} of {visited} matrices uploaded, {:.0} MiB, {:.2} s]",
                 bytes as f64 / 1048576.0,
                 t.elapsed().as_secs_f64()
             );

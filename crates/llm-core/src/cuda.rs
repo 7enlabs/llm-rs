@@ -394,15 +394,21 @@ impl Device {
     ///
     /// A zero activation is enough: the upload is keyed by the matrix pointer and does not depend
     /// on the values, so the device ends up holding the same bytes it would after a real matvec.
-    /// Returns the number of matrices touched and the total bytes, which is what the caller reports.
-    pub fn warm_weights(model: &crate::model::Model) -> (usize, usize) {
+    /// Returns `(visited, uploaded, bytes)`: `visited` counts the matrices the walk reached, which
+    /// is what a test can hold to account on a machine with no card, and `uploaded` counts the ones
+    /// the device took.
+    // `vram_bytes` and `try_gemv` are reached from `llm-gen`, which is a separate crate, so the
+    // same helper does not trip dead-code analysis there.
+    pub fn warm_weights(model: &crate::model::Model) -> (usize, usize, usize) {
+        let mut visited = 0usize;
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut touch = |m: &crate::model::Mat| {
             let cols = m.cols();
-            if cols == 0 || cols % 32 != 0 {
+            if cols == 0 || !cols.is_multiple_of(32) {
                 return;
             }
+            visited += 1;
             let act = ActQ8 {
                 q: vec![0i8; cols],
                 d: vec![1.0f32; cols / 32],
@@ -422,7 +428,7 @@ impl Device {
                 touch(m);
             }
         }
-        (count, bytes)
+        (visited, count, bytes)
     }
 
     #[cfg(test)]
@@ -1118,6 +1124,40 @@ mod batched_tests {
         }
         if compared == 0 {
             eprintln!("no device in this build: batched parity was not exercised");
+        }
+    }
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+
+    /// The walk has to reach every weight, and it has to say so on a machine with no card: on a
+    /// model whose matrices are f32 the device refuses all of them, so `uploaded` is zero while
+    /// `visited` still counts what the warm-up looked at. Without the visited count this test
+    /// would pass on a walk that touched nothing.
+    #[test]
+    fn warm_weights_visits_every_weight_in_the_model() {
+        let n_embd = 32;
+        let model = crate::model::tests::tiny_llama_sized(n_embd, 2, 4, 32);
+        let (visited, uploaded, bytes) = warm_weights(&model);
+        let layers = model.layers.len();
+        assert_eq!(
+            visited,
+            layers * 7,
+            "warm-up must reach the seven matrices in each of the {layers} layers, plus the head"
+        );
+        let zero = ActQ8 {
+            q: vec![0i8; n_embd],
+            d: vec![1.0f32; n_embd / 32],
+            ..Default::default()
+        };
+        if try_gemv(&model.tok_embd, &zero).is_none() {
+            assert_eq!(
+                (uploaded, bytes),
+                (0, 0),
+                "no device means nothing was uploaded"
+            );
         }
     }
 }
