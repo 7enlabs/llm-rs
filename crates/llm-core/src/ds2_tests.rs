@@ -165,6 +165,19 @@ fn yarn_rope_keeps_the_norm() {
 }
 
 #[test]
+fn expert_offset_rejects_base_overflow() {
+    assert_eq!(expert_offset(100, 2, 16).unwrap(), 132);
+    let err = expert_offset(u64::MAX, 1, 1).expect_err("base overflow must be refused");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn expert_offset_rejects_stride_overflow() {
+    let err = expert_offset(0, usize::MAX, 2).expect_err("stride overflow must be refused");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
 fn a_bad_expert_count_is_an_error_not_a_panic() {
     // 3 experts declared but the tensor carries 4 means the split would misalign every row.
     assert_eq!(cfg().n_expert, 4);
