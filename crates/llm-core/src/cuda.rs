@@ -381,55 +381,6 @@ impl Device {
 
     /// Let a test choose the storage without a process-wide env var, since `init`
     /// reads it once. Only compiled for tests.
-    /// Pay the first-touch cost of every weight before the first token.
-    ///
-    /// A Q8 weight reaches the device only when `run` first sees it, and that first sight costs a
-    /// dequantise of the whole matrix plus `cudaMalloc` plus `cudaMemcpy`. Measured on a T4 with
-    /// `Qwen3-0.6B-Q8_0.gguf`, prefill is flat in prompt length because of it: 2.17 s for a one
-    /// token prompt and 2.38 s for nineteen, against 0.07 s to 1.01 s on the CPU over the same
-    /// range. llama.cpp charges the same work once at load and its prompt eval is 30.69 ms.
-    ///
-    /// The cost does not change with prompt length, so it belongs at load, where a caller can
-    /// print it once, instead of in whichever prefill happens to arrive first.
-    ///
-    /// A zero activation is enough: the upload is keyed by the matrix pointer and does not depend
-    /// on the values, so the device ends up holding the same bytes it would after a real matvec.
-    /// Returns `(visited, uploaded, bytes)`: `visited` counts the matrices the walk reached, which
-    /// is what a test can hold to account on a machine with no card, and `uploaded` counts the ones
-    /// the device took.
-    // `vram_bytes` and `try_gemv` are reached from `llm-gen`, which is a separate crate, so the
-    // same helper does not trip dead-code analysis there.
-    pub fn warm_weights(model: &crate::model::Model) -> (usize, usize, usize) {
-        let mut visited = 0usize;
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        let mut touch = |m: &crate::model::Mat| {
-            let cols = m.cols();
-            if cols == 0 || !cols.is_multiple_of(32) {
-                return;
-            }
-            visited += 1;
-            let act = ActQ8 {
-                q: vec![0i8; cols],
-                d: vec![1.0f32; cols / 32],
-                ..Default::default()
-            };
-            if try_gemv(m, &act).is_some() {
-                count += 1;
-                bytes += m.read_bytes();
-            }
-        };
-        touch(&model.tok_embd);
-        if let Some(o) = &model.output {
-            touch(o);
-        }
-        for l in &model.layers {
-            for m in [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down] {
-                touch(m);
-            }
-        }
-        (visited, count, bytes)
-    }
 
     #[cfg(test)]
     pub(crate) fn set_f16_for_test(&mut self, on: bool) {
@@ -1126,6 +1077,56 @@ mod batched_tests {
             eprintln!("no device in this build: batched parity was not exercised");
         }
     }
+}
+
+/// Pay the first-touch cost of every weight before the first token.
+///
+/// A Q8 weight reaches the device only when `run` first sees it, and that first sight costs a
+/// dequantise of the whole matrix plus `cudaMalloc` plus `cudaMemcpy`. Measured on a T4 with
+/// `Qwen3-0.6B-Q8_0.gguf`, prefill is flat in prompt length because of it: 2.17 s for a one
+/// token prompt and 2.38 s for nineteen, against 0.07 s to 1.01 s on the CPU over the same
+/// range. llama.cpp charges the same work once at load and its prompt eval is 30.69 ms.
+///
+/// The cost does not change with prompt length, so it belongs at load, where a caller can
+/// print it once, instead of in whichever prefill happens to arrive first.
+///
+/// A zero activation is enough: the upload is keyed by the matrix pointer and does not depend
+/// on the values, so the device ends up holding the same bytes it would after a real matvec.
+/// Returns `(visited, uploaded, bytes)`: `visited` counts the matrices the walk reached, which
+/// is what a test can hold to account on a machine with no card, and `uploaded` counts the ones
+/// the device took.
+// `vram_bytes` and `try_gemv` are reached from `llm-gen`, which is a separate crate, so the
+// same helper does not trip dead-code analysis there.
+pub fn warm_weights(model: &crate::model::Model) -> (usize, usize, usize) {
+    let mut visited = 0usize;
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    let mut touch = |m: &crate::model::Mat| {
+        let cols = m.cols();
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return;
+        }
+        visited += 1;
+        let act = ActQ8 {
+            q: vec![0i8; cols],
+            d: vec![1.0f32; cols / 32],
+            ..Default::default()
+        };
+        if try_gemv(m, &act).is_some() {
+            count += 1;
+            bytes += m.read_bytes();
+        }
+    };
+    touch(&model.tok_embd);
+    if let Some(o) = &model.output {
+        touch(o);
+    }
+    for l in &model.layers {
+        for m in [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down] {
+            touch(m);
+        }
+    }
+    (visited, count, bytes)
 }
 
 #[cfg(test)]
