@@ -3859,6 +3859,10 @@ impl Model {
             // layout whose only batched path was this loop, one matvec per token: a five token
             // prompt on a T4 cost 2130 ms that way. One cuBLAS call for the whole group replaces
             // the loop when a device is present and returns None on every other build.
+            // The module itself is behind `feature = "cuda"` and `unix`, so a build without
+            // both has no `crate::cuda` to call: the aarch64 CI job caught this as
+            // "cannot find `cuda` in the crate root" while every x86 build passed.
+            #[cfg(all(feature = "cuda", unix))]
             if !done && group.len() >= 2 {
                 if let Some(v) = crate::cuda::try_gemm_batch(m, group) {
                     out.extend(v);
