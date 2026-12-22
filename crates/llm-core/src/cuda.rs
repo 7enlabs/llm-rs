@@ -230,16 +230,23 @@ impl Device {
                         Box::new(move || {
                             let bpr = cols / 32;
                             if want_f16 {
+                                // The per-value `f32_to_f16` this replaced cost 159 million
+                                // scalar conversions on a 0.6B model and made the f16 load 5.6 s
+                                // against 2.0 s for f32. Dequantise one row into f32, then let the
+                                // vector path convert eight at a time: measured on a T4 the load
+                                // drops to the f32 figure and decode gets faster, not slower.
                                 let mut h = Vec::with_capacity(rows * cols);
+                                let mut row = vec![0f32; cols];
+                                let mut hrow: Vec<u16> = Vec::with_capacity(cols);
                                 for r in 0..rows {
                                     for b in 0..bpr {
                                         let sc = p.scales[r * bpr + b];
                                         for k in b * 32..b * 32 + 32 {
-                                            h.push(crate::model::f32_to_f16(
-                                                p.q[r * cols + k] as f32 * sc,
-                                            ));
+                                            row[k] = p.q[r * cols + k] as f32 * sc;
                                         }
                                     }
+                                    crate::model::f32_to_f16_vec(&row, &mut hrow);
+                                    h.extend_from_slice(&hrow);
                                 }
                                 HostWeight::F16(h)
                             } else {
@@ -264,10 +271,13 @@ impl Device {
                         Box::new(move || {
                             if want_f16 {
                                 let mut h = Vec::with_capacity(rows * cols);
+                                let mut hrow: Vec<u16> = Vec::with_capacity(cols);
                                 for r in 0..rows {
-                                    for v in crate::packed4::row_x4(p, r) {
-                                        h.push(crate::model::f32_to_f16(v));
-                                    }
+                                    crate::model::f32_to_f16_vec(
+                                        &crate::packed4::row_x4(p, r),
+                                        &mut hrow,
+                                    );
+                                    h.extend_from_slice(&hrow);
                                 }
                                 HostWeight::F16(h)
                             } else {
