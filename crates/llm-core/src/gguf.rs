@@ -196,7 +196,7 @@ fn checked_data_start(pos: u64, alignment: u64) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF data alignment overflows"))
 }
 
-fn checked_tensor_start(data_start: u64, offset: u64) -> io::Result<u64> {
+pub(crate) fn checked_tensor_start(data_start: u64, offset: u64) -> io::Result<u64> {
     data_start
         .checked_add(offset)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF tensor offset overflows"))
@@ -411,7 +411,31 @@ mod tests {
         assert!(err.to_string().contains("offset"), "{err}");
     }
 
-    // Measured before the bound existed: this 37 byte file asked for 34 GB and the process died
+    #[test]
+    fn tensor_reader_rejects_offset_overflow_before_seek() {
+        let path = write_file("lrs-gguf-offset-reader.bin", &[]);
+        let gguf = Gguf {
+            version: 3,
+            alignment: 32,
+            data_start: u64::MAX - 7,
+            kv: BTreeMap::new(),
+            tensors: vec![TensorInfo {
+                name: "x".into(),
+                dims: vec![1],
+                type_id: 0,
+                kind: "F32",
+                offset: 8,
+            }],
+        };
+        let err = match gguf.tensor_reader(&path, "x") {
+            Ok(_) => panic!("offset overflow must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("offset"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
     // with SIGABRT instead of returning an error.
     #[test]
     fn a_tensor_claiming_more_dimensions_than_ggml_allows_is_refused() {
