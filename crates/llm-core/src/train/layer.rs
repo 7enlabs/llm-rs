@@ -279,7 +279,35 @@ pub(crate) fn expert_forward_pub(x: &[f32], ex: &Expert, d: usize, d_hid: usize)
     expert_forward(x, ex, d, d_hid)
 }
 
+/// Threads to use for an expert MLP of `d_hid` hidden units over `d` inputs.
+///
+/// Rows are independent, so the only thing to decide is whether splitting pays for the spawn.
+/// Below a few million multiply-adds it does not: the gate and up pair does `2 * d_hid * d`
+/// multiply-adds and the down projection `d_hid * d`, so a 0.6B model's 3072x1024 expert clears
+/// the bar easily while a test fixture does not.
+fn expert_threads(d: usize, d_hid: usize) -> usize {
+    let work = d_hid.saturating_mul(d).saturating_mul(3);
+    if work < 4_000_000 {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    cores.clamp(1, 8).min(d_hid.max(1))
+}
+
 fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
+    expert_forward_with_threads(x, ex, d, d_hid, expert_threads(d, d_hid))
+}
+
+fn expert_forward_with_threads(
+    x: &[f32],
+    ex: &Expert,
+    d: usize,
+    d_hid: usize,
+    threads: usize,
+) -> Vec<f32> {
+    let threads = threads.clamp(1, d_hid.max(1));
     let mut act = vec![0f32; d_hid];
     // The adapters add to the projections' outputs, not to the weights: gate and up are `d_hid` long, down is
     // `d` long. Deltas are computed once here, before the activation, because that is where the output lives.
@@ -290,9 +318,77 @@ fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
         ads[0].apply_into(x, &mut dgate_delta);
         ads[1].apply_into(x, &mut dup_delta);
     }
-    for (h, slot) in act.iter_mut().enumerate() {
-        let grow = &ex.gate[h * d..(h + 1) * d];
-        let urow = &ex.up[h * d..(h + 1) * d];
+
+    let chunk = d_hid.div_ceil(threads).max(1);
+    if threads == 1 {
+        gate_up_rows(x, ex, &dgate_delta, &dup_delta, d, 0, &mut act);
+    } else {
+        // Same reason as the down projection: `move` would take the deltas by value.
+        let gate = &ex.gate;
+        let up = &ex.up;
+        let dg: &[f32] = &dgate_delta;
+        let du: &[f32] = &dup_delta;
+        std::thread::scope(|s| {
+            for (k, slice) in act.chunks_mut(chunk).enumerate() {
+                let start = k * chunk;
+                s.spawn(move || gate_up_rows_borrowed(x, gate, up, dg, du, d, start, slice));
+            }
+        });
+    }
+
+    if let Some(ads) = ex.lora.as_ref() {
+        ads[2].apply_into(&act, &mut ddown_delta);
+    }
+    let mut out = vec![0f32; d];
+    if threads == 1 {
+        down_rows(ex, &act, &ddown_delta, d_hid, 0, &mut out);
+    } else {
+        let ochunk = d.div_ceil(threads).max(1);
+        // Bind shared slices before the closure: `move` would take `act` and `ddown_delta` by
+        // value out of the enclosing function, and they are read again nowhere but still owned here.
+        let act_ref: &[f32] = &act;
+        let dref: &[f32] = &ddown_delta;
+        let down = &ex.down;
+        std::thread::scope(|s| {
+            for (k, slice) in out.chunks_mut(ochunk).enumerate() {
+                let start = k * ochunk;
+                s.spawn(move || {
+                    down_rows_borrowed(down, act_ref, dref, d_hid, start, slice);
+                });
+            }
+        });
+    }
+    out
+}
+
+/// One contiguous run of gate/up rows. `start` is the first hidden unit this slice owns.
+fn gate_up_rows(
+    x: &[f32],
+    ex: &Expert,
+    dgate_delta: &[f32],
+    dup_delta: &[f32],
+    d: usize,
+    start: usize,
+    act: &mut [f32],
+) {
+    gate_up_rows_borrowed(x, &ex.gate, &ex.up, dgate_delta, dup_delta, d, start, act);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate_up_rows_borrowed(
+    x: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    dgate_delta: &[f32],
+    dup_delta: &[f32],
+    d: usize,
+    start: usize,
+    act: &mut [f32],
+) {
+    for (i, slot) in act.iter_mut().enumerate() {
+        let h = start + i;
+        let grow = &gate[h * d..(h + 1) * d];
+        let urow = &up[h * d..(h + 1) * d];
         let mut g = dgate_delta[h];
         let mut u = dup_delta[h];
         for ((gw, xv), (uw, _)) in grow.iter().zip(x).zip(urow.iter().zip(x)) {
@@ -301,15 +397,32 @@ fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
         }
         *slot = crate::model::silu(g) * u;
     }
-    if let Some(ads) = ex.lora.as_ref() {
-        ads[2].apply_into(&act, &mut ddown_delta);
+}
+
+fn down_rows(
+    ex: &Expert,
+    act: &[f32],
+    ddown_delta: &[f32],
+    d_hid: usize,
+    start: usize,
+    out: &mut [f32],
+) {
+    down_rows_borrowed(&ex.down, act, ddown_delta, d_hid, start, out);
+}
+
+fn down_rows_borrowed(
+    down: &[f32],
+    act: &[f32],
+    ddown_delta: &[f32],
+    d_hid: usize,
+    start: usize,
+    out: &mut [f32],
+) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let o = start + i;
+        let row = &down[o * d_hid..(o + 1) * d_hid];
+        *slot = ddown_delta[o] + row.iter().zip(act).map(|(w, a)| w * a).sum::<f32>();
     }
-    let mut out = vec![0f32; d];
-    for (o, slot) in out.iter_mut().enumerate() {
-        let row = &ex.down[o * d_hid..(o + 1) * d_hid];
-        *slot = ddown_delta[o] + row.iter().zip(&act).map(|(w, a)| w * a).sum::<f32>();
-    }
-    out
 }
 
 /// Route one token, run the selected experts, and mix their outputs.
@@ -587,6 +700,171 @@ mod layer_tests {
             expert_scale: 1.0,
             shexp: None,
             resid_scale: 1.0,
+        }
+    }
+
+    /// Splitting the expert rows across threads must not change a single bit.
+    ///
+    /// The parallel path only decides which slice of `act` and `out` each thread owns, so the
+    /// thing that can go wrong is the offset: a `start` one row off, or a tail chunk dropped.
+    /// Comparing a chunked pass against an unchunked one through the same helper catches exactly
+    /// that, and nothing else. A copy of the serial loop living in this test would drift from
+    /// the real one and would not exercise the slicing at all.
+    #[test]
+    fn chunked_expert_rows_match_one_pass() {
+        let (d, d_hid) = (256usize, 8192usize);
+        let ex = Expert {
+            gate: vals(d_hid * d, 900, -0.5, 0.5),
+            up: vals(d_hid * d, 901, -0.5, 0.5),
+            down: vals(d * d_hid, 902, -0.5, 0.5),
+            lora: None,
+        };
+        let x = vals(d, 903, -1.0, 1.0);
+        let dgate = vals(d_hid, 904, -0.01, 0.01);
+        let dup = vals(d_hid, 905, -0.01, 0.01);
+        let ddown = vals(d, 906, -0.01, 0.01);
+
+        let mut whole = vec![0f32; d_hid];
+        gate_up_rows_borrowed(&x, &ex.gate, &ex.up, &dgate, &dup, d, 0, &mut whole);
+
+        for threads in [1usize, 2, 3, 7, 16, 64] {
+            let chunk = d_hid.div_ceil(threads).max(1);
+            let mut parts = vec![0f32; d_hid];
+            for (k, slice) in parts.chunks_mut(chunk).enumerate() {
+                gate_up_rows_borrowed(&x, &ex.gate, &ex.up, &dgate, &dup, d, k * chunk, slice);
+            }
+            for h in 0..d_hid {
+                assert_eq!(
+                    parts[h].to_bits(),
+                    whole[h].to_bits(),
+                    "threads={threads} hidden unit {h} differs"
+                );
+            }
+
+            let mut out_whole = vec![0f32; d];
+            down_rows_borrowed(&ex.down, &whole, &ddown, d_hid, 0, &mut out_whole);
+            let ochunk = d.div_ceil(threads).max(1);
+            let mut out_parts = vec![0f32; d];
+            for (k, slice) in out_parts.chunks_mut(ochunk).enumerate() {
+                down_rows_borrowed(&ex.down, &whole, &ddown, d_hid, k * ochunk, slice);
+            }
+            for o in 0..d {
+                assert_eq!(
+                    out_parts[o].to_bits(),
+                    out_whole[o].to_bits(),
+                    "threads={threads} output {o} differs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_expert_forward_matches_serial_with_odd_tail_chunks() {
+        let (d, d_hid) = (67usize, 4099usize);
+        let ex = Expert {
+            gate: vals(d_hid * d, 910, -0.5, 0.5),
+            up: vals(d_hid * d, 911, -0.5, 0.5),
+            down: vals(d * d_hid, 912, -0.5, 0.5),
+            lora: None,
+        };
+        let x = vals(d, 913, -1.0, 1.0);
+        let serial = expert_forward_with_threads(&x, &ex, d, d_hid, 1);
+        let parallel = expert_forward_with_threads(&x, &ex, d, d_hid, 4);
+        assert_eq!(parallel.len(), serial.len());
+        for (o, (actual, expected)) in parallel.iter().zip(&serial).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "output row {o}");
+        }
+    }
+
+    #[test]
+    fn threaded_expert_forward_with_lora_matches_serial() {
+        let (d, d_hid) = (67usize, 4099usize);
+        let mk = |seed: u64, din: usize, dout: usize| crate::lora::Update {
+            name: "exp".into(),
+            rank: 2,
+            d_in: din,
+            d_out: dout,
+            scale: 1.0,
+            a: vals(2 * din, seed, -0.3, 0.3),
+            b: vals(dout * 2, seed + 40, -0.3, 0.3),
+        };
+        let ex = Expert {
+            gate: vals(d_hid * d, 920, -0.5, 0.5),
+            up: vals(d_hid * d, 921, -0.5, 0.5),
+            down: vals(d * d_hid, 922, -0.5, 0.5),
+            lora: Some(Box::new([
+                mk(930, d, d_hid),
+                mk(931, d, d_hid),
+                mk(932, d_hid, d),
+            ])),
+        };
+        let x = vals(d, 933, -1.0, 1.0);
+        let serial = expert_forward_with_threads(&x, &ex, d, d_hid, 1);
+        let parallel = expert_forward_with_threads(&x, &ex, d, d_hid, 4);
+        for (o, (actual, expected)) in parallel.iter().zip(&serial).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "output row {o}");
+        }
+    }
+
+    #[test]
+    fn layer_forward_expert_output_matches_one_worker() {
+        let (d, n_head, d_hid, n_expert) = (1024usize, 8usize, 1536usize, 2usize);
+        let layer = Layer {
+            d,
+            d_hid,
+            eps: 1e-6,
+            attn: AttnBlock {
+                d,
+                n_head,
+                n_head_kv: n_head,
+                wq: vals(d * d, 940, -0.05, 0.05),
+                wk: vals(d * d, 941, -0.05, 0.05),
+                wv: vals(d * d, 942, -0.05, 0.05),
+                wo: vals(d * d, 943, -0.05, 0.05),
+                rope_base: 10_000.0,
+                rope_interleaved: true,
+                q_norm: None,
+                k_norm: None,
+                lora: None,
+            },
+            norm1: vals(d, 944, 1.0, 1.6),
+            norm2: vals(d, 945, 1.0, 1.6),
+            router: (0..n_expert)
+                .map(|e| vals(d, 946 + e as u64, -0.5, 0.5))
+                .collect(),
+            experts: (0..n_expert)
+                .map(|e| Expert {
+                    gate: vals(d_hid * d, 950 + e as u64, -0.5, 0.5),
+                    up: vals(d_hid * d, 960 + e as u64, -0.5, 0.5),
+                    down: vals(d * d_hid, 970 + e as u64, -0.5, 0.5),
+                    lora: None,
+                })
+                .collect(),
+            top_k: 1,
+            expert_scale: 1.0,
+            shexp: None,
+            resid_scale: 1.0,
+        };
+        assert!(
+            expert_threads(d, d_hid) > 1,
+            "fixture must take the threaded path"
+        );
+        let xs = vec![vals(d, 980, -0.5, 0.5), vals(d, 981, -0.5, 0.5)];
+        let cache = layer.forward(&xs);
+        for i in 0..xs.len() {
+            for (slot, &e) in cache.selected[i].iter().enumerate() {
+                let serial =
+                    expert_forward_with_threads(&cache.hn2[i], &layer.experts[e], d, d_hid, 1);
+                for (c, (actual, expected)) in
+                    cache.expert_out[i][slot].iter().zip(&serial).enumerate()
+                {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "token {i} slot {slot} expert {e} row {c}"
+                    );
+                }
+            }
         }
     }
 
