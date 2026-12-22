@@ -1224,9 +1224,12 @@ unsafe fn f32_to_f16_vec_f16c(src: &[f32], dst: &mut Vec<u16>) {
     let spare = dst.spare_capacity_mut();
     while i + 8 <= src.len() {
         let v = _mm256_loadu_ps(src.as_ptr().add(i));
+        // `vcvtps2ph` takes an 8-bit immediate in which bit 2 is "suppress exceptions", so
+        // `_MM_FROUND_NO_EXC` (0x08) is rejected at compile time as an invalid imm. Round-to-
+        // nearest-even is 0x00 and is also the default the scalar path implements.
         // The 256-bit form returns the eight halves packed into one 128-bit register, already in
         // lane order, so a single 16-byte store is the whole write.
-        let h: __m128i = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let h: __m128i = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
         _mm_storeu_si128(spare.as_mut_ptr().add(i) as *mut __m128i, h);
         i += 8;
     }
