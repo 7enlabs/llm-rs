@@ -545,10 +545,14 @@ impl Device {
         {
             return Err("cudaMemcpy batched output failed".into());
         }
+        // C came back column-major with leading dimension `rows`, so element (i, j) sits at
+        // i + j * rows. Reading it as i * b + j returns a transposed-block scramble that only
+        // looks right when b == rows, which is why the parity test caught it and a decode
+        // spot check would not have.
         let mut out = vec![vec![0f32; rows]; b];
         for i in 0..rows {
             for j in 0..b {
-                out[j][i] = flat[i * b + j];
+                out[j][i] = flat[i + j * rows];
             }
         }
         Ok(out)
