@@ -613,6 +613,9 @@ pub struct AttnCache {
     pub out: Vec<Vec<f32>>,
 }
 
+/// One key/value head's share of the attention gradients: `dq`, `dk`, `dv` for the whole window.
+type KvGrads = (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>);
+
 impl AttnBlock {
     /// The width of one query head, from the weights rather than from `d / n_head`.
     ///
@@ -692,30 +695,40 @@ impl AttnBlock {
         let qd = self.q_dim();
         let kd = self.kv_dim();
         let scale = 1.0 / (qd as f32).sqrt();
+        // Positions are independent here: the projection of position `i` reads `xs[i]` and its own row of
+        // the weights, and the rotation needs only the position number. Splitting by position therefore
+        // gives each position exactly the value the serial loop gives it.
+        let per_position = self.d * (self.n_head + 2 * self.n_head_kv) * qd.max(kd);
+        let workers = super::par::workers_for(t, per_position);
+        let projected: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> =
+            super::par::map_range(t, workers, |pos| {
+                let x = &xs[pos];
+                let mut qh = self.proj(0, &self.wq, x, self.n_head * qd);
+                let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * kd);
+                let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * kd);
+                // The engine normalises each head, then rotates it. Doing the rotation first would still converge, so
+                // only a comparison against the engine's own forward shows the order.
+                let finish =
+                    |buf: &mut Vec<f32>, heads: usize, width: usize, norm: Option<&Vec<f32>>| {
+                        for h in 0..heads {
+                            let head = &mut buf[h * width..(h + 1) * width];
+                            // The norm covers the first `n.len()` values of the head, which is what the file declares.
+                            if let Some(n) = norm {
+                                let upto = n.len().min(head.len());
+                                let normed = rmsnorm(&head[..upto], n, eps);
+                                head[..upto].copy_from_slice(&normed);
+                            }
+                            rope_head(head, pos, self.rope_base, self.rope_interleaved);
+                        }
+                    };
+                finish(&mut qh, self.n_head, qd, self.q_norm.as_ref());
+                finish(&mut kh, self.n_head_kv, kd, self.k_norm.as_ref());
+                (qh, kh, vh)
+            });
         let mut q = Vec::with_capacity(t);
         let mut k = Vec::with_capacity(t);
         let mut v = Vec::with_capacity(t);
-        for (pos, x) in xs.iter().enumerate() {
-            let mut qh = self.proj(0, &self.wq, x, self.n_head * qd);
-            let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * kd);
-            let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * kd);
-            // The engine normalises each head, then rotates it. Doing the rotation first would still converge, so
-            // only a comparison against the engine's own forward shows the order.
-            let finish =
-                |buf: &mut Vec<f32>, heads: usize, width: usize, norm: Option<&Vec<f32>>| {
-                    for h in 0..heads {
-                        let head = &mut buf[h * width..(h + 1) * width];
-                        // The norm covers the first `n.len()` values of the head, which is what the file declares.
-                        if let Some(n) = norm {
-                            let upto = n.len().min(head.len());
-                            let normed = rmsnorm(&head[..upto], n, eps);
-                            head[..upto].copy_from_slice(&normed);
-                        }
-                        rope_head(head, pos, self.rope_base, self.rope_interleaved);
-                    }
-                };
-            finish(&mut qh, self.n_head, qd, self.q_norm.as_ref());
-            finish(&mut kh, self.n_head_kv, kd, self.k_norm.as_ref());
+        for (qh, kh, vh) in projected {
             q.push(qh);
             k.push(kh);
             v.push(vh);
@@ -723,10 +736,13 @@ impl AttnBlock {
 
         // The attention output is `n_head * vd` wide, not `d`: Qwen3-0.6B has 16 heads of 128, so 2048 wide
         // while `d` is 1024. Writing it into a `d`-wide buffer panicked at the 1024th index.
+        // Position `i` reads `q[i]` and every `k[j]`, `v[j]` with `j <= i`, and writes only `att[i]`, so the
+        // score loop splits by position too. Inside one position the heads still add into the same row in head
+        // order, which is what keeps the value identical to the serial loop.
         let att_w = self.n_head * kd;
-        let mut att = vec![vec![0f32; att_w]; t];
         let group = self.group();
-        for i in 0..t {
+        let att: Vec<Vec<f32>> = super::par::map_range(t, workers, |i| {
+            let mut row = vec![0f32; att_w];
             for h in 0..self.n_head {
                 // several query heads read one key/value head when the file groups them
                 let kvh = h / group;
@@ -748,12 +764,14 @@ impl AttnBlock {
                 }
                 for (j, pj) in e.iter().enumerate() {
                     for c in 0..kd {
-                        att[i][h * qd + c] += pj * v[j][kvh * kd + c];
+                        row[h * qd + c] += pj * v[j][kvh * kd + c];
                     }
                 }
             }
-        }
-        let out: Vec<Vec<f32>> = att.iter().map(|a| self.out_proj(a, att_w)).collect();
+            row
+        });
+        let out: Vec<Vec<f32>> =
+            super::par::map_range(t, workers, |i| self.out_proj(&att[i], att_w));
         AttnCache {
             xs: xs.to_vec(),
             att,
@@ -772,52 +790,105 @@ impl AttnBlock {
         let scale = 1.0 / (qd as f32).sqrt();
 
         // Same width as the attention output: `n_head * kv_dim`, which is 2048 on Qwen3 where `d` is 1024.
-        let mut d_att = vec![vec![0f32; self.n_head * kd]; t];
         // `wo` is `d` rows of `n_head * kv_dim` columns, not `d x d`: Qwen3-0.6B reads 2048 columns into 1024.
         // Indexing it with `o * self.d + c` walked the wrong element for every row past the first.
         let att_w = self.n_head * kd;
+
+        // Two different sharing problems live in this loop, and they take different fixes.
+        //
+        // `d_att[i]` is private to position `i`, so it splits by position with no help. `dwo` is one matrix every
+        // position adds into, so it splits by row instead: worker `w` owns rows `w, w + workers, ...` and four
+        // rows never touch one element. Splitting by row rather than giving each worker a copy keeps the memory
+        // at one matrix and, because each element still sees its positions in increasing order, keeps the sum
+        // bit-identical to the serial loop.
+        let workers = super::par::workers_for(t, self.d * att_w);
         let mut dwo = vec![0f32; self.d * att_w];
-        for i in 0..t {
-            for o in 0..self.d {
-                let g = dout[i][o];
+        let per_row: Vec<(usize, Vec<f32>)> = super::par::map_range(self.d, workers, |o| {
+            let mut row = vec![0f32; att_w];
+            for (i, douti) in dout.iter().enumerate() {
+                let g = douti[o];
                 if g == 0.0 {
                     continue;
                 }
-                for c in 0..att_w {
-                    dwo[o * att_w + c] += g * cache.att[i][c];
-                    d_att[i][c] += self.wo[o * att_w + c] * g;
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot += g * cache.att[i][c];
                 }
             }
+            (o, row)
+        });
+        for (o, row) in per_row {
+            dwo[o * att_w..(o + 1) * att_w].copy_from_slice(&row);
         }
+        let d_att_rows: Vec<Vec<f32>> = super::par::map_range(t, workers, |i| {
+            let mut row = vec![0f32; att_w];
+            for (o, g) in dout[i].iter().enumerate() {
+                if *g == 0.0 {
+                    continue;
+                }
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot += self.wo[o * att_w + c] * g;
+                }
+            }
+            row
+        });
+        let d_att = d_att_rows;
 
-        let mut dq = vec![vec![0f32; self.n_head * qd]; t];
         let kvw = self.n_head_kv * kd;
-        let mut dk = vec![vec![0f32; kvw]; t];
-        let mut dv = vec![vec![0f32; kvw]; t];
         let group = self.group();
 
-        for i in 0..t {
-            for h in 0..self.n_head {
-                let kvh = h / group;
-                let keys: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.k[j][kvh * kd..(kvh + 1) * kd].to_vec())
-                    .collect();
-                let values: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.v[j][kvh * kd..(kvh + 1) * kd].to_vec())
-                    .collect();
-                let qi = cache.q[i][h * qd..(h + 1) * qd].to_vec();
-                let douti = d_att[i][h * qd..(h + 1) * qd].to_vec();
-                let (dqi, dkj, dvj) = attention_backward(&qi, &keys, &values, scale, &douti);
-                for c in 0..qd {
-                    dq[i][h * qd + c] += dqi[c];
-                }
-                // Every query head reading this kv head adds its share: a grouped file's K/V projection saw all of
-                // them, so its gradient is the sum. Overwriting here is the bug this accumulation prevents.
-                for (slot, j) in (0..=i).enumerate() {
-                    for c in 0..kd {
-                        dk[j][kvh * kd + c] += dkj[slot][c];
-                        dv[j][kvh * kd + c] += dvj[slot][c];
+        // This loop cannot split by position: position `i` writes into every `j <= i`, so the row `j` of
+        // `dk`/`dv` receives contributions from many positions and their order is the loop's order. It can split
+        // by key/value head instead, and that costs nothing in exactness: kv head `g` owns columns
+        // `g*kd..(g+1)*kd` of every row, no other worker touches them, and the worker walks `i` ascending and the
+        // query heads of its group in their own order, which is the serial sequence element for element.
+        let score_workers =
+            super::par::workers_for(t, self.n_head * qd * qd).min(self.n_head_kv.max(1));
+        let per_kv: Vec<KvGrads> = super::par::map_range(self.n_head_kv, score_workers, |g| {
+            let mut dq = vec![vec![0f32; self.n_head * qd]; t];
+            let mut dk = vec![vec![0f32; kvw]; t];
+            let mut dv = vec![vec![0f32; kvw]; t];
+            for i in 0..t {
+                for h in (0..self.n_head).filter(|h| h / group == g) {
+                    let keys: Vec<Vec<f32>> = (0..=i)
+                        .map(|j| cache.k[j][g * kd..(g + 1) * kd].to_vec())
+                        .collect();
+                    let values: Vec<Vec<f32>> = (0..=i)
+                        .map(|j| cache.v[j][g * kd..(g + 1) * kd].to_vec())
+                        .collect();
+                    let qi = cache.q[i][h * qd..(h + 1) * qd].to_vec();
+                    let douti = d_att[i][h * qd..(h + 1) * qd].to_vec();
+                    let (dqi, dkj, dvj) = attention_backward(&qi, &keys, &values, scale, &douti);
+                    for c in 0..qd {
+                        dq[i][h * qd + c] += dqi[c];
                     }
+                    // Every query head reading this kv head adds its share: a grouped file's K/V projection
+                    // saw all of them, so its gradient is the sum.
+                    for (slot, j) in (0..=i).enumerate() {
+                        for c in 0..kd {
+                            dk[j][g * kd + c] += dkj[slot][c];
+                            dv[j][g * kd + c] += dvj[slot][c];
+                        }
+                    }
+                }
+            }
+            (dq, dk, dv)
+        });
+        // Each worker owns whole columns of `dk`/`dv` (one kv head) and one set of query heads, so the parts add
+        // up with no overlap at all and there is nothing to order: no element is written twice.
+        let mut dq = vec![vec![0f32; self.n_head * qd]; t];
+        let mut dk = vec![vec![0f32; kvw]; t];
+        let mut dv = vec![vec![0f32; kvw]; t];
+        for (n, (dq_p, dk_p, dv_p)) in per_kv.into_iter().enumerate() {
+            for i in 0..t {
+                for h in (0..self.n_head).filter(|h| h / group == n) {
+                    for c in 0..qd {
+                        dq[i][h * qd + c] += dq_p[i][h * qd + c];
+                    }
+                }
+                for c in 0..kd {
+                    let col = n * kd + c;
+                    dk[i][col] += dk_p[i][col];
+                    dv[i][col] += dv_p[i][col];
                 }
             }
         }
@@ -903,195 +974,4 @@ impl AttnBlock {
 }
 
 #[cfg(test)]
-mod block_tests {
-    use super::*;
-    use crate::train::support::vals;
-
-    fn block(d: usize, n_head: usize) -> AttnBlock {
-        AttnBlock {
-            d,
-            n_head,
-            n_head_kv: n_head,
-            wq: vals(d * d, 200, -0.5, 0.5),
-            wk: vals(d * d, 201, -0.5, 0.5),
-            wv: vals(d * d, 202, -0.5, 0.5),
-            wo: vals(d * d, 203, -0.5, 0.5),
-            rope_base: 10_000.0,
-            rope_interleaved: true,
-            q_norm: None,
-            k_norm: None,
-            lora: None,
-        }
-    }
-
-    /// Qwen3 carries `attn_q_norm` and `attn_k_norm`, and a loader that dropped them moved the logits by 18. A block
-    /// that ignores the two vectors answers exactly the same with them and without them, so this test is the one
-    /// that would have been red on that loader. Two tokens, because with a single key the softmax cancels any
-    /// per-head scale and a position-0 rotation is the identity: one token cannot see the norm at all.
-    #[test]
-    fn a_qk_norm_that_is_present_moves_the_answer() {
-        let (d, n_head, t) = (8usize, 2usize, 2usize);
-        let hd = d / n_head;
-        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 320 + i as u64, -1.5, 1.5)).collect();
-        let a = block(d, n_head).forward(&xs, 1e-6).out;
-        // Each vector on its own: with both set, dropping one still leaves the other moving the output, and the
-        // test would stay green on exactly the loader bug it is here to catch.
-        for (name, q, k) in [
-            ("q_norm", Some(vals(hd, 330, -0.9, 0.9)), None),
-            ("k_norm", None, Some(vals(hd, 340, -0.9, 0.9))),
-        ] {
-            let mut m = block(d, n_head);
-            m.q_norm = q;
-            m.k_norm = k;
-            let b = m.forward(&xs, 1e-6).out;
-            let moved = b
-                .iter()
-                .flatten()
-                .zip(a.iter().flatten())
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                moved > 1e-3,
-                "{name} moved the block output by only {moved}, so the vector is not applied"
-            );
-        }
-    }
-
-    /// The training rotation and the engine rotation must pair the same values, for every architecture either side
-    /// claims to read. They agree at position 0 whatever the layout, so the comparison starts at position 1, and the
-    /// second half proves the two layouts really diverge there, otherwise this test could not see a wrong choice.
-    #[test]
-    fn rope_head_and_the_engine_rotate_the_same_pairs() {
-        let base = 10_000.0f32;
-        let v: Vec<f32> = (0..8).map(|i| 0.2 + i as f32 * 0.11).collect();
-        for arch in ["qwen3", "llama", "gemma2", "mistral"] {
-            let interleaved = crate::model::rope_is_interleaved(arch);
-            let mut a = v.clone();
-            rope_head(&mut a, 1, base, interleaved);
-            let mut b = v.clone();
-            crate::model::rope_style(&mut b, 1, base, interleaved);
-            let diff = a
-                .iter()
-                .zip(&b)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                diff < 1e-5,
-                "{arch}: the training rotation and the engine rotation differ by {diff}"
-            );
-        }
-        let mut interleaved = v.clone();
-        rope_head(&mut interleaved, 1, base, true);
-        let mut half = v.clone();
-        rope_head(&mut half, 1, base, false);
-        let apart = interleaved
-            .iter()
-            .zip(&half)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            apart > 1e-2,
-            "the two layouts differ by only {apart} at position 1, so this fixture cannot tell them apart"
-        );
-
-        // The rotation alone is only half the guard: the block has to pass the flag the architecture asked for.
-        // A block that hardcodes one layout still rotates correctly, so the two blocks below would answer the
-        // same and the test would be blind to the choice. Two tokens again, because position 0 is the identity.
-        let xs: Vec<Vec<f32>> = (0..2).map(|i| vals(8, 350 + i as u64, -1.5, 1.5)).collect();
-        let mut half_split = block(8, 2);
-        half_split.rope_interleaved = false;
-        let mut interleaved = block(8, 2);
-        interleaved.rope_interleaved = true;
-        let a = half_split.forward(&xs, 1e-6).out;
-        let b = interleaved.forward(&xs, 1e-6).out;
-        let moved = b
-            .iter()
-            .flatten()
-            .zip(a.iter().flatten())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            moved > 1e-2,
-            "the block answers {moved} apart with the two rope layouts, so it is not passing the flag through"
-        );
-    }
-
-    /// The whole block, every parameter, against a central difference. The mask, the head split and the
-    /// rotation all sit inside this one comparison, so a wrong mask or an un-rotated gradient shows up.
-    #[test]
-    fn block_gradients_match_finite_differences() {
-        let (d, n_head, t) = (4usize, 2usize, 3usize);
-        let b = block(d, n_head);
-        let xs: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 210 + i as u64, -2.5, 2.5)).collect();
-        let ws: Vec<Vec<f32>> = (0..t).map(|i| vals(d, 220 + i as u64, -2.5, 2.5)).collect();
-        // h = 5e-3 balances truncation against f32 roundoff for a central difference here;
-        // at 1e-3 the roundoff alone was about 1% on the smaller gradients.
-        let h = 5e-3f32;
-
-        let loss = |b: &AttnBlock, xs: &[Vec<f32>]| -> f32 {
-            let c = b.forward(xs, 1e-6);
-            c.out
-                .iter()
-                .zip(&ws)
-                .map(|(o, w)| o.iter().zip(w).map(|(a, x)| a * x).sum::<f32>())
-                .sum()
-        };
-
-        let c = b.forward(&xs, 1e-6);
-        let g = b.backward(&c, &ws);
-
-        // Collected, then compared: the floor has to scale with the gradients in this run, because some
-        // of them are 1e-5 and an absolute floor at 0.02 (the first version) let a broken piece pass.
-        let mut pairs: Vec<(String, f32, f32)> = Vec::new();
-        let mut check = |name: String, got: f32, num: f32| {
-            pairs.push((name, got, num));
-        };
-
-        for i in 0..t {
-            for c2 in 0..d {
-                let mut xp = xs.clone();
-                xp[i][c2] += h;
-                let mut xm = xs.clone();
-                xm[i][c2] -= h;
-                let num = (loss(&b, &xp) - loss(&b, &xm)) / (2.0 * h);
-                check(format!("dx[{i}][{c2}]"), g.dxs[i][c2], num);
-            }
-        }
-        for k in 0..d * d {
-            for which in 0..4 {
-                let mut bp = b.clone();
-                let mut bm = b.clone();
-                {
-                    let m = match which {
-                        0 => (&mut bp.wq, &mut bm.wq),
-                        1 => (&mut bp.wk, &mut bm.wk),
-                        2 => (&mut bp.wv, &mut bm.wv),
-                        _ => (&mut bp.wo, &mut bm.wo),
-                    };
-                    m.0[k] += h;
-                    m.1[k] -= h;
-                }
-                let num = (loss(&bp, &xs) - loss(&bm, &xs)) / (2.0 * h);
-                let got = match which {
-                    0 => g.dwq[k],
-                    1 => g.dwk[k],
-                    2 => g.dwv[k],
-                    _ => g.dwo[k],
-                };
-                check(format!("d{which}[{k}]"), got, num);
-            }
-        }
-
-        let scale = pairs.iter().map(|(_, _, n)| n.abs()).fold(0f32, f32::max);
-        assert!(
-            scale > 1e-3,
-            "the loss is too flat to test anything: {scale}"
-        );
-        for (name, got, num) in &pairs {
-            assert!(
-                (got - num).abs() <= 1e-2 * num.abs() + 1e-4 * scale,
-                "{name}: {got} vs {num}"
-            );
-        }
-    }
-}
+mod block_tests;
