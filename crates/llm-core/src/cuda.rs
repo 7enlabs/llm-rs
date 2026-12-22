@@ -210,15 +210,14 @@ unsafe fn init() -> Result<Device, String> {
 }
 
 impl Device {
-    unsafe fn run(&mut self, m: &Mat, act: &ActQ8) -> Result<Vec<f32>, String> {
-        // Both Q8 layouts reach the device. The default build repacks Q8_0 into the
-        // four-row layout at load, so accepting only `Mat::Q8` meant every matvec fell
-        // back to the CPU with the card idle and no error: measured on a T4, `llm-gen`
-        // stayed at 0 MiB VRAM until this arm existed. `LLM_RS_NO_REPACK=1` reached the
-        // GPU only because it is the one setting that keeps `Mat::Q8`.
-        // The weight is dequantised straight into the format that gets uploaded, one pass
-        // and one buffer. Building an f32 copy and converting it afterwards costs a second
-        // full pass over every weight and doubled prefill on the T4 (7.26 s against 2.52 s).
+    /// Dequantise a weight and leave it on the device, once per host matrix.
+    ///
+    /// Keyed by the quantised host pointer, which is stable for the life of the model, so a
+    /// decode step's ~258 matvecs pay for one upload per matrix and nothing after that. The
+    /// dequant target is the format about to be uploaded: building an f32 copy and converting
+    /// it afterwards costs a second full pass over every weight (measured on a T4: 7.26 s
+    /// against 2.52 s of prefill).
+    unsafe fn weight(&mut self, m: &Mat) -> Result<(usize, usize, *mut c_void), String> {
         let want_f16 = self.f16;
         let (rows, cols, key, dequant): (usize, usize, usize, Box<dyn Fn() -> HostWeight + '_>) =
             match m {
@@ -231,16 +230,23 @@ impl Device {
                         Box::new(move || {
                             let bpr = cols / 32;
                             if want_f16 {
+                                // The per-value `f32_to_f16` this replaced cost 159 million
+                                // scalar conversions on a 0.6B model and made the f16 load 5.6 s
+                                // against 2.0 s for f32. Dequantise one row into f32, then let the
+                                // vector path convert eight at a time: measured on a T4 the load
+                                // drops to the f32 figure and decode gets faster, not slower.
                                 let mut h = Vec::with_capacity(rows * cols);
+                                let mut row = vec![0f32; cols];
+                                let mut hrow: Vec<u16> = Vec::with_capacity(cols);
                                 for r in 0..rows {
                                     for b in 0..bpr {
                                         let sc = p.scales[r * bpr + b];
                                         for k in b * 32..b * 32 + 32 {
-                                            h.push(crate::model::f32_to_f16(
-                                                p.q[r * cols + k] as f32 * sc,
-                                            ));
+                                            row[k] = p.q[r * cols + k] as f32 * sc;
                                         }
                                     }
+                                    crate::model::f32_to_f16_vec(&row, &mut hrow);
+                                    h.extend_from_slice(&hrow);
                                 }
                                 HostWeight::F16(h)
                             } else {
@@ -265,10 +271,13 @@ impl Device {
                         Box::new(move || {
                             if want_f16 {
                                 let mut h = Vec::with_capacity(rows * cols);
+                                let mut hrow: Vec<u16> = Vec::with_capacity(cols);
                                 for r in 0..rows {
-                                    for v in crate::packed4::row_x4(p, r) {
-                                        h.push(crate::model::f32_to_f16(v));
-                                    }
+                                    crate::model::f32_to_f16_vec(
+                                        &crate::packed4::row_x4(p, r),
+                                        &mut hrow,
+                                    );
+                                    h.extend_from_slice(&hrow);
                                 }
                                 HostWeight::F16(h)
                             } else {
@@ -284,12 +293,7 @@ impl Device {
                 }
                 _ => return Err("CUDA backend supports Q8_0 layouts only".into()),
             };
-        if cols == 0
-            || rows == 0
-            || cols % 32 != 0
-            || act.q.len() != cols
-            || act.d.len() != cols / 32
-        {
+        if cols == 0 || rows == 0 || cols % 32 != 0 {
             return Err("invalid Q8 GEMV shape".into());
         }
         if !self.weights.contains_key(&key) {
@@ -320,6 +324,22 @@ impl Device {
         let (wr, wc, dw) = *self.weights.get(&key).ok_or("CUDA weight cache miss")?;
         if wr != rows || wc != cols {
             return Err("CUDA cached weight shape changed".into());
+        }
+        Ok((rows, cols, dw))
+    }
+
+    unsafe fn run(&mut self, m: &Mat, act: &ActQ8) -> Result<Vec<f32>, String> {
+        // Both Q8 layouts reach the device. The default build repacks Q8_0 into the
+        // four-row layout at load, so accepting only `Mat::Q8` meant every matvec fell
+        // back to the CPU with the card idle and no error: measured on a T4, `llm-gen`
+        // stayed at 0 MiB VRAM until this arm existed. `LLM_RS_NO_REPACK=1` reached the
+        // GPU only because it is the one setting that keeps `Mat::Q8`.
+        // The weight is dequantised straight into the format that gets uploaded, one pass
+        // and one buffer. Building an f32 copy and converting it afterwards costs a second
+        // full pass over every weight and doubled prefill on the T4 (7.26 s against 2.52 s).
+        let (rows, cols, dw) = self.weight(m)?;
+        if act.q.len() != cols || act.d.len() != cols / 32 {
+            return Err("invalid Q8 GEMV shape".into());
         }
         let mut x = vec![0f32; cols];
         for k in 0..cols {
@@ -449,6 +469,105 @@ impl Device {
         })()
     }
 
+    /// `Y = W X` for several activations in one cuBLAS call, so prefill touches a weight
+    /// once instead of once per token.
+    ///
+    /// `mm_batch_inner` in `model.rs` only takes its batched path for the packed Q4_K and Q6_K
+    /// layouts, so a Q8 weight reached `mm1` once per token: each token paid its own activation
+    /// upload, its own `cublasGemmEx` with `n = 1` and its own download. On a T4 that made a
+    /// five token prompt take 2130 ms against llama.cpp's 30.69 ms, while decode was only 3.2x
+    /// behind, which is the shape of a per-call overhead rather than slow arithmetic.
+    ///
+    /// cuBLAS is column-major and the host buffer is W row-major, which column-major reads as a
+    /// cols x rows matrix, so `opA = T` with `lda = cols`. The activations become `B` with
+    /// `k = cols`, `n = b` and `ldb = b`; the output is `rows x b` with `ldc = rows`.
+    unsafe fn gemm_batch(&mut self, m: &Mat, acts: &[ActQ8]) -> Result<Vec<Vec<f32>>, String> {
+        let (rows, cols, dw) = self.weight(m)?;
+        let b = acts.len();
+        if b < 2 {
+            return Err("a batch needs at least two activations".into());
+        }
+        for a in acts {
+            if a.q.len() != cols || a.d.len() != cols / 32 {
+                return Err("invalid batched activation shape".into());
+            }
+        }
+        // Column-major k x b: element (k, j) sits at k + j * cols, so the leading dimension is
+        // `cols`. Packing it as k * b + j instead puts the stride in the wrong slot and cuBLAS
+        // rejects the call with "parameter had an illegal value" before reading a byte.
+        let mut xa = vec![0f32; cols * b];
+        for (j, a) in acts.iter().enumerate() {
+            for k in 0..cols {
+                xa[k + j * cols] = a.q[k] as f32 * a.d[k / 32];
+            }
+        }
+        let dy = self.slot_output(rows * b)?;
+        // The output stays f32 in both branches: declaring C as CUDA_R_16F returned rc=7
+        // "parameter number 18 had an illegal value" in the single-activation path too.
+        let (dx, dtype) = if self.f16 {
+            let mut hx = Vec::with_capacity(xa.len());
+            crate::model::f32_to_f16_vec(&xa, &mut hx);
+            let dx = self.slot_activation_h(xa.len())?;
+            if (self.api.memcpy)(dx, hx.as_ptr() as *const c_void, hx.len() * 2, 1) != 0 {
+                return Err("cudaMemcpy batched activation failed".into());
+            }
+            (dx, 2) // CUDA_R_16F
+        } else {
+            let dx = self.slot_activation(xa.len())?;
+            if (self.api.memcpy)(dx, xa.as_ptr() as *const c_void, xa.len() * 4, 1) != 0 {
+                return Err("cudaMemcpy batched activation failed".into());
+            }
+            (dx, 0) // CUDA_R_32F
+        };
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let rc = (self.api.gemm_ex)(
+            self.api.handle,
+            1, // CUBLAS_OP_T
+            0, // CUBLAS_OP_N
+            rows as i32,
+            b as i32,
+            cols as i32,
+            &alpha as *const f32 as *const c_void,
+            dw as *const c_void,
+            dtype,
+            cols as i32,
+            dx as *const c_void,
+            dtype,
+            cols as i32,
+            &beta as *const f32 as *const c_void,
+            dy,
+            0, // the output stays f32 in both cases
+            rows as i32,
+            68, // CUBLAS_COMPUTE_32F
+            0,  // CUBLAS_GEMM_DEFAULT
+        );
+        if rc != 0 {
+            return Err(format!("cublasGemmEx batched failed rc={rc}"));
+        }
+        let mut flat = vec![0f32; rows * b];
+        if (self.api.memcpy)(
+            flat.as_mut_ptr() as *mut c_void,
+            dy as *const c_void,
+            flat.len() * 4,
+            2,
+        ) != 0
+        {
+            return Err("cudaMemcpy batched output failed".into());
+        }
+        // C came back column-major with leading dimension `rows`, so element (i, j) sits at
+        // i + j * rows. Reading it as i * b + j returns a transposed-block scramble that only
+        // looks right when b == rows, which is why the parity test caught it and a decode
+        // spot check would not have.
+        let mut out = vec![vec![0f32; rows]; b];
+        for i in 0..rows {
+            for j in 0..b {
+                out[j][i] = flat[i + j * rows];
+            }
+        }
+        Ok(out)
+    }
+
     /// f16 staging buffer for the activation, same reuse rule as `slot_activation`.
     unsafe fn slot_activation_h(&mut self, len: usize) -> Result<*mut c_void, String> {
         if self.dh.1 < len {
@@ -534,6 +653,40 @@ pub fn device_runs() -> (usize, usize) {
         DEVICE_RUNS.load(std::sync::atomic::Ordering::Relaxed),
         DEVICE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// A whole prompt chunk through one cuBLAS call per weight. `None` means the caller should
+/// fall back to one matvec per activation, which is what every non-CUDA build does.
+pub fn try_gemm_batch(m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
+    if acts.len() < 2 || !matches!(m, Mat::Q8(_) | Mat::Q8x4(_)) {
+        return None;
+    }
+    let mut guard = DEVICE.lock().ok()?;
+    if guard.is_none() {
+        let res = unsafe { init() };
+        if let Err(e) = &res {
+            eprintln!("llm-rs cuda: init failed ({e})");
+        }
+        *guard = Some(res);
+    }
+    let device = match guard.as_mut() {
+        Some(Ok(d)) => d,
+        _ => {
+            DEVICE_MISSES.fetch_add(acts.len(), std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    };
+    match unsafe { device.gemm_batch(m, acts) } {
+        Ok(v) => {
+            DEVICE_RUNS.fetch_add(acts.len(), std::sync::atomic::Ordering::Relaxed);
+            Some(v)
+        }
+        Err(e) => {
+            eprintln!("llm-rs cuda: batched fallback ({e})");
+            DEVICE_MISSES.fetch_add(acts.len(), std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
@@ -869,5 +1022,71 @@ mod tests {
             caught.is_err(),
             "1023 rows must not pack into the four-row layout"
         );
+    }
+}
+
+mod warm;
+pub use warm::warm_weights;
+
+#[cfg(test)]
+mod batched_tests {
+    use super::*;
+
+    fn packed(rows: usize, cols: usize) -> Mat {
+        let q: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i * 37) % 251) as i8 - 125)
+            .collect();
+        let scales = vec![0.0078125f32; rows * cols / 32];
+        Mat::Q8(crate::packed::PackedQ8 {
+            q,
+            scales,
+            rows,
+            cols,
+        })
+    }
+
+    /// A batched gemm is only worth having if it returns what the loop it replaces returns.
+    /// Without a device both paths return `None` and there is nothing to compare, which is not
+    /// a failure: the CPU build has no batched CUDA path at all.
+    #[test]
+    fn batched_gemm_matches_one_call_per_activation() {
+        let mut compared = 0;
+        for (cols, b) in [(64usize, 3usize), (256, 2), (256, 4), (128, 5)] {
+            let rows = 32;
+            let mat = packed(rows, cols);
+            let acts: Vec<ActQ8> = (0..b)
+                .map(|j| ActQ8 {
+                    q: (0..cols)
+                        .map(|k| (((k + j) * 13) % 101) as i8 - 50)
+                        .collect(),
+                    d: vec![0.00390625f32; cols / 32],
+                    ..Default::default()
+                })
+                .collect();
+            let single: Vec<Vec<f32>> = acts.iter().filter_map(|a| try_gemv(&mat, a)).collect();
+            let batched = match try_gemm_batch(&mat, &acts) {
+                Some(v) => v,
+                None => continue,
+            };
+            assert_eq!(
+                single.len(),
+                acts.len(),
+                "device answered the batch but not one row"
+            );
+            assert_eq!(batched.len(), acts.len(), "batch lost a row block");
+            for (j, (s, bv)) in single.iter().zip(batched.iter()).enumerate() {
+                assert_eq!(s.len(), bv.len());
+                for (i, (x, y)) in s.iter().zip(bv.iter()).enumerate() {
+                    assert!(
+                        (x - y).abs() <= 1e-3 * x.abs().max(1.0),
+                        "activation {j} row {i}: batched {y} against single {x}"
+                    );
+                }
+            }
+            compared += 1;
+        }
+        if compared == 0 {
+            eprintln!("no device in this build: batched parity was not exercised");
+        }
     }
 }
