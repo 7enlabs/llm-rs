@@ -715,8 +715,8 @@ pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::ActQ8;
     use crate::packed::pack_q8_0;
+    use crate::quant::ActQ8;
 
     /// The default build repacks Q8_0 into the four-row layout, so `Mat::Q8x4` is what
     /// the backend sees in a normal run. Accepting only `Mat::Q8` left the GPU idle at
@@ -1021,9 +1021,16 @@ mod batched_tests {
     use super::*;
 
     fn packed(rows: usize, cols: usize) -> Mat {
-        let q: Vec<i8> = (0..rows * cols).map(|i| ((i * 37) % 251) as i8 - 125).collect();
+        let q: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i * 37) % 251) as i8 - 125)
+            .collect();
         let scales = vec![0.0078125f32; rows * cols / 32];
-        Mat::Q8(crate::packed::PackedQ8 { q, scales, rows, cols })
+        Mat::Q8(crate::packed::PackedQ8 {
+            q,
+            scales,
+            rows,
+            cols,
+        })
     }
 
     /// A batched gemm is only worth having if it returns what the loop it replaces returns.
@@ -1037,7 +1044,9 @@ mod batched_tests {
             let mat = packed(rows, cols);
             let acts: Vec<ActQ8> = (0..b)
                 .map(|j| ActQ8 {
-                    q: (0..cols).map(|k| (((k + j) * 13) % 101) as i8 - 50).collect(),
+                    q: (0..cols)
+                        .map(|k| (((k + j) * 13) % 101) as i8 - 50)
+                        .collect(),
                     d: vec![0.00390625f32; cols / 32],
                     ..Default::default()
                 })
@@ -1047,7 +1056,11 @@ mod batched_tests {
                 Some(v) => v,
                 None => continue,
             };
-            assert_eq!(single.len(), acts.len(), "device answered the batch but not one row");
+            assert_eq!(
+                single.len(),
+                acts.len(),
+                "device answered the batch but not one row"
+            );
             assert_eq!(batched.len(), acts.len(), "batch lost a row block");
             for (j, (s, bv)) in single.iter().zip(batched.iter()).enumerate() {
                 assert_eq!(s.len(), bv.len());
