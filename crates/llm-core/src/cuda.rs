@@ -482,11 +482,13 @@ impl Device {
                 return Err("invalid batched activation shape".into());
             }
         }
-        // Column-major k x b, so the inner loop step is b and one activation is a column.
+        // Column-major k x b: element (k, j) sits at k + j * cols, so the leading dimension is
+        // `cols`. Packing it as k * b + j instead puts the stride in the wrong slot and cuBLAS
+        // rejects the call with "parameter had an illegal value" before reading a byte.
         let mut xa = vec![0f32; cols * b];
         for (j, a) in acts.iter().enumerate() {
             for k in 0..cols {
-                xa[k * b + j] = a.q[k] as f32 * a.d[k / 32];
+                xa[k + j * cols] = a.q[k] as f32 * a.d[k / 32];
             }
         }
         let dy = self.slot_output(rows * b)?;
@@ -522,7 +524,7 @@ impl Device {
             cols as i32,
             dx as *const c_void,
             dtype,
-            b as i32,
+            cols as i32,
             &beta as *const f32 as *const c_void,
             dy,
             0, // the output stays f32 in both cases
