@@ -381,7 +381,6 @@ impl Device {
 
     /// Let a test choose the storage without a process-wide env var, since `init`
     /// reads it once. Only compiled for tests.
-
     #[cfg(test)]
     pub(crate) fn set_f16_for_test(&mut self, on: bool) {
         self.f16 = on;
