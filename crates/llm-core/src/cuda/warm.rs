@@ -64,14 +64,19 @@ mod warm_tests {
     /// would pass on a walk that touched nothing.
     #[test]
     fn warm_weights_visits_every_weight_in_the_model() {
+        // `n_head * head_dim` has to be a multiple of the 32-value block as well, or the output
+        // projection is 8 wide and the walk skips it on purpose: with `n_head = 2, head_dim = 4`
+        // the count came to 13 instead of 15 and this test failed for the right reason.
         let n_embd = 32;
-        let model = crate::model::tests::tiny_llama_sized(n_embd, 2, 4, 32);
+        let n_head = 8;
+        let head_dim = 4;
+        let model = crate::model::tests::tiny_llama_sized(n_embd, n_head, head_dim, 32);
         let (visited, uploaded, bytes) = warm_weights(&model);
         let layers = model.layers.len();
         assert_eq!(
             visited,
-            layers * 7,
-            "warm-up must reach the seven matrices in each of the {layers} layers, plus the head"
+            layers * 7 + 1,
+            "warm-up must reach the seven matrices in each of the {layers} layers plus token_embd"
         );
         let zero = ActQ8 {
             q: vec![0i8; n_embd],
