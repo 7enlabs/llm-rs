@@ -1191,8 +1191,12 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 /// f32 to f16 and back, in software so the crate keeps zero dependencies. Used for the KV
 /// cache: one token reads about 44 MB of KV at 192 positions, twice the cost of storing it
 /// in half the bytes, and f16 is the normal precision for a cache like this.
-/// Whole-slice f32 to f16, for the activation vector on its way to the device.
-#[cfg(feature = "cuda")]
+/// Whole-slice f32 to f16, for the activation vector and the weights on their way to the device.
+///
+/// Always compiled, not gated on the cuda feature: the parity test that guards this vector path
+/// has to run in the configuration the crate is normally tested in, and a function behind a
+/// feature is invisible to a test module without it.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn f32_to_f16_vec(src: &[f32], dst: &mut Vec<u16>) {
     dst.clear();
     dst.reserve(src.len());
