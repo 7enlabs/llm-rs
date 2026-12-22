@@ -119,6 +119,22 @@ fn main() {
         cfg.n_layer, cfg.n_head, cfg.n_head_kv, cfg.n_embd, cfg.vocab
     );
     eprintln!("tokenizer: {} merges, eos {}", tok.n_merges(), tok.eos);
+    // A weight reaches the device only when the first matvec touches it, and that first sight
+    // costs a full dequantise plus an upload. Measured on a T4, prefill is flat in prompt length
+    // because of it: 2.17 s for one token, 2.38 s for nineteen. Paying it here keeps it out of
+    // the prefill number and makes the cost visible instead of buried in the first token.
+    #[cfg(all(feature = "cuda", unix))]
+    {
+        let t = Instant::now();
+        let (visited, uploaded, bytes) = llm_core::cuda::warm_weights(&model);
+        if visited > 0 {
+            eprintln!(
+                "[cuda weights at load: {uploaded} of {visited} matrices uploaded, {:.0} MiB, {:.2} s]",
+                bytes as f64 / 1048576.0,
+                t.elapsed().as_secs_f64()
+            );
+        }
+    }
 
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())

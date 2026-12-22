@@ -1015,6 +1015,9 @@ mod tests {
     }
 }
 
+mod warm;
+pub use warm::warm_weights;
+
 #[cfg(test)]
 mod batched_tests {
     use super::*;
