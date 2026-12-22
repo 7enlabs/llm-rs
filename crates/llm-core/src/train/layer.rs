@@ -297,6 +297,17 @@ fn expert_threads(d: usize, d_hid: usize) -> usize {
 }
 
 fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
+    expert_forward_with_threads(x, ex, d, d_hid, expert_threads(d, d_hid))
+}
+
+fn expert_forward_with_threads(
+    x: &[f32],
+    ex: &Expert,
+    d: usize,
+    d_hid: usize,
+    threads: usize,
+) -> Vec<f32> {
+    let threads = threads.clamp(1, d_hid.max(1));
     let mut act = vec![0f32; d_hid];
     // The adapters add to the projections' outputs, not to the weights: gate and up are `d_hid` long, down is
     // `d` long. Deltas are computed once here, before the activation, because that is where the output lives.
@@ -308,7 +319,6 @@ fn expert_forward(x: &[f32], ex: &Expert, d: usize, d_hid: usize) -> Vec<f32> {
         ads[1].apply_into(x, &mut dup_delta);
     }
 
-    let threads = expert_threads(d, d_hid);
     let chunk = d_hid.div_ceil(threads).max(1);
     if threads == 1 {
         gate_up_rows(x, ex, &dgate_delta, &dup_delta, d, 0, &mut act);
@@ -745,6 +755,24 @@ mod layer_tests {
                     "threads={threads} output {o} differs"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn threaded_expert_forward_matches_serial_with_odd_tail_chunks() {
+        let (d, d_hid) = (67usize, 4099usize);
+        let ex = Expert {
+            gate: vals(d_hid * d, 910, -0.5, 0.5),
+            up: vals(d_hid * d, 911, -0.5, 0.5),
+            down: vals(d * d_hid, 912, -0.5, 0.5),
+            lora: None,
+        };
+        let x = vals(d, 913, -1.0, 1.0);
+        let serial = expert_forward_with_threads(&x, &ex, d, d_hid, 1);
+        let parallel = expert_forward_with_threads(&x, &ex, d, d_hid, 4);
+        assert_eq!(parallel.len(), serial.len());
+        for (o, (actual, expected)) in parallel.iter().zip(&serial).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "output row {o}");
         }
     }
 
