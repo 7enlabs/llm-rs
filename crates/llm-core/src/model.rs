@@ -7125,6 +7125,8 @@ mod mv_t_tests {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod f16_vec_tests {
+    use super::{f32_to_f16, f32_to_f16_vec};
+
     /// The vector path replaced a hand-written scalar converter, so it has to agree with it bit
     /// for bit, including the rounding tie, the subnormal tail and the values that overflow to
     /// infinity. A speedup that changes the weights is not a speedup.
