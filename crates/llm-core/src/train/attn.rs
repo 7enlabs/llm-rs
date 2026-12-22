@@ -613,6 +613,9 @@ pub struct AttnCache {
     pub out: Vec<Vec<f32>>,
 }
 
+/// One key/value head's share of the attention gradients: `dq`, `dk`, `dv` for the whole window.
+type KvGrads = (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>);
+
 impl AttnBlock {
     /// The width of one query head, from the weights rather than from `d / n_head`.
     ///
@@ -692,30 +695,40 @@ impl AttnBlock {
         let qd = self.q_dim();
         let kd = self.kv_dim();
         let scale = 1.0 / (qd as f32).sqrt();
+        // Positions are independent here: the projection of position `i` reads `xs[i]` and its own row of
+        // the weights, and the rotation needs only the position number. Splitting by position therefore
+        // gives each position exactly the value the serial loop gives it.
+        let per_position = self.d * (self.n_head + 2 * self.n_head_kv) * qd.max(kd);
+        let workers = super::par::workers_for(t, per_position);
+        let projected: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> =
+            super::par::map_range(t, workers, |pos| {
+                let x = &xs[pos];
+                let mut qh = self.proj(0, &self.wq, x, self.n_head * qd);
+                let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * kd);
+                let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * kd);
+                // The engine normalises each head, then rotates it. Doing the rotation first would still converge, so
+                // only a comparison against the engine's own forward shows the order.
+                let finish =
+                    |buf: &mut Vec<f32>, heads: usize, width: usize, norm: Option<&Vec<f32>>| {
+                        for h in 0..heads {
+                            let head = &mut buf[h * width..(h + 1) * width];
+                            // The norm covers the first `n.len()` values of the head, which is what the file declares.
+                            if let Some(n) = norm {
+                                let upto = n.len().min(head.len());
+                                let normed = rmsnorm(&head[..upto], n, eps);
+                                head[..upto].copy_from_slice(&normed);
+                            }
+                            rope_head(head, pos, self.rope_base, self.rope_interleaved);
+                        }
+                    };
+                finish(&mut qh, self.n_head, qd, self.q_norm.as_ref());
+                finish(&mut kh, self.n_head_kv, kd, self.k_norm.as_ref());
+                (qh, kh, vh)
+            });
         let mut q = Vec::with_capacity(t);
         let mut k = Vec::with_capacity(t);
         let mut v = Vec::with_capacity(t);
-        for (pos, x) in xs.iter().enumerate() {
-            let mut qh = self.proj(0, &self.wq, x, self.n_head * qd);
-            let mut kh = self.proj_rows(1, &self.wk, x, self.d, self.n_head_kv * kd);
-            let vh = self.proj_rows(2, &self.wv, x, self.d, self.n_head_kv * kd);
-            // The engine normalises each head, then rotates it. Doing the rotation first would still converge, so
-            // only a comparison against the engine's own forward shows the order.
-            let finish =
-                |buf: &mut Vec<f32>, heads: usize, width: usize, norm: Option<&Vec<f32>>| {
-                    for h in 0..heads {
-                        let head = &mut buf[h * width..(h + 1) * width];
-                        // The norm covers the first `n.len()` values of the head, which is what the file declares.
-                        if let Some(n) = norm {
-                            let upto = n.len().min(head.len());
-                            let normed = rmsnorm(&head[..upto], n, eps);
-                            head[..upto].copy_from_slice(&normed);
-                        }
-                        rope_head(head, pos, self.rope_base, self.rope_interleaved);
-                    }
-                };
-            finish(&mut qh, self.n_head, qd, self.q_norm.as_ref());
-            finish(&mut kh, self.n_head_kv, kd, self.k_norm.as_ref());
+        for (qh, kh, vh) in projected {
             q.push(qh);
             k.push(kh);
             v.push(vh);
@@ -723,10 +736,13 @@ impl AttnBlock {
 
         // The attention output is `n_head * vd` wide, not `d`: Qwen3-0.6B has 16 heads of 128, so 2048 wide
         // while `d` is 1024. Writing it into a `d`-wide buffer panicked at the 1024th index.
+        // Position `i` reads `q[i]` and every `k[j]`, `v[j]` with `j <= i`, and writes only `att[i]`, so the
+        // score loop splits by position too. Inside one position the heads still add into the same row in head
+        // order, which is what keeps the value identical to the serial loop.
         let att_w = self.n_head * kd;
-        let mut att = vec![vec![0f32; att_w]; t];
         let group = self.group();
-        for i in 0..t {
+        let att: Vec<Vec<f32>> = super::par::map_range(t, workers, |i| {
+            let mut row = vec![0f32; att_w];
             for h in 0..self.n_head {
                 // several query heads read one key/value head when the file groups them
                 let kvh = h / group;
@@ -748,12 +764,14 @@ impl AttnBlock {
                 }
                 for (j, pj) in e.iter().enumerate() {
                     for c in 0..kd {
-                        att[i][h * qd + c] += pj * v[j][kvh * kd + c];
+                        row[h * qd + c] += pj * v[j][kvh * kd + c];
                     }
                 }
             }
-        }
-        let out: Vec<Vec<f32>> = att.iter().map(|a| self.out_proj(a, att_w)).collect();
+            row
+        });
+        let out: Vec<Vec<f32>> =
+            super::par::map_range(t, workers, |i| self.out_proj(&att[i], att_w));
         AttnCache {
             xs: xs.to_vec(),
             att,
@@ -772,52 +790,105 @@ impl AttnBlock {
         let scale = 1.0 / (qd as f32).sqrt();
 
         // Same width as the attention output: `n_head * kv_dim`, which is 2048 on Qwen3 where `d` is 1024.
-        let mut d_att = vec![vec![0f32; self.n_head * kd]; t];
         // `wo` is `d` rows of `n_head * kv_dim` columns, not `d x d`: Qwen3-0.6B reads 2048 columns into 1024.
         // Indexing it with `o * self.d + c` walked the wrong element for every row past the first.
         let att_w = self.n_head * kd;
+
+        // Two different sharing problems live in this loop, and they take different fixes.
+        //
+        // `d_att[i]` is private to position `i`, so it splits by position with no help. `dwo` is one matrix every
+        // position adds into, so it splits by row instead: worker `w` owns rows `w, w + workers, ...` and four
+        // rows never touch one element. Splitting by row rather than giving each worker a copy keeps the memory
+        // at one matrix and, because each element still sees its positions in increasing order, keeps the sum
+        // bit-identical to the serial loop.
+        let workers = super::par::workers_for(t, self.d * att_w);
         let mut dwo = vec![0f32; self.d * att_w];
-        for i in 0..t {
-            for o in 0..self.d {
-                let g = dout[i][o];
+        let per_row: Vec<(usize, Vec<f32>)> = super::par::map_range(self.d, workers, |o| {
+            let mut row = vec![0f32; att_w];
+            for (i, douti) in dout.iter().enumerate() {
+                let g = douti[o];
                 if g == 0.0 {
                     continue;
                 }
-                for c in 0..att_w {
-                    dwo[o * att_w + c] += g * cache.att[i][c];
-                    d_att[i][c] += self.wo[o * att_w + c] * g;
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot += g * cache.att[i][c];
                 }
             }
+            (o, row)
+        });
+        for (o, row) in per_row {
+            dwo[o * att_w..(o + 1) * att_w].copy_from_slice(&row);
         }
+        let d_att_rows: Vec<Vec<f32>> = super::par::map_range(t, workers, |i| {
+            let mut row = vec![0f32; att_w];
+            for (o, g) in dout[i].iter().enumerate() {
+                if *g == 0.0 {
+                    continue;
+                }
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot += self.wo[o * att_w + c] * g;
+                }
+            }
+            row
+        });
+        let d_att = d_att_rows;
 
-        let mut dq = vec![vec![0f32; self.n_head * qd]; t];
         let kvw = self.n_head_kv * kd;
-        let mut dk = vec![vec![0f32; kvw]; t];
-        let mut dv = vec![vec![0f32; kvw]; t];
         let group = self.group();
 
-        for i in 0..t {
-            for h in 0..self.n_head {
-                let kvh = h / group;
-                let keys: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.k[j][kvh * kd..(kvh + 1) * kd].to_vec())
-                    .collect();
-                let values: Vec<Vec<f32>> = (0..=i)
-                    .map(|j| cache.v[j][kvh * kd..(kvh + 1) * kd].to_vec())
-                    .collect();
-                let qi = cache.q[i][h * qd..(h + 1) * qd].to_vec();
-                let douti = d_att[i][h * qd..(h + 1) * qd].to_vec();
-                let (dqi, dkj, dvj) = attention_backward(&qi, &keys, &values, scale, &douti);
-                for c in 0..qd {
-                    dq[i][h * qd + c] += dqi[c];
-                }
-                // Every query head reading this kv head adds its share: a grouped file's K/V projection saw all of
-                // them, so its gradient is the sum. Overwriting here is the bug this accumulation prevents.
-                for (slot, j) in (0..=i).enumerate() {
-                    for c in 0..kd {
-                        dk[j][kvh * kd + c] += dkj[slot][c];
-                        dv[j][kvh * kd + c] += dvj[slot][c];
+        // This loop cannot split by position: position `i` writes into every `j <= i`, so the row `j` of
+        // `dk`/`dv` receives contributions from many positions and their order is the loop's order. It can split
+        // by key/value head instead, and that costs nothing in exactness: kv head `g` owns columns
+        // `g*kd..(g+1)*kd` of every row, no other worker touches them, and the worker walks `i` ascending and the
+        // query heads of its group in their own order, which is the serial sequence element for element.
+        let score_workers =
+            super::par::workers_for(t, self.n_head * qd * qd).min(self.n_head_kv.max(1));
+        let per_kv: Vec<KvGrads> = super::par::map_range(self.n_head_kv, score_workers, |g| {
+            let mut dq = vec![vec![0f32; self.n_head * qd]; t];
+            let mut dk = vec![vec![0f32; kvw]; t];
+            let mut dv = vec![vec![0f32; kvw]; t];
+            for i in 0..t {
+                for h in (0..self.n_head).filter(|h| h / group == g) {
+                    let keys: Vec<Vec<f32>> = (0..=i)
+                        .map(|j| cache.k[j][g * kd..(g + 1) * kd].to_vec())
+                        .collect();
+                    let values: Vec<Vec<f32>> = (0..=i)
+                        .map(|j| cache.v[j][g * kd..(g + 1) * kd].to_vec())
+                        .collect();
+                    let qi = cache.q[i][h * qd..(h + 1) * qd].to_vec();
+                    let douti = d_att[i][h * qd..(h + 1) * qd].to_vec();
+                    let (dqi, dkj, dvj) = attention_backward(&qi, &keys, &values, scale, &douti);
+                    for c in 0..qd {
+                        dq[i][h * qd + c] += dqi[c];
                     }
+                    // Every query head reading this kv head adds its share: a grouped file's K/V projection
+                    // saw all of them, so its gradient is the sum.
+                    for (slot, j) in (0..=i).enumerate() {
+                        for c in 0..kd {
+                            dk[j][g * kd + c] += dkj[slot][c];
+                            dv[j][g * kd + c] += dvj[slot][c];
+                        }
+                    }
+                }
+            }
+            (dq, dk, dv)
+        });
+        // Each worker owns whole columns of `dk`/`dv` (one kv head) and one set of query heads, so the parts add
+        // up with no overlap at all and there is nothing to order: no element is written twice.
+        let mut dq = vec![vec![0f32; self.n_head * qd]; t];
+        let mut dk = vec![vec![0f32; kvw]; t];
+        let mut dv = vec![vec![0f32; kvw]; t];
+        for (n, (dq_p, dk_p, dv_p)) in per_kv.into_iter().enumerate() {
+            for i in 0..t {
+                for h in (0..self.n_head).filter(|h| h / group == n) {
+                    for c in 0..qd {
+                        dq[i][h * qd + c] += dq_p[i][h * qd + c];
+                    }
+                }
+                for c in 0..kd {
+                    let col = n * kd + c;
+                    dk[i][col] += dk_p[i][col];
+                    dv[i][col] += dv_p[i][col];
                 }
             }
         }

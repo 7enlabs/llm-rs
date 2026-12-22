@@ -68,6 +68,21 @@ pub struct LayerGrads {
     pub d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]>,
 }
 
+/// One position's output of the mixture: which experts it picked, what each of them produced, and the
+/// residual sum.
+type MixRow = (Vec<usize>, Vec<Vec<f32>>, Vec<f32>);
+
+/// One position's share of a layer's backward, kept apart from the shared accumulators so a block of
+/// positions can be computed in parallel and merged in position order.
+struct PositionGrad {
+    d_hn: Vec<f32>,
+    d_router: Vec<Vec<f32>>,
+    d_experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>>,
+    d_shexp: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]>,
+}
+
 impl Layer {
     pub fn forward(&self, xs: &[Vec<f32>]) -> LayerCache {
         let t = xs.len();
@@ -91,10 +106,11 @@ impl Layer {
             .map(|x| rmsnorm(x, &self.norm2, self.eps))
             .collect();
 
-        let mut selected = Vec::with_capacity(t);
-        let mut expert_out = Vec::with_capacity(t);
-        let mut out = Vec::with_capacity(t);
-        for i in 0..t {
+        // The mixture is the bulk of a layer's arithmetic and every position runs it alone: routing reads
+        // `hn2[i]`, the experts read `hn2[i]`, and the residual reads `x1[i]`. Nothing is shared, so the rows
+        // split by position and each position gets the value the serial loop gives it.
+        let workers = super::par::workers_for(t, self.d_hid * self.d * 3);
+        let rows: Vec<MixRow> = super::par::map_range(t, workers, |i| {
             let (picked, outs, mixed) = route_and_mix(
                 &self.router,
                 &self.experts,
@@ -113,9 +129,16 @@ impl Layer {
                 }
             };
             let s = self.resid_scale;
-            out.push((0..self.d).map(|c| x1[i][c] + s * mixed[c]).collect());
+            let out = (0..self.d).map(|c| x1[i][c] + s * mixed[c]).collect();
+            (picked, outs, out)
+        });
+        let mut selected = Vec::with_capacity(t);
+        let mut expert_out = Vec::with_capacity(t);
+        let mut out = Vec::with_capacity(t);
+        for (picked, outs, row) in rows {
             selected.push(picked);
             expert_out.push(outs);
+            out.push(row);
         }
         LayerCache {
             xs: xs.to_vec(),
@@ -154,35 +177,163 @@ impl Layer {
         let mut d_lora: Vec<Option<[crate::lora::UpdateGrad; 3]>> = vec![None; self.experts.len()];
         let mut d_shexp_lora: Option<[crate::lora::UpdateGrad; 3]> = None;
 
-        for i in 0..t {
-            let d_hn = route_and_mix_backward(
-                &self.router,
-                &self.experts,
-                &cache.hn2[i],
-                &cache.selected[i],
-                &cache.expert_out[i],
-                &din[i],
-                self.d,
-                self.d_hid,
-                &mut d_router,
-                &mut d_experts,
-                self.expert_scale,
-                &mut d_lora,
+        // The mixture's backward accumulates into shared buffers (`d_router`, `d_experts`, `d_shexp`,
+        // `d_lora`), and float addition is not associative, so a worker cannot simply hold its own copy and add
+        // the copies at the end: that would change the sum's order. Instead a small block of positions is
+        // computed in parallel and its per-position pieces are then merged in position order, exactly as the
+        // serial loop would. The block only bounds memory: at `d_hid` 3072 one position's expert gradient is
+        // 37 MB, so four positions in flight is 150 MB instead of the 38 GB that all 1023 would need.
+        let parallel = super::par::workers_for(t, self.d_hid * self.d * 3) > 1;
+        let block = if parallel {
+            let per_position = self
+                .experts
+                .iter()
+                .map(|e| e.gate.len() + e.up.len() + e.down.len())
+                .sum::<usize>();
+            let budget: usize = 256 * 1024 * 1024 / 4; // floats, ~256 MB of scratch
+            budget
+                .checked_div(per_position)
+                .unwrap_or(1)
+                .clamp(1, 8.min(t.max(1)))
+        } else {
+            1
+        };
+
+        for lo in (0..t).step_by(block) {
+            let hi = (lo + block).min(t);
+            let pieces: Vec<PositionGrad> = super::par::map_range(
+                hi - lo,
+                super::par::workers_for(hi - lo, self.d_hid * self.d * 3),
+                |off| {
+                    let i = lo + off;
+                    // Each position's own scratch copy of the shared buffers, so nothing is shared inside the block.
+                    let mut d_router_i = vec![vec![0f32; self.d]; self.router.len()];
+                    let mut d_experts_i: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = self
+                        .experts
+                        .iter()
+                        .map(|e| {
+                            (
+                                vec![0f32; e.gate.len()],
+                                vec![0f32; e.up.len()],
+                                vec![0f32; e.down.len()],
+                            )
+                        })
+                        .collect();
+                    let mut d_lora_i: Vec<Option<[crate::lora::UpdateGrad; 3]>> =
+                        vec![None; self.experts.len()];
+                    let d_hn = route_and_mix_backward(
+                        &self.router,
+                        &self.experts,
+                        &cache.hn2[i],
+                        &cache.selected[i],
+                        &cache.expert_out[i],
+                        &din[i],
+                        self.d,
+                        self.d_hid,
+                        &mut d_router_i,
+                        &mut d_experts_i,
+                        self.expert_scale,
+                        &mut d_lora_i,
+                    );
+                    let mut d_hn = d_hn;
+                    let mut d_shexp_delta: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+                    let mut d_shexp_lora_delta: Option<[crate::lora::UpdateGrad; 3]> = None;
+                    // The shared expert sees the same upstream gradient as the mixture and is a dense MLP.
+                    if let Some(sh) = &self.shexp {
+                        let (dx, dg, du, dd, dl) = super::expert::expert_backward_with_lora(
+                            &cache.hn2[i],
+                            sh,
+                            self.d,
+                            self.d_hid,
+                            &din[i],
+                        );
+                        d_shexp_lora_delta = dl;
+                        if let Some(slot) = d_shexp_delta.as_mut() {
+                            for (a, b) in slot.0.iter_mut().zip(&dg) {
+                                *a += b;
+                            }
+                            for (a, b) in slot.1.iter_mut().zip(&du) {
+                                *a += b;
+                            }
+                            for (a, b) in slot.2.iter_mut().zip(&dd) {
+                                *a += b;
+                            }
+                        } else {
+                            d_shexp_delta = Some((dg, du, dd));
+                        }
+                        for (c, v) in dx.iter().enumerate() {
+                            d_hn[c] += v;
+                        }
+                    }
+                    PositionGrad {
+                        d_hn,
+                        d_router: d_router_i,
+                        d_experts: d_experts_i,
+                        d_lora: d_lora_i,
+                        d_shexp: d_shexp_delta,
+                        d_shexp_lora: d_shexp_lora_delta,
+                    }
+                },
             );
-            for (c, v) in d_hn.iter().enumerate() {
-                d_hn2[i][c] += v;
-            }
-            // The shared expert sees the same upstream gradient as the mixture and is a dense MLP.
-            if let Some(sh) = &self.shexp {
-                let (dx, dg, du, dd, dl) = super::expert::expert_backward_with_lora(
-                    &cache.hn2[i],
-                    sh,
-                    self.d,
-                    self.d_hid,
-                    &din[i],
-                );
-                // The shared expert is one MLP seen by every position, so its adapter gradient accumulates too.
-                if let Some(dl) = dl {
+            // Merge in position order: within a block the pieces are added `lo, lo+1, ...`, and blocks run in
+            // ascending order, so every shared element sees its contributions in the same sequence as before.
+            for (off, piece) in pieces.into_iter().enumerate() {
+                let i = lo + off;
+                for (c, v) in piece.d_hn.iter().enumerate() {
+                    d_hn2[i][c] += v;
+                }
+                for (e, row) in piece.d_router.iter().enumerate() {
+                    for (c, v) in row.iter().enumerate() {
+                        d_router[e][c] += v;
+                    }
+                }
+                for (e, (dg, du, dd)) in piece.d_experts.iter().enumerate() {
+                    let acc = &mut d_experts[e];
+                    for (a, b) in acc.0.iter_mut().zip(dg) {
+                        *a += b;
+                    }
+                    for (a, b) in acc.1.iter_mut().zip(du) {
+                        *a += b;
+                    }
+                    for (a, b) in acc.2.iter_mut().zip(dd) {
+                        *a += b;
+                    }
+                }
+                for (e, slot) in piece.d_lora.iter().enumerate() {
+                    let Some(g) = slot else { continue };
+                    match d_lora[e].as_mut() {
+                        None => d_lora[e] = Some(g.clone()),
+                        Some(acc) => {
+                            for (k, gg) in g.iter().enumerate() {
+                                for (a, b) in acc[k].d_a.iter_mut().zip(&gg.d_a) {
+                                    *a += b;
+                                }
+                                for (a, b) in acc[k].d_b.iter_mut().zip(&gg.d_b) {
+                                    *a += b;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((dg, du, dd)) = piece.d_shexp {
+                    let slot = d_shexp.get_or_insert_with(|| {
+                        (
+                            vec![0f32; dg.len()],
+                            vec![0f32; du.len()],
+                            vec![0f32; dd.len()],
+                        )
+                    });
+                    for (a, b) in slot.0.iter_mut().zip(&dg) {
+                        *a += b;
+                    }
+                    for (a, b) in slot.1.iter_mut().zip(&du) {
+                        *a += b;
+                    }
+                    for (a, b) in slot.2.iter_mut().zip(&dd) {
+                        *a += b;
+                    }
+                }
+                if let Some(dl) = piece.d_shexp_lora {
                     match d_shexp_lora.as_mut() {
                         None => d_shexp_lora = Some(dl),
                         Some(acc) => {
@@ -196,25 +347,6 @@ impl Layer {
                             }
                         }
                     }
-                }
-                for (c, v) in dx.iter().enumerate() {
-                    d_hn2[i][c] += v;
-                }
-                let slot = d_shexp.get_or_insert_with(|| {
-                    (
-                        vec![0f32; sh.gate.len()],
-                        vec![0f32; sh.up.len()],
-                        vec![0f32; sh.down.len()],
-                    )
-                });
-                for (a, b) in slot.0.iter_mut().zip(dg) {
-                    *a += b;
-                }
-                for (a, b) in slot.1.iter_mut().zip(du) {
-                    *a += b;
-                }
-                for (a, b) in slot.2.iter_mut().zip(dd) {
-                    *a += b;
                 }
             }
         }

@@ -575,6 +575,7 @@ mod mla_lora;
 mod moe;
 pub mod mtp;
 mod optim;
+mod par;
 mod rope;
 mod stack;
 
