@@ -96,7 +96,7 @@ git add Cargo.toml Cargo.lock
 git commit -q -m "chore: version $version"
 # main takes changes through a pull request, so the bump lands on a branch and the tag is made on the
 # commit that merge produces. Tagging here would name a commit that main never contains.
-git push -q -u origin "release/v$version" || die "could not push release/v$version"
+git push -q origin "HEAD:refs/heads/release/v$version" || die "could not push release/v$version"
 echo "committed $version on release/v$version and pushed it"
 echo "next: gh pr create --base main --head release/v$version --title 'chore: version $version'"
 echo "      after the merge: scripts/tag-release.sh $version"
