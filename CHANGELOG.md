@@ -4,6 +4,34 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
+## [Unreleased]
+
+### Added
+- Continuous greedy request scheduling with a paged KV block pool, prompt cache reuse, SSE output,
+  `/ready` and `/readyz` drain states, OpenAI compatible chat routes, and Prometheus counters. (#360, #394, #422, #429, #434, #444, #447, #462)
+- Mamba and Nemotron hybrid model loading and forward paths, including exact checks against ggml
+  for the SSM block, convolution, norms, quantised dots and real GGUF shapes. (#392-#409, #415-#417, #423-#431)
+- Device backend seam, Vulkan Q8/Q4 matvec, optional CUDA Q8 decode, and optional Ascend ACLNN Q8
+  decode behind cargo features. (#445, #448, #450, #454, #455, #472, #475)
+- Offline DPO, GRPO process advantages, per-sample token means, agent rollout cache, tool verifier,
+  media evaluation, and held-out audio/video gates. (#367, #371, #372, #375, #376, #437, #439, #440, #449, #465, #466, #468)
+
+### Changed
+- Q4_K, Q6_K, IQ2_S, IQ3_S and Q8_0 paths gained exact ggml parity checks, wider decode kernels,
+  packed KV options and safer GGUF offset validation. (#356, #358, #359, #457, #458, #469, #500)
+- Training now parallelises expert rows and independent positions, keeps checkpoint writes atomic,
+  and reports measured held-out and off-support results. (#487, #499, #501)
+- CUDA uploads weights at load, converts FP16 in vector batches, and batches prompt GEMM calls.
+  Kaggle T4 validation on the repaired path recorded 4,330 device operations and 0 fallback operations. (#483, #484, #496, #497, #498, #502)
+
+### Fixed
+- GGUF offset arithmetic and streamed tensor bounds reject overflow before mapping data. (#500)
+- cuBLAS GEMM uses its documented default algorithm on the CUDA path. (#502)
+
+### Verification
+- Main CI, hardcode baseline, docs and release parser gates are run before version bump.
+- CUDA and Ascend support remain hardware gated by #413 and #414. No full device support claim is made here.
+
 ## 0.3.0 - 2026-12-16
 
 ### Vision
@@ -217,7 +245,7 @@ in measured speed, not every commit.
   and the top logits keep their order, with a 2.4% gap on top-1 (`llama.cpp 6342 18.83 | 1 15.90 |
   25 15.42`, `llm-rs 18.37 | 15.71 | 15.25`). `The capital of France is` -> `Paris.`
 - Speed, stated plainly: this file puts its fused qkv in **Q5_K**, and there is no Q5_K kernel
-  here — the module in `q5k` is a 174 byte prototype without the second scale a `.gguf` carries,
+  here, the module in `q5k` is a 174 byte prototype without the second scale a `.gguf` carries,
   so its bytes cannot be taken across. Those rows run raw, exact but slow: about **1.1 tok/s** on
   four cores. Q4_K and Q6_K tensors keep their kernels.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Production gate: measure targets T1..T7 (open work is tracked in issue #488), print PASS/FAIL.
+# Production gate: measure targets T1..T7 and print PASS, FAIL, SKIP or OPEN.
 # One failed item fails the whole gate (exit 1). Thresholds come from the environment.
 #
 #   scripts/production_gate.sh <model.gguf>

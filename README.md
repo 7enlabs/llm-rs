@@ -33,8 +33,8 @@ curl -s -X POST http://127.0.0.1:18088/v1/completions \
   -d '{"prompt":"The capital of France is","max_tokens":16,"temperature":0}'
 ```
 
-Loopback only, one request at a time: the engine owns one KV cache and one
-thread pool, and the doc comment on `handle` says what that costs. `/health`
+Loopback only: greedy requests share the continuous scheduler and KV block pool;
+nonzero-temperature requests use the single-request path. `/health`
 answers the embedding width (`n_embd`), not the model name; `/v1/completions` answers the text and what the request
 cost in tokens and seconds. `/ready` (also `/readyz`) answers 200 while the
 process takes work and 503 once SIGTERM starts the drain; `/health` stays 200
@@ -90,7 +90,8 @@ Machine for the rows below: 4 vCPU AMD EPYC box, 32 MiB L3, 8 GB RAM.
   concurrent clients against a running `llm-serve` and prints the ratio to one
   client, so a scaling claim shows its whole curve instead of its best point.
 - `scripts/production_gate.sh` prints PASS/FAIL for the production targets;
-  what is still open is in issue #488.
+  remaining performance gaps are printed as `OPEN` lines and need a fresh
+  measurement before release.
 
 ## Layout
 
