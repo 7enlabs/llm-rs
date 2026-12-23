@@ -17,6 +17,11 @@ type CublasDestroy = unsafe extern "C" fn(Handle) -> i32;
 /// FP16 storage, FP32 accumulate: `cublasGemmEx` with `CUDA_R_16F` operands and
 /// `CUBLAS_COMPUTE_32F`. Halves both the resident weight bytes and the bytes moved per
 /// matvec, which is the limit a decode step hits on a small model.
+const CUBLAS_GEMM_DEFAULT: i32 = -1;
+
+// cuBLAS uses -1 for its heuristic default algorithm. Zero is a valid enum value
+// in older APIs but returns CUBLAS_STATUS_NOT_SUPPORTED for this FP16/FP32 shape
+// on the T4 runtime used by the GPU gate.
 type CublasGemmEx = unsafe extern "C" fn(
     Handle,
     i32,           // opA
@@ -450,7 +455,7 @@ impl Device {
                 // stride fixed.
                 rows as i32,
                 68, // CUBLAS_COMPUTE_32F
-                0,  // CUBLAS_GEMM_DEFAULT
+                CUBLAS_GEMM_DEFAULT,
             );
             if rc != 0 {
                 return Err(format!("cublasGemmEx failed rc={rc}"));
@@ -540,7 +545,7 @@ impl Device {
             0, // the output stays f32 in both cases
             rows as i32,
             68, // CUBLAS_COMPUTE_32F
-            0,  // CUBLAS_GEMM_DEFAULT
+            CUBLAS_GEMM_DEFAULT,
         );
         if rc != 0 {
             return Err(format!("cublasGemmEx batched failed rc={rc}"));
