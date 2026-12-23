@@ -354,6 +354,274 @@ impl AdamW {
     }
 }
 
+/// Which optimiser a dense run uses.
+///
+/// A flag rather than a trait object: the loop calls one `step` per iteration, and the two paths
+/// differ only in which struct owns the state. A `dyn` here would buy nothing and cost a vtable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Optim {
+    #[default]
+    AdamW,
+    /// Muon on matrix parameters, AdamW on the rest. See [`MuonHybrid`].
+    Muon,
+}
+
+impl Optim {
+    /// The CLI spelling, for the argument parser and for the report line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Optim::AdamW => "adamw",
+            Optim::Muon => "muon",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "adamw" => Some(Optim::AdamW),
+            "muon" => Some(Optim::Muon),
+            _ => None,
+        }
+    }
+}
+
+/// The three coefficients of Muon's quintic Newton-Schulz polynomial, `a x + b x^3 + c x^5`
+/// with `x` a singular value. From Jordan et al. 2024, quoted verbatim by Moonlight
+/// (arXiv 2502.16982, Eq. 2), which reuses them unchanged.
+const NS_A: f32 = 3.4445;
+const NS_B: f32 = -4.7750;
+const NS_C: f32 = 2.0315;
+
+/// Moonlight's static per-shape scale, `0.2 * sqrt(max(rows, cols))`.
+///
+/// Without it the per-element RMS of the orthogonalised update differs by shape, so an AdamW-tuned
+/// learning rate does not carry over (arXiv 2502.16982, Section 2). It is a correction for unit
+/// mismatch, not a speed claim.
+const MOONLIGHT_SHAPE: f32 = 0.2;
+
+/// `out = a * b`, with `a` of shape `(ar, ac)` and `b` of shape `(ac, bc)`.
+fn mm(a: &[f32], ar: usize, ac: usize, b: &[f32], bc: usize) -> Vec<f32> {
+    let mut out = vec![0f32; ar * bc];
+    for i in 0..ar {
+        let arow = &a[i * ac..(i + 1) * ac];
+        let orow = &mut out[i * bc..(i + 1) * bc];
+        for (k, av) in arow.iter().enumerate() {
+            if *av == 0.0 {
+                continue;
+            }
+            let brow = &b[k * bc..(k + 1) * bc];
+            for (o, bv) in orow.iter_mut().zip(brow) {
+                *o += av * bv;
+            }
+        }
+    }
+    out
+}
+
+/// `X Xᵀ` for `x` of shape `(rows, cols)`, an `rows x rows` matrix.
+///
+/// Written out rather than routed through [`mm`]: `mm` takes two full matrices and would need a
+/// transpose allocation per Newton-Schulz iteration for the same sum.
+fn gram(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rows * rows];
+    for i in 0..rows {
+        let xi = &x[i * cols..(i + 1) * cols];
+        for j in i..rows {
+            let xj = &x[j * cols..(j + 1) * cols];
+            let mut acc = 0f32;
+            for (a, b) in xi.iter().zip(xj) {
+                acc += a * b;
+            }
+            out[i * rows + j] = acc;
+            out[j * rows + i] = acc;
+        }
+    }
+    out
+}
+
+fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = x[r * cols + c];
+        }
+    }
+    out
+}
+
+/// Replace `x` by an approximation of its polar factor `U V^T`, in place, over `steps` iterations.
+///
+/// The Gram matrix is formed on the shorter side: the polar factor commutes with transposition,
+/// so a `2048 x 1024` weight is orthogonalised as `1024 x 2048` and the `m x m` product costs
+/// `1024^2` instead of `2048^2`. A zero or non-finite matrix becomes zeros rather than NaN: an
+/// all-zero gradient step happens on a zero-length batch, and NaN there would poison every later
+/// step.
+pub fn polar(x: &mut [f32], rows: usize, cols: usize, steps: u32) {
+    debug_assert_eq!(x.len(), rows * cols);
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let fro = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !fro.is_finite() || fro <= 0.0 {
+        x.fill(0.0);
+        return;
+    }
+    let inv = 1.0 / fro;
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+    let flip = rows > cols;
+    let mut buf = if flip {
+        transpose(x, rows, cols)
+    } else {
+        x.to_vec()
+    };
+    let (r, c) = if flip { (cols, rows) } else { (rows, cols) };
+    for _ in 0..steps {
+        let gram = gram(&buf, r, c); // X X^T, r by r
+        let ax = mm(&gram, r, r, &buf, c);
+        let a2 = mm(&gram, r, r, &gram, r);
+        let a2x = mm(&a2, r, r, &buf, c);
+        for i in 0..buf.len() {
+            buf[i] = NS_A * buf[i] + NS_B * ax[i] + NS_C * a2x[i];
+        }
+    }
+    if flip {
+        x.copy_from_slice(&transpose(&buf, r, c));
+    } else {
+        x.copy_from_slice(&buf);
+    }
+}
+
+/// One matrix a hybrid step treats as a matrix, in flat parameter order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuonMatrix {
+    /// Offset of the matrix's first element in the flat parameter vector.
+    pub offset: usize,
+    /// Offset of the matrix's first element in the momentum buffer, which holds matrices only.
+    pub state: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl MuonMatrix {
+    pub fn len(&self) -> usize {
+        self.rows * self.cols
+    }
+}
+
+/// Muon on the matrices, AdamW on everything else.
+///
+/// Muon orthogonalises the momentum of a matrix-valued parameter and steps every matrix in the same
+/// spectral geometry; it has no meaning for a vector, so embeddings, norms, routers and the output
+/// head stay on AdamW. That split is what Moonlight and Muon+ do, and it is why this is a hybrid
+/// rather than a replacement.
+///
+/// The momentum is held for matrix parameters only, `4 B` per matrix parameter. Weight decay is
+/// deliberately not applied here: Moonlight finds it load-bearing for scaling, so adding it without
+/// a sweep would be a silent behaviour change, and the caller's `--optim muon` path documents it.
+pub struct MuonHybrid {
+    adam: AdamW,
+    momentum: Vec<f32>,
+    matrices: Vec<MuonMatrix>,
+    /// Momentum coefficient. 0.95 is the Moonlight value quoted with the update rule.
+    pub beta: f32,
+    pub ns_steps: u32,
+}
+
+impl MuonHybrid {
+    /// Build the hybrid around an AdamW that already carries the learning rate and schedule.
+    pub fn new(adam: AdamW, matrices: Vec<MuonMatrix>) -> Self {
+        let total = matrices.iter().map(|m| m.len()).sum();
+        MuonHybrid {
+            adam,
+            momentum: vec![0f32; total],
+            matrices,
+            beta: 0.95,
+            ns_steps: 5,
+        }
+    }
+
+    /// Rebuild a hybrid from checkpointed momentum, refusing a length that does not fit the matrix layout.
+    pub fn restore(adam: AdamW, matrices: Vec<MuonMatrix>, momentum: Vec<f32>) -> Option<Self> {
+        let total: usize = matrices.iter().map(|m| m.len()).sum();
+        if momentum.len() != total {
+            return None;
+        }
+        let mut out = Self::new(adam, matrices);
+        out.momentum = momentum;
+        Some(out)
+    }
+
+    /// The AdamW tail and the matrix momentum, for a checkpoint.
+    pub fn state(&self) -> (&AdamW, &[f32]) {
+        (&self.adam, &self.momentum)
+    }
+
+    pub fn lr(&self) -> f32 {
+        self.adam.lr
+    }
+    pub fn set_lr(&mut self, lr: f32) {
+        self.adam.lr = lr;
+    }
+    pub fn step_count(&self) -> u32 {
+        self.adam.step_count
+    }
+    /// One step over the whole flat parameter vector.
+    ///
+    /// Every range the matrices do not cover is AdamW's, walked as slices in offset order, so a
+    /// vector parameter is never touched by Muon and a matrix is never touched twice.
+    pub fn step(&mut self, p: &mut [f32], g: &[f32]) {
+        debug_assert_eq!(p.len(), g.len());
+        self.adam.begin_step();
+        let mut at = 0usize;
+        for m in self.matrices.clone() {
+            debug_assert!(m.offset >= at, "matrices must arrive in flat order");
+            if m.offset > at {
+                self.adam
+                    .step_slice(at, &mut p[at..m.offset], &g[at..m.offset]);
+            }
+            self.step_matrix(&m, p, g);
+            at = m.offset + m.len();
+        }
+        if at < p.len() {
+            self.adam.step_slice(at, &mut p[at..], &g[at..]);
+        }
+    }
+
+    fn step_matrix(&mut self, m: &MuonMatrix, p: &mut [f32], g: &[f32]) {
+        let n = m.len();
+        let mom = &mut self.momentum[m.state..m.state + n];
+        let grads = &g[m.offset..m.offset + n];
+        for (s, gv) in mom.iter_mut().zip(grads) {
+            *s = self.beta * *s + gv;
+        }
+        let mut dir = mom.to_vec();
+        polar(&mut dir, m.rows, m.cols, self.ns_steps);
+        let scale = MOONLIGHT_SHAPE * (m.rows.max(m.cols) as f32).sqrt();
+        for (w, d) in p[m.offset..m.offset + n].iter_mut().zip(&dir) {
+            *w -= self.adam.lr * (scale * d + self.adam.wd * *w);
+        }
+    }
+}
+
+/// The carried optimiser state of a run, whichever kernel it uses.
+///
+/// A checkpoint has to round-trip this whole value: an AdamW run needs its moments, a Muon run
+/// needs its matrix momentum as well. Carrying only [`AdamW`] silently reset Muon momentum at
+/// every chunk boundary.
+pub enum OptimState {
+    AdamW(AdamW),
+    Muon(MuonHybrid),
+}
+
+impl OptimState {
+    pub fn step_count(&self) -> u32 {
+        match self {
+            OptimState::AdamW(a) => a.step_count,
+            OptimState::Muon(m) => m.step_count(),
+        }
+    }
+}
+
 /// Scale every tensor by one factor when the global L2 norm of all gradients exceeds `max_norm`.
 ///
 /// Returns the norm before clipping. Clipping one tensor at a time would change the direction of the
@@ -630,6 +898,158 @@ mod optim_tests {
         }
         for (x, y) in v.iter().zip(v2.iter()) {
             assert!((x - y).abs() <= x * 0.30 + 1e-9, "{x} -> {y}");
+        }
+    }
+
+    /// A deterministic matrix, reproducible across platforms: an integer LCG, not a float RNG.
+    fn full_rank(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..rows * cols)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / (u32::MAX >> 1) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    /// The same five-step iteration written a different way: pad to square, no transpose branch, and
+    /// `A = X Xᵀ` folded into one Horner step. If the fast path in [`polar`] had an indexing or
+    /// orientation bug, this would not have the same bug.
+    ///
+    /// A tolerance near 1e-2 rather than 1e-6 is right: the quintic is not exact orthogonalisation,
+    /// and two mathematically identical evaluations differ only by f32 rounding order.
+    fn reference_polar(x: &[f32], rows: usize, cols: usize, steps: u32) -> Vec<f32> {
+        let k = rows.max(cols);
+        let mut big = vec![0f32; k * k];
+        for r in 0..rows {
+            for c in 0..cols {
+                big[r * k + c] = x[r * cols + c];
+            }
+        }
+        let fro = big.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for v in big.iter_mut() {
+            *v /= fro;
+        }
+        for _ in 0..steps {
+            let g = gram(&big, k, k);
+            let gx = mm(&g, k, k, &big, k);
+            let g2 = mm(&g, k, k, &g, k);
+            let g2x = mm(&g2, k, k, &big, k);
+            for i in 0..big.len() {
+                big[i] = NS_A * big[i] + NS_B * gx[i] + NS_C * g2x[i];
+            }
+        }
+        let mut out = vec![0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[r * cols + c] = big[r * k + c];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn polar_matches_an_independent_reference() {
+        for (rows, cols) in [(8usize, 5usize), (5, 8), (6, 6), (9, 4), (4, 9)] {
+            let x0 = full_rank(rows, cols, 0x5eed_1234 ^ (rows * 31 + cols) as u64);
+            let want = reference_polar(&x0, rows, cols, 5);
+            let mut got = x0.clone();
+            polar(&mut got, rows, cols, 5);
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst < 1e-2,
+                "{rows}x{cols} differs from the reference by {worst}"
+            );
+        }
+    }
+
+    /// The direction unit matter: after one Muon step the momentum is scaled to unit Frobenius norm
+    /// before the polynomial, so a gradient scaled by 1000 and the same gradient unscaled must
+    /// produce the same direction and therefore the same update. This is the property the whole
+    /// method rests on, and a missing normalisation would silently make the learning rate scale with
+    /// the gradient magnitude.
+    #[test]
+    fn polar_is_invariant_to_gradient_scale() {
+        let (rows, cols) = (6usize, 4usize);
+        let g = full_rank(rows, cols, 11);
+        let mut a = g.clone();
+        let mut b: Vec<f32> = g.iter().map(|v| v * 1000.0).collect();
+        polar(&mut a, rows, cols, 5);
+        polar(&mut b, rows, cols, 5);
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-4, "scale changed the direction by {worst}");
+    }
+
+    #[test]
+    fn polar_of_a_zero_matrix_is_zero_not_nan() {
+        let mut x = vec![0f32; 12];
+        polar(&mut x, 3, 4, 5);
+        assert!(x.iter().all(|v| *v == 0.0), "{x:?}");
+    }
+
+    /// Muon must move a matrix and leave a vector alone in the hands of AdamW. With a vector-only
+    /// matrix list the hybrid has to be exactly AdamW, bit for bit.
+    #[test]
+    fn a_hybrid_with_no_matrices_is_adamw() {
+        let n = 64usize;
+        let g: Vec<f32> = (0..n).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.1).collect();
+        let mut p_a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01).collect();
+        let mut p_b = p_a.clone();
+        let mut a = AdamW::new(n, 1e-2);
+        let mut b = MuonHybrid::new(AdamW::new(n, 1e-2), Vec::new());
+        for _ in 0..3 {
+            a.step(&mut p_a, &g);
+            b.step(&mut p_b, &g);
+        }
+        for i in 0..n {
+            assert_eq!(p_a[i].to_bits(), p_b[i].to_bits(), "index {i}");
+        }
+        assert_eq!(a.step_count, b.step_count());
+    }
+
+    /// A matrix parameter must be updated by Muon, not by AdamW, and the vector tail after it must
+    /// still be updated. The check is that the matrix moved and that the tail matches a pure AdamW
+    /// run on the same gradient.
+    #[test]
+    fn a_hybrid_steps_matrices_and_leaves_the_tail_to_adamw() {
+        let (rows, cols) = (4usize, 3usize);
+        let mut p: Vec<f32> = (0..rows * cols + 5).map(|i| (i as f32) * 0.01).collect();
+        let g: Vec<f32> = (0..rows * cols + 5)
+            .map(|i| (i as f32) * 0.02 - 0.2)
+            .collect();
+        let m = MuonMatrix {
+            offset: 0,
+            state: 0,
+            rows,
+            cols,
+        };
+        let mut hybrid = MuonHybrid::new(AdamW::new(p.len(), 1e-2), vec![m]);
+        let before = p.clone();
+        hybrid.step(&mut p, &g);
+        let moved = (0..rows * cols).filter(|i| p[*i] != before[*i]).count();
+        assert!(moved > 0, "muon left the matrix untouched");
+        // The tail is AdamW's: compare against a plain AdamW step on the same tail.
+        let mut want = before.clone();
+        let mut adam = AdamW::new(p.len(), 1e-2);
+        adam.begin_step();
+        adam.step_slice(rows * cols, &mut want[rows * cols..], &g[rows * cols..]);
+        for i in rows * cols..p.len() {
+            assert!(
+                (p[i] - want[i]).abs() < 1e-7,
+                "tail index {i}: {} against {}",
+                p[i],
+                want[i]
+            );
         }
     }
 

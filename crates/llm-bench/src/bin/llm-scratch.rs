@@ -7,13 +7,13 @@ use llm_core::shard::Shard;
 use llm_core::train::scratch::{model, ScratchCfg};
 use llm_core::train::Layer;
 use llm_core::train::Model;
-use llm_core::train::{masked_loss, run_horizon, AdamW, TrainConfig};
+use llm_core::train::{masked_loss, run_horizon, Optim, OptimState, TrainConfig};
 use std::path::Path;
 
 #[path = "../usage.rs"]
 mod usage;
 
-const USAGE: &str = "llm-scratch --shard FILE [--eval FILE]... [--save CKPT] [--resume CKPT] [--save-every N] --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3]";
+const USAGE: &str = "llm-scratch --shard FILE [--eval FILE]... [--save CKPT] [--resume CKPT] [--save-every N] --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3] [--optim adamw|muon]";
 
 fn die(msg: &str) -> ! {
     eprintln!("llm-scratch: {msg}");
@@ -80,12 +80,12 @@ fn train_chunked(
     resume: Option<&str>,
 ) {
     let total = batches.len() * epochs;
-    let mut opt: Option<AdamW> = None;
+    let mut opt: Option<OptimState> = None;
     let mut done = 0usize;
     if let Some(path) = resume {
         let o = llm_core::train::ckpt::load(Path::new(path), m)
             .unwrap_or_else(|e| die(&format!("resume {path}: {e}")));
-        done = o.step_count as usize;
+        done = o.step_count() as usize;
         opt = Some(o);
         println!("resumed at step {done} of {total}");
     }
@@ -150,6 +150,7 @@ fn main() {
     let mut window = 32usize;
     let mut epochs = 2u32;
     let mut lr = 3e-3f32;
+    let mut optim = Optim::AdamW;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut num = |name: &str| -> f32 {
@@ -179,6 +180,13 @@ fn main() {
             "--window" => window = num("--window") as usize,
             "--epochs" => epochs = num("--epochs") as u32,
             "--lr" => lr = num("--lr"),
+            "--optim" => {
+                let value = args
+                    .next()
+                    .unwrap_or_else(|| die("--optim needs adamw or muon"));
+                optim =
+                    Optim::parse(&value).unwrap_or_else(|| die("--optim must be adamw or muon"));
+            }
             other => die(&format!("unknown argument {other}\nusage: {USAGE}")),
         }
     }
@@ -224,6 +232,7 @@ fn main() {
         epochs,
         lr,
         warmup: 1,
+        optim,
         ..TrainConfig::default()
     };
     train_chunked(

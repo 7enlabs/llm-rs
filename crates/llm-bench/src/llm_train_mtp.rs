@@ -1,7 +1,7 @@
 //! Dense training call with or without the MTP auxiliary head (issue #352).
 
 use llm_core::train::mtp::{run_mtp, MtpHead};
-use llm_core::train::{run, Layer, Model, RunReport, TrainConfig};
+use llm_core::train::{run, Layer, Model, Optim, RunReport, TrainConfig};
 
 /// `--mtp 0` is the plain run; otherwise a local aux head is trained and dropped before save.
 pub fn train_dense(
@@ -10,6 +10,9 @@ pub fn train_dense(
     cfg: &TrainConfig,
     parsed: &super::Args,
 ) -> RunReport {
+    if parsed.mtp > 0 && cfg.optim == Optim::Muon {
+        super::die("--optim muon cannot be combined with --mtp; MTP runner uses AdamW");
+    }
     if parsed.mtp == 0 {
         return run(model, batches, cfg);
     }

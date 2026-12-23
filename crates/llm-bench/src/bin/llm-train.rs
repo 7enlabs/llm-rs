@@ -17,7 +17,8 @@ use llm_core::model::Kv;
 use llm_core::quality::{score, CASES};
 use llm_core::tokenizer::Tokenizer;
 use llm_core::train::{
-    attach_mlp, load_for_training, load_mla_for_training, run, LoraConfig, Target, TrainConfig,
+    attach_mlp, load_for_training, load_mla_for_training, run, LoraConfig, Optim, Target,
+    TrainConfig,
 };
 
 #[path = "../usage.rs"]
@@ -31,6 +32,11 @@ mod offsupport;
 fn die(msg: &str) -> ! {
     eprintln!("llm-train: {msg}");
     std::process::exit(2);
+}
+
+fn number_string(argv: &[String], i: &mut usize) -> Option<String> {
+    *i += 1;
+    argv.get(*i).cloned()
 }
 
 /// The value after a numeric flag, or `None` when the argument is missing or unparsable. Every flag has the same
@@ -119,18 +125,24 @@ fn main() {
     if usage::asked() {
         usage::print(
             "llm-train",
-            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval] [--report off-support]",
+            "llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--optim adamw|muon] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval] [--report off-support]",
             "trains the dense training stack on a checkpoint and reports the loss it moved",
         );
         return;
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        die("usage: llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval] [--report off-support]");
+        die("usage: llm-train <model.gguf> [--mla] [--layers n] [--epochs n] [--lr f] [--warmup n] [--lr-floor f] [--moments4] [--optim adamw|muon] [--tokens <n>] [--lora r] [--load f] [--merge f] [--quant q4k] [--save f] [--save-partial] [--eval] [--report off-support]");
     }
     let path = &argv[1];
 
     let parsed = parse_args(&argv);
+    if parsed.mla && parsed.cfg.optim == Optim::Muon {
+        die("--optim muon is not supported with --mla yet");
+    }
+    if parsed.cfg.optim == Optim::Muon && parsed.cfg.moments_4bit {
+        die("--optim muon cannot use --moments4 yet; matrix momentum uses f32");
+    }
     if parsed.report.is_some() {
         if parsed.mla {
             die("--report reads the dense training stack; --mla is not supported");
@@ -272,6 +284,9 @@ fn run_dense(parsed: &Args, path: &str) {
     let base_params = model.n_params();
 
     if let Some(rank) = lora {
+        if cfg.optim == Optim::Muon {
+            die("--optim muon cannot be combined with --lora; adapter path uses AdamW");
+        }
         // `run_lora` returns before the eval block, so accepting `--eval` here would skip it in silence. A flag
         // the user passed and nothing acted on is worse than a refusal.
         if eval {
@@ -995,6 +1010,12 @@ fn parse_args(argv: &[String]) -> Args {
             "--lr" => a.cfg.lr = number(argv, &mut i).unwrap_or(a.cfg.lr),
             // `TrainConfig` has carried a warmup and a decay floor since `train::optim::lr_at` landed, but the CLI
             // could never set either, so every run was a flat rate with no ramp. These two flags are the whole gap.
+            "--optim" => {
+                let value = number_string(argv, &mut i)
+                    .unwrap_or_else(|| die("--optim needs adamw or muon"));
+                a.cfg.optim =
+                    Optim::parse(&value).unwrap_or_else(|| die("--optim must be adamw or muon"));
+            }
             "--warmup" => a.cfg.warmup = number(argv, &mut i).unwrap_or(a.cfg.warmup),
             "--lr-floor" => a.cfg.lr_floor = number(argv, &mut i).unwrap_or(a.cfg.lr_floor),
             // The 28-layer run in #283 peaked at 20 GB for 751 M parameters, and two thirds of that was the two

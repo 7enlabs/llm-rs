@@ -12,7 +12,7 @@
 //! wiring would be wrong, so the doc says so.
 
 use super::layer::{GradsLike, LayerLike};
-use super::optim::{lr_at, masked_loss, AdamW};
+use super::optim::{lr_at, masked_loss, AdamW, MuonHybrid, MuonMatrix, Optim, OptimState};
 use super::stack::{Model, ModelCache, ModelGrads};
 
 /// What one run of the loop has to report.
@@ -63,6 +63,8 @@ pub struct TrainConfig {
     /// of 8. The moments are the largest per-parameter allocation a dense run keeps, and they are the part
     /// that tolerates noise: `m` is a mean of gradients and `v` only enters under a square root.
     pub moments_4bit: bool,
+    /// Muon on matrices, AdamW everywhere else. `Optim::AdamW` is the historical path.
+    pub optim: Optim,
 }
 
 impl Default for TrainConfig {
@@ -75,8 +77,30 @@ impl Default for TrainConfig {
             clip: 1.0,
             weight_decay: 0.0,
             moments_4bit: false,
+            optim: Optim::AdamW,
         }
     }
+}
+
+/// Convert each layer's local matrix ranges into model-flat offsets. Embeddings, final norm and head stay AdamW.
+pub(crate) fn muon_ranges<L: LayerLike>(model: &Model<L>) -> Vec<MuonMatrix> {
+    let mut out = Vec::new();
+    let mut offset = model.embed.len();
+    let mut state = 0usize;
+    for layer in &model.layers {
+        for (local, rows, cols) in layer.muon_matrices() {
+            let len = rows.saturating_mul(cols);
+            out.push(MuonMatrix {
+                offset: offset + local,
+                state,
+                rows,
+                cols,
+            });
+            state += len;
+        }
+        offset += layer.n_params();
+    }
+    out
 }
 
 /// Run the loop over `batches`, where each batch is a `(tokens, targets, mask)` triple.
@@ -97,14 +121,15 @@ where
 
 /// The same loop, carrying the optimiser in and out so a checkpoint can resume a run.
 ///
-/// AdamW's moments are part of the state: resuming without them restarts the bias correction and the
-/// second-moment estimate, which changes the next hundred steps rather than the next one.
+/// AdamW's moments and Muon's matrix momentum are part of the state: resuming without them
+/// restarts the bias correction and the second-moment estimate, which changes the next hundred
+/// steps rather than the next one.
 pub fn run_with<L: LayerLike>(
     model: &mut Model<L>,
     batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)],
     cfg: &TrainConfig,
-    carried: Option<AdamW>,
-) -> (RunReport, Option<AdamW>)
+    carried: Option<OptimState>,
+) -> (RunReport, Option<OptimState>)
 where
     L::Grads: GradsLike,
 {
@@ -117,9 +142,9 @@ pub fn run_horizon<L: LayerLike>(
     model: &mut Model<L>,
     batches: &[(Vec<usize>, Vec<usize>, Vec<bool>)],
     cfg: &TrainConfig,
-    carried: Option<AdamW>,
+    carried: Option<OptimState>,
     total_steps: usize,
-) -> (RunReport, Option<AdamW>)
+) -> (RunReport, Option<OptimState>)
 where
     L::Grads: GradsLike,
 {
@@ -127,7 +152,27 @@ where
     // 751 M parameter model. A run with no steps (--epochs 0, used to convert or inspect a model) must not pay
     // that, and on an 8 GB box it cannot.
     let n_params = model.n_params();
-    let mut adam: Option<AdamW> = carried;
+    let mut adam: Option<AdamW> = None;
+    let mut muon: Option<MuonHybrid> = None;
+    match carried {
+        Some(OptimState::AdamW(a)) => {
+            assert_eq!(
+                cfg.optim,
+                Optim::AdamW,
+                "an AdamW checkpoint cannot resume a Muon run"
+            );
+            adam = Some(a);
+        }
+        Some(OptimState::Muon(m)) => {
+            assert_eq!(
+                cfg.optim,
+                Optim::Muon,
+                "a Muon checkpoint cannot resume an AdamW run"
+            );
+            muon = Some(m);
+        }
+        None => {}
+    }
 
     let mut loss = Vec::with_capacity(total_steps);
     let mut grad_norm = Vec::with_capacity(total_steps);
@@ -158,25 +203,50 @@ where
                 }
             }
 
-            let opt = adam.get_or_insert_with(|| {
-                let mut a = if cfg.moments_4bit {
-                    AdamW::new_4bit(n_params, cfg.lr)
-                } else {
-                    AdamW::new(n_params, cfg.lr)
-                };
-                a.wd = cfg.weight_decay;
-                a
-            });
-            opt.lr = lr_at(
-                opt.step_count,
-                cfg.warmup,
-                total_steps as u32,
-                cfg.lr,
-                cfg.lr_floor,
-            );
-            lr_used.push(opt.lr);
             let mut params = model.flatten();
-            opt.step(&mut params, &flat);
+            match cfg.optim {
+                Optim::AdamW => {
+                    let opt = adam.get_or_insert_with(|| {
+                        let mut a = if cfg.moments_4bit {
+                            AdamW::new_4bit(n_params, cfg.lr)
+                        } else {
+                            AdamW::new(n_params, cfg.lr)
+                        };
+                        a.wd = cfg.weight_decay;
+                        a
+                    });
+                    opt.lr = lr_at(
+                        opt.step_count,
+                        cfg.warmup,
+                        total_steps as u32,
+                        cfg.lr,
+                        cfg.lr_floor,
+                    );
+                    lr_used.push(opt.lr);
+                    opt.step(&mut params, &flat);
+                }
+                Optim::Muon => {
+                    let opt = muon.get_or_insert_with(|| {
+                        let matrices = muon_ranges(model);
+                        let mut a = if cfg.moments_4bit {
+                            AdamW::new_4bit(n_params, cfg.lr)
+                        } else {
+                            AdamW::new(n_params, cfg.lr)
+                        };
+                        a.wd = cfg.weight_decay;
+                        MuonHybrid::new(a, matrices)
+                    });
+                    opt.set_lr(lr_at(
+                        opt.step_count(),
+                        cfg.warmup,
+                        total_steps as u32,
+                        cfg.lr,
+                        cfg.lr_floor,
+                    ));
+                    lr_used.push(opt.lr());
+                    opt.step(&mut params, &flat);
+                }
+            }
             model.unflatten(&params);
 
             loss.push(l);
@@ -191,7 +261,11 @@ where
         lr: lr_used,
         steps,
     };
-    (report, adam)
+    let state = match cfg.optim {
+        Optim::AdamW => adam.map(OptimState::AdamW),
+        Optim::Muon => muon.map(OptimState::Muon),
+    };
+    (report, state)
 }
 
 #[cfg(test)]
@@ -257,6 +331,57 @@ mod tests {
             norm_f: vec![1.0; d],
             head: rnd(vocab * d),
         }
+    }
+
+    #[test]
+    fn muon_ranges_cover_only_valid_matrices_and_stay_in_flat_bounds() {
+        let m = stack(8, 8, 1);
+        let ranges = muon_ranges(&m);
+        let local = m.layers[0].muon_matrices();
+        assert_eq!(
+            ranges.len(),
+            local.len(),
+            "one model range per layer matrix"
+        );
+        assert!(!ranges.is_empty(), "scratch attention/MLP matrices missing");
+        let layer_start = m.embed.len();
+        for (r, (off, rows, cols)) in ranges.iter().zip(local) {
+            assert_eq!(r.offset, layer_start + off, "flat offset");
+            assert_eq!((r.rows, r.cols), (rows, cols), "declared shape");
+        }
+        let mut end = 0;
+        for r in &ranges {
+            assert!(r.rows > 1 && r.cols > 1);
+            assert!(r.rows * r.cols > 0);
+            assert!(r.offset >= end, "overlap/out-of-order at {:?}", r);
+            assert!(r.offset + r.len() <= m.n_params(), "out of bounds: {:?}", r);
+            end = r.offset + r.len();
+        }
+        assert!(ranges.iter().any(|r| r.offset >= m.embed.len()));
+        assert!(ranges
+            .iter()
+            .all(|r| r.offset + r.len() <= m.n_params() - m.head.len()));
+    }
+
+    #[test]
+    fn muon_runner_reduces_loss_on_repeated_batch() {
+        let mut m = stack(8, 8, 1);
+        let before = m.flatten();
+        let cfg = TrainConfig {
+            epochs: 40,
+            lr: 1e-2,
+            optim: Optim::Muon,
+            ..TrainConfig::default()
+        };
+        let report = run(&mut m, &[batch()], &cfg);
+        assert_eq!(report.steps, 40);
+        assert_eq!(report.lr.len(), 40);
+        let (first, last) = report.ends(5).unwrap();
+        assert!(
+            last.is_finite() && last < first,
+            "Muon loss {first} -> {last}"
+        );
+        assert_ne!(before, m.flatten(), "Muon selected no trainable matrix");
     }
 
     /// One repeated sequence: a loop that cannot lower the loss on a memorised batch cannot train anything.
