@@ -74,6 +74,9 @@ pub struct Config {
     /// `LLM_RS_CUDA_F16=1`: hold device weights as f16 and multiply with `cublasGemmEx`,
     /// halving resident bytes. Off by default so the f32 path stays the reference.
     pub cuda_f16: bool,
+    /// `LLM_RS_CUDA_BF16=1`: store CUDA weights and activations as BF16, accumulate in FP32.
+    /// Ignored when `LLM_RS_CUDA_F16=1` is also set.
+    pub cuda_bf16: bool,
     /// `LLM_RS_REQUIRE_CUDA=1`: a GPU job asserting it really had a card. When set, the
     /// device tests panic instead of skipping on a machine with no CUDA device, so a
     /// green run on a GPU runner cannot silently mean "nothing was checked".
@@ -208,6 +211,7 @@ fn read() -> Config {
             Err(_) => avx512_for_i8(),
         },
         cuda_f16: std::env::var("LLM_RS_CUDA_F16").ok().as_deref() == Some("1"),
+        cuda_bf16: std::env::var("LLM_RS_CUDA_BF16").ok().as_deref() == Some("1"),
         require_cuda: std::env::var("LLM_RS_REQUIRE_CUDA").ok().as_deref() == Some("1"),
         kv_packed: std::env::var("LLM_RS_KV").ok().as_deref() == Some("k8v4"),
         pipe: std::env::var("LLM_RS_PIPE").ok().as_deref() == Some("1"),
