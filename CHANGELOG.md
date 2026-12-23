@@ -4,7 +4,7 @@ Version numbers follow the crate version in `Cargo.toml`; a release is a tag on 
 artifacts from `.github/workflows/release.yml`. Entries here describe what changed in behaviour or
 in measured speed, not every commit.
 
-## [Unreleased]
+## 0.4.0 - 2026-12-23
 
 ### Added
 - Continuous greedy request scheduling with a paged KV block pool, prompt cache reuse, SSE output,
