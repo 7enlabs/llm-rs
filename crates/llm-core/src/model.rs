@@ -1247,6 +1247,20 @@ unsafe fn f32_to_f16_vec_f16c(src: &[f32], dst: &mut Vec<u16>) {
     }
 }
 
+/// Round f32 to BF16 using round-to-nearest, ties-to-even.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let upper = (bits >> 16) as u16;
+    let lower = bits as u16;
+    if bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0 {
+        return upper | 0x0040;
+    }
+    upper.wrapping_add(u16::from(
+        lower > 0x8000 || (lower == 0x8000 && upper & 1 != 0),
+    ))
+}
+
 pub(crate) fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
