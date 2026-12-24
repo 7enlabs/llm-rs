@@ -309,7 +309,8 @@ fn run_dense(parsed: &Args, path: &str) {
 
     // Only when there are steps to take: the copy is one more full model (3 GB at 751 M parameters), and a run
     // that trains nothing (--epochs 0, the path used to convert a file) has nothing to compare against.
-    let before_params = (cfg.epochs > 0).then(|| model.flatten());
+    let before_params =
+        (cfg.epochs > 0 && model.n_params() <= 500_000_000).then(|| model.flatten());
     // The held-out shard is the one number that separates learning from memorising: a loss that falls on the
     // training sequence alone can be that sequence being absorbed. Measured on both sides of one run, because
     // two separate runs are two different models and their numbers are not a before and an after.
@@ -321,13 +322,15 @@ fn run_dense(parsed: &Args, path: &str) {
     let moved = match &before_params {
         Some(before) => {
             let after = model.flatten();
-            before
-                .iter()
-                .zip(&after)
-                .filter(|(a, b)| (*a - *b).abs() > 1e-9)
-                .count()
+            Some(
+                before
+                    .iter()
+                    .zip(&after)
+                    .filter(|(a, b)| (*a - *b).abs() > 1e-9)
+                    .count(),
+            )
         }
-        None => 0,
+        None => None,
     };
 
     print_report(&report, moved, base_params);
@@ -408,7 +411,7 @@ fn apply_merge(
 }
 
 /// The run's numbers, printed together so `main` stays inside the scanner's function-length limit.
-fn print_report(report: &llm_core::train::RunReport, moved: usize, base_params: usize) {
+fn print_report(report: &llm_core::train::RunReport, moved: Option<usize>, base_params: usize) {
     println!("steps: {}", report.steps);
     if let (Some(first), Some(last)) = (report.loss.first(), report.loss.last()) {
         println!("loss: first {first:.4} last {last:.4}");
@@ -419,7 +422,10 @@ fn print_report(report: &llm_core::train::RunReport, moved: usize, base_params: 
     let max_norm = report.grad_norm.iter().cloned().fold(0f32, f32::max);
     println!("grad norm: max {max_norm:.4} (before clipping)");
     println!("lr: {}", lr_trace(&report.lr));
-    println!("params moved: {moved}/{base_params}");
+    match moved {
+        Some(n) => println!("params moved: {n}/{base_params}"),
+        None => println!("params moved: not measured (large-model memory guard)"),
+    }
 }
 
 /// The rate behind every step, as a first/last/peak summary plus a sample of the schedule.
