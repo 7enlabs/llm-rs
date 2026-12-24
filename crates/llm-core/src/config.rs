@@ -69,6 +69,9 @@ pub struct Config {
     pub cuda: bool,
     /// `LLM_RS_ASCEND=1`: decode mat-vec on an Ascend NPU when built with the `ascend` feature.
     pub ascend: bool,
+    /// `LLM_RS_REQUIRE_ASCEND=1`: refuse CPU fallback when an Ascend run is requested.
+    /// Hardware gates must fail instead of producing CPU numbers labelled as NPU results.
+    pub require_ascend: bool,
     /// `LLM_RS_I8=1`: prefill with the batched integer kernel instead of the four wide pooled pass.
     pub i8_prefill: bool,
     /// `LLM_RS_CUDA_F16=1`: hold device weights as f16 and multiply with `cublasGemmEx`,
@@ -198,6 +201,7 @@ fn read() -> Config {
         vulkan: std::env::var("LLM_RS_VULKAN").ok().as_deref() == Some("1"),
         cuda: std::env::var("LLM_RS_CUDA").ok().as_deref() == Some("1"),
         ascend: std::env::var("LLM_RS_ASCEND").ok().as_deref() == Some("1"),
+        require_ascend: std::env::var("LLM_RS_REQUIRE_ASCEND").ok().as_deref() == Some("1"),
         phase: std::env::var("LLM_RS_PHASE").is_ok(),
         port: std::env::var("LLM_RS_PORT")
             .ok()
