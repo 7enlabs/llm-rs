@@ -354,6 +354,9 @@ impl Backend for Ascend {
     fn gemv(&self, m: &Mat, act: &ActQ8) -> Vec<f32> {
         match self.device_gemv(m, act) {
             Some(out) => out,
+            None if crate::config::get().require_ascend => {
+                panic!("LLM_RS_REQUIRE_ASCEND=1 but Ascend GEMV did not execute")
+            }
             None => m.gemv_cpu(act),
         }
     }
