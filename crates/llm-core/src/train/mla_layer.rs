@@ -418,77 +418,7 @@ impl LayerLike for MlaLayer {
     }
 
     fn muon_matrices(&self) -> Vec<(usize, usize, usize)> {
-        let mut out = Vec::new();
-        fn add(
-            out: &mut Vec<(usize, usize, usize)>,
-            at: &mut usize,
-            n: usize,
-            rows: usize,
-            cols: usize,
-        ) {
-            if rows > 1 && cols > 1 && n == rows.saturating_mul(cols) {
-                out.push((*at, rows, cols));
-            }
-            *at += n;
-        }
-        let mut at = 0usize;
-        let kv_out = self.mla.n_head * self.mla.value_len;
-        add(
-            &mut out,
-            &mut at,
-            self.mla.wq.len(),
-            self.mla.wq.len() / self.mla.d.max(1),
-            self.mla.d,
-        );
-        add(
-            &mut out,
-            &mut at,
-            self.mla.wkv_a.len(),
-            self.mla.wkv_a.len() / self.mla.d.max(1),
-            self.mla.d,
-        );
-        add(
-            &mut out,
-            &mut at,
-            self.mla.wkv_b.len(),
-            self.mla.wkv_b.len() / self.mla.kv_lora.max(1),
-            self.mla.kv_lora,
-        );
-        at += self.mla.kv_a_norm.len();
-        add(
-            &mut out,
-            &mut at,
-            self.wo.len(),
-            self.wo.len() / kv_out.max(1),
-            kv_out,
-        );
-        at += self.norm1.len() + self.norm2.len();
-        for r in &self.router {
-            add(&mut out, &mut at, r.len(), r.len() / self.d.max(1), self.d);
-        }
-        for e in &self.experts {
-            add(&mut out, &mut at, e.gate.len(), self.d_hid, self.d);
-            add(&mut out, &mut at, e.up.len(), self.d_hid, self.d);
-            add(
-                &mut out,
-                &mut at,
-                e.down.len(),
-                e.down.len() / self.d_hid.max(1),
-                self.d_hid,
-            );
-        }
-        if let Some(e) = &self.shexp {
-            add(&mut out, &mut at, e.gate.len(), self.d_hid, self.d);
-            add(&mut out, &mut at, e.up.len(), self.d_hid, self.d);
-            add(
-                &mut out,
-                &mut at,
-                e.down.len(),
-                e.down.len() / self.d_hid.max(1),
-                self.d_hid,
-            );
-        }
-        out
+        super::muon_ranges::for_mla(self)
     }
 }
 

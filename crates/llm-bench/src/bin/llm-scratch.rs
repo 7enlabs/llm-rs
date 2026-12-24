@@ -15,6 +15,11 @@ mod usage;
 
 const USAGE: &str = "llm-scratch --shard FILE [--eval FILE]... [--save CKPT] [--resume CKPT] [--save-every N] --vocab N [--d 64] [--layers 2] [--hid 128] [--heads 4] [--kv 4] [--seed 7] [--window 32] [--epochs 2] [--lr 3e-3] [--optim adamw|muon]";
 
+fn parse_optim(v: Option<String>) -> Optim {
+    let v = v.unwrap_or_else(|| die("--optim needs adamw or muon"));
+    Optim::parse(&v).unwrap_or_else(|| die("--optim must be adamw or muon"))
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("llm-scratch: {msg}");
     std::process::exit(1);
@@ -180,13 +185,7 @@ fn main() {
             "--window" => window = num("--window") as usize,
             "--epochs" => epochs = num("--epochs") as u32,
             "--lr" => lr = num("--lr"),
-            "--optim" => {
-                let value = args
-                    .next()
-                    .unwrap_or_else(|| die("--optim needs adamw or muon"));
-                optim =
-                    Optim::parse(&value).unwrap_or_else(|| die("--optim must be adamw or muon"));
-            }
+            "--optim" => optim = parse_optim(args.next()),
             other => die(&format!("unknown argument {other}\nusage: {USAGE}")),
         }
     }

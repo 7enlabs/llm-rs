@@ -27,6 +27,25 @@ pub fn train_dense(
     report
 }
 
+/// `--optim` for the parser: `adamw` or `muon`, and anything else is a refusal rather than a default.
+pub fn set_optim(a: &mut super::Args, value: &str) {
+    a.cfg.optim =
+        Optim::parse(value).unwrap_or_else(|| super::die("--optim must be adamw or muon"));
+}
+
+/// Refuse the Muon combinations that would otherwise print an AdamW loss under a Muon label.
+pub fn refuse_muon(a: &super::Args) {
+    if a.cfg.optim != Optim::Muon {
+        return;
+    }
+    if a.mla {
+        super::die("--optim muon is not supported with --mla yet");
+    }
+    if a.cfg.moments_4bit {
+        super::die("--optim muon cannot use --moments4 yet; matrix momentum uses f32");
+    }
+}
+
 /// Index of the largest value (token id).
 pub fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
