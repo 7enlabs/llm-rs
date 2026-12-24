@@ -1,7 +1,7 @@
 //! Dense training call with or without the MTP auxiliary head (issue #352).
 
 use llm_core::train::mtp::{run_mtp, MtpHead};
-use llm_core::train::{run, Layer, Model, RunReport, TrainConfig};
+use llm_core::train::{run, Layer, Model, Optim, RunReport, TrainConfig};
 
 /// `--mtp 0` is the plain run; otherwise a local aux head is trained and dropped before save.
 pub fn train_dense(
@@ -10,6 +10,9 @@ pub fn train_dense(
     cfg: &TrainConfig,
     parsed: &super::Args,
 ) -> RunReport {
+    if parsed.mtp > 0 && cfg.optim == Optim::Muon {
+        super::die("--optim muon cannot be combined with --mtp; MTP runner uses AdamW");
+    }
     if parsed.mtp == 0 {
         return run(model, batches, cfg);
     }
@@ -22,6 +25,22 @@ pub fn train_dense(
         );
     }
     report
+}
+
+/// `--optim` for the parser: `adamw` or `muon`, and anything else is a refusal rather than a default.
+pub fn set_optim(a: &mut super::Args, value: &str) {
+    a.cfg.optim =
+        Optim::parse(value).unwrap_or_else(|| super::die("--optim must be adamw or muon"));
+}
+
+/// Refuse the Muon combinations that would otherwise print an AdamW loss under a Muon label.
+pub fn refuse_muon(a: &super::Args) {
+    if a.cfg.optim != Optim::Muon {
+        return;
+    }
+    if a.mla {
+        super::die("--optim muon is not supported with --mla yet");
+    }
 }
 
 /// Index of the largest value (token id).

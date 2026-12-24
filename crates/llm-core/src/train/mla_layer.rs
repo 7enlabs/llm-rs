@@ -416,6 +416,10 @@ impl LayerLike for MlaLayer {
             put(&mut e.down, &mut i);
         }
     }
+
+    fn muon_matrices(&self) -> Vec<(usize, usize, usize)> {
+        super::muon_ranges::for_mla(self)
+    }
 }
 
 impl GradsLike for MlaLayerGrads {

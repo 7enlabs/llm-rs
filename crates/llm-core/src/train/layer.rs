@@ -670,6 +670,8 @@ pub trait LayerLike {
     fn n_params(&self) -> usize;
     fn flatten(&self) -> Vec<f32>;
     fn unflatten(&mut self, flat: &[f32]);
+    /// Matrix slices eligible for Muon, as `(offset, rows, cols)` in `flatten()` order.
+    fn muon_matrices(&self) -> Vec<(usize, usize, usize)>;
 }
 
 pub trait GradsLike {
@@ -761,6 +763,10 @@ impl LayerLike for Layer {
             put(&mut e.up, &mut i);
             put(&mut e.down, &mut i);
         }
+    }
+
+    fn muon_matrices(&self) -> Vec<(usize, usize, usize)> {
+        super::muon_ranges::for_layer(self)
     }
 }
 
