@@ -41,9 +41,6 @@ pub fn refuse_muon(a: &super::Args) {
     if a.mla {
         super::die("--optim muon is not supported with --mla yet");
     }
-    if a.cfg.moments_4bit {
-        super::die("--optim muon cannot use --moments4 yet; matrix momentum uses f32");
-    }
 }
 
 /// Index of the largest value (token id).
