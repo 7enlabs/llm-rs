@@ -99,11 +99,61 @@ def compare_eval():
         tm.compare(args(baseline=str(b), candidate=str(c), max_regression=1))
 
 
+def reject_shared_content():
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        base = d / "base.gguf"
+        base.write_bytes(b"base")
+        for ext, train_data, eval_data, clean_data in (
+            ("jsonl", b'{"a":1,"b":2}\n', b'{ "b": 2, "a": 1 }\n', b'{"a":2}\n'),
+            (
+                "bin",
+                shard(range(80)),
+                shard([99, *range(10, 74), 98]),
+                shard(range(100, 170)),
+            ),
+        ):
+            train, ev = d / f"train.{ext}", d / f"eval.{ext}"
+            train.write_bytes(train_data)
+            ev.write_bytes(eval_data)
+            run = args(base=str(base), dataset=[str(train)], eval_set=str(ev))
+            checks = [lambda: tm.record(run)]
+            out = d / "run.json"
+            out.write_text(
+                json.dumps(
+                    {
+                        "base": tm.file_entry(str(base)),
+                        "datasets": [tm.file_entry(str(train))],
+                        "eval_set": tm.file_entry(str(ev)),
+                    }
+                )
+            )
+            checks.append(lambda: tm.verify(args(manifest=str(out))))
+            for check in checks:
+                try:
+                    check()
+                except SystemExit as exc:
+                    assert "content overlap" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"shared {ext} content accepted")
+            ev.write_bytes(clean_data)
+            out.write_text(json.dumps(tm.record(run)))
+            tm.verify(args(manifest=str(out)))
+
+
+def shard(ids):
+    import struct
+
+    ids = tuple(ids)
+    return struct.pack(f"<4sIIQ{len(ids)}I", b"LLMS", 1, 256, len(ids), *ids)
+
+
 def main() -> int:
     cases = [
         ("record and verify hashes", record_and_verify),
         ("reject eval leak", reject_eval_leak),
         ("compare eval outputs", compare_eval),
+        ("reject shared content", reject_shared_content),
     ]
     ok = all(run_case(name, fn) for name, fn in cases)
     print("all cases pass" if ok else "cases failed")

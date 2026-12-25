@@ -7,9 +7,11 @@ Commands:
   train_manifest.py verify run.json
   train_manifest.py compare --baseline before.log --candidate after.log [--max-regression N]
 
-`record` refuses when the eval file is also a training input (same sha256): that is
-the one leak that makes every later number say nothing. `verify` re-hashes every
-recorded file so a changed checkpoint or dataset cannot reuse an old manifest.
+`record` and `verify` reject identical files, shared text/JSONL records and
+shared 64-token windows in LLMS v1 shards. This is an exact-overlap check,
+not semantic deduplication. LLMS comparisons assume the same tokenizer;
+matching vocabulary sizes alone do not establish that. `verify` also re-hashes
+all recorded files.
 `compare` reads the `PASS|THIN|FAIL <name>:` lines printed by `llm-eval`, rejects a
 candidate with any FAIL, and rejects a drop in PASS count below the baseline.
 """
@@ -22,8 +24,11 @@ import json
 import os
 import platform
 import re
+import struct
 import subprocess
+import unicodedata
 from datetime import datetime, timezone
+from mmap import ACCESS_READ, mmap
 from pathlib import Path
 
 EVAL_LINE = re.compile(r"^(PASS|THIN|FAIL)\s+([A-Za-z0-9._-]+):", re.MULTILINE)
@@ -74,6 +79,92 @@ def parse_params(items: list[str]) -> dict:
     return out
 
 
+SHARD_HEADER = struct.Struct("<4sIIQ")
+TOKEN_WINDOW_BYTES = 64 * 4
+
+
+def is_shard(path: Path) -> bool:
+    with path.open("rb") as f:
+        return f.read(4) == b"LLMS"
+
+
+def shard_vocab(data: mmap, path: Path) -> int:
+    if len(data) >= SHARD_HEADER.size:
+        magic, version, vocab, count = SHARD_HEADER.unpack_from(data)
+        if (
+            magic == b"LLMS"
+            and version == 1
+            and vocab
+            and len(data) == SHARD_HEADER.size + count * 4
+        ):
+            return vocab
+    raise SystemExit(f"train_manifest: invalid LLMS v1 shard: {path}")
+
+
+def text_rows(path: Path):
+    try:
+        with path.open(encoding="utf-8-sig") as f:
+            for line_no, line in enumerate(f, 1):
+                row = unicodedata.normalize("NFC", line.strip())
+                if not row:
+                    continue
+                if path.suffix.lower() == ".jsonl":
+                    try:
+                        parsed = json.loads(row)
+                    except ValueError:
+                        parsed = None
+                    if parsed is not None:
+                        row = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+                yield row, line_no
+    except UnicodeError as exc:
+        raise SystemExit(
+            f"train_manifest: expected UTF-8 text or LLMS v1: {path}"
+        ) from exc
+
+
+def reject_content_overlap(datasets: list[dict], eval_set: dict) -> None:
+    if not datasets:
+        return
+    ev = Path(eval_set["path"])
+    paths = [Path(entry["path"]) for entry in datasets]
+    tokenized = is_shard(ev)
+    if any(is_shard(path) != tokenized for path in paths):
+        raise SystemExit(
+            "train_manifest: cannot compare LLMS shards with text; use matching formats"
+        )
+    if not tokenized:
+        index = dict(text_rows(ev))
+        for path in paths:
+            for row, pos in text_rows(path):
+                if row in index:
+                    raise SystemExit(
+                        f"train_manifest: content overlap: {path}:{pos} and {ev}:{index[row]}"
+                    )
+        return
+
+    with ev.open("rb") as f, mmap(f.fileno(), 0, access=ACCESS_READ) as data:
+        vocab = shard_vocab(data, ev)
+        start, width = SHARD_HEADER.size, TOKEN_WINDOW_BYTES
+        # ponytail: index only the evaluation shard; use an external index for very large eval sets.
+        index = {
+            data[i : i + width]: (i - start) // 4
+            for i in range(start, len(data) - width + 1, 4)
+        }
+    for path in paths:
+        with path.open("rb") as f, mmap(f.fileno(), 0, access=ACCESS_READ) as data:
+            if shard_vocab(data, path) != vocab:
+                raise SystemExit(
+                    f"train_manifest: LLMS vocabulary mismatch: {path} and {ev}"
+                )
+            for i in range(start, len(data) - width + 1, 4):
+                other = index.get(data[i : i + width])
+                if other is not None:
+                    pos = (i - start) // 4
+                    raise SystemExit(
+                        f"train_manifest: content overlap (64 tokens): {path}@{pos} and {ev}@{other}"
+                    )
+
+
 def record(args: argparse.Namespace) -> dict:
     datasets = [file_entry(p) for p in args.dataset]
     eval_set = file_entry(args.eval_set)
@@ -84,6 +175,7 @@ def record(args: argparse.Namespace) -> dict:
         )
     if base["sha256"] == eval_set["sha256"]:
         raise SystemExit("train_manifest: eval file is the base model")
+    reject_content_overlap(datasets, eval_set)
     return {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "stage": args.stage,
@@ -116,6 +208,7 @@ def verify(args: argparse.Namespace) -> None:
             raise SystemExit(f"train_manifest: hash changed for {path}")
     if any(d["sha256"] == eval_hash for d in manifest["datasets"]):
         raise SystemExit("train_manifest: eval file is also a training input")
+    reject_content_overlap(manifest["datasets"], manifest["eval_set"])
     print(f"manifest ok: {args.manifest}")
 
 
