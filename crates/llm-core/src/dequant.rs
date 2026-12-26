@@ -50,7 +50,9 @@ pub fn f16_to_f32(h: u16) -> f32 {
             } else {
                 let shift = frac.leading_zeros() - 21;
                 let norm = frac << (shift + 1);
-                let e = 127 - 15 - shift;
+                // A half subnormal is `frac * 2^-24`. `norm` has its leading
+                // one at bit 11, so its f32 exponent is -14 - shift.
+                let e = 127 - 14 - shift;
                 sign | ((e & 0xff) << 23) | ((norm & 0x7ff) << 12)
             }
         }
@@ -197,6 +199,14 @@ mod tests {
         assert_eq!(f16_to_f32(0xbc00), -1.0);
         assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
         assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn f16_subnormals_keep_their_half_value() {
+        assert_eq!(f16_to_f32(0x0001).to_bits(), 0x3380_0000);
+        assert_eq!(f16_to_f32(0x0002).to_bits(), 0x3400_0000);
+        assert_eq!(f16_to_f32(0x03ff).to_bits(), 0x387f_c000);
+        assert_eq!(f16_to_f32(0x83ff).to_bits(), 0xb87f_c000);
     }
 
     #[test]
