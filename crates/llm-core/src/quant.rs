@@ -8,6 +8,11 @@
 #![allow(clippy::needless_range_loop)]
 pub const QK: usize = 32;
 
+/// Number of QK blocks needed for `values` activation values.
+pub fn blocks_for_len(values: usize) -> usize {
+    values.div_ceil(QK)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActQ8 {
     /// Quantized values, 32 per block.
@@ -123,7 +128,7 @@ pub(crate) unsafe fn quantize_block_avx2(x: *const f32, n: usize, q: *mut i8) ->
 
 /// Quantize to int8 with a symmetric scale per block of 32.
 pub fn quantize(x: &[f32]) -> ActQ8 {
-    let nb = x.len().div_ceil(QK);
+    let nb = blocks_for_len(x.len());
     let mut q = vec![0i8; nb * QK];
     let mut d = vec![0f32; nb];
     let mut sum = vec![0i32; nb];
@@ -490,6 +495,15 @@ pub fn dequantize(a: &ActQ8) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_for_len_rounds_up_with_zero_for_empty_input() {
+        assert_eq!(blocks_for_len(0), 0);
+        assert_eq!(blocks_for_len(1), 1);
+        assert_eq!(blocks_for_len(QK), 1);
+        assert_eq!(blocks_for_len(QK + 1), 2);
+        assert_eq!(blocks_for_len(256), 8);
+    }
 
     #[test]
     fn round_trip_error_is_bounded_by_half_a_step() {
