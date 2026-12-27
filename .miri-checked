@@ -1,1 +1,1 @@
-nightly=1.103.0-nightly miri=miri 0.1.0 (bd0fb336e8 2026-12-21) rust-src=85f661bae4581eb022f4481888893cd62a2b78dc1f916e2e1dc524e9205e2904 tests=dequant:: kv4:: q5k:: q4k:: q6k:: gemm_i8::
+nightly=1.103.0-nightly miri=miri 0.1.0 (bd0fb336e8 2026-12-21) rust-src=d01b83f82826260174eb9d7c6e39ffaad1dbd237ff9a8d25a7a5026f0ee02fee tests=dequant:: kv4:: q5k:: q4k:: q6k:: gemm_i8::
