@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use crate::train::runner::{run_with, TrainConfig};
     use crate::train::scratch::{model, ScratchCfg};
-    use crate::train::{Layer, LoopCore, Model};
+    use crate::train::{LoopCore, Model};
 
     fn cfg() -> ScratchCfg {
         ScratchCfg {
