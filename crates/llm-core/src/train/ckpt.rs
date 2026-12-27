@@ -10,7 +10,6 @@
 //! for dense `Layer` models.
 
 use super::layer::{Layer, LayerLike};
-use super::loop_core::LoopCore;
 use super::optim::{AdamW, MuonHybrid, OptimState};
 use super::runner::muon_ranges;
 use super::stack::Model;
