@@ -320,8 +320,8 @@ fn load_layer<L: LayerLike>(
 mod tests {
     use super::super::optim::Optim;
     use super::*;
-    use crate::train::runner::{TrainConfig, run_with};
-    use crate::train::scratch::{ScratchCfg, model};
+    use crate::train::runner::{run_with, TrainConfig};
+    use crate::train::scratch::{model, ScratchCfg};
     use crate::train::{Layer, LoopCore, Model};
 
     fn cfg() -> ScratchCfg {

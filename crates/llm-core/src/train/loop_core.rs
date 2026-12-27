@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn generic_model_can_backprop_through_loop_core() {
-        use crate::train::{Model, masked_loss};
+        use crate::train::{masked_loss, Model};
 
         let model = Model {
             vocab: 3,
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn runner_takes_a_real_optimizer_step_on_loop_core() {
-        use crate::train::{Model, TrainConfig, run};
+        use crate::train::{run, Model, TrainConfig};
 
         let mut model = Model {
             vocab: 3,
