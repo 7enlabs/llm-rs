@@ -569,6 +569,8 @@ mod expert;
 mod gguf_layer;
 mod head;
 mod layer;
+mod loop_core;
+pub use loop_core::{LoopCache, LoopCore, LoopGrads};
 mod mla;
 mod mla_layer;
 mod mla_lora;
