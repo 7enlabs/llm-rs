@@ -84,6 +84,13 @@ impl LayerLike for LoopCore {
         self.core.unflatten(flat)
     }
 
+    fn checkpoint_kind(&self) -> u32 {
+        2
+    }
+    fn checkpoint_depth(&self) -> u32 {
+        self.loops as u32
+    }
+
     fn muon_matrices(&self) -> Vec<(usize, usize, usize)> {
         self.core.muon_matrices()
     }
