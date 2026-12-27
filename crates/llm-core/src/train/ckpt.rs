@@ -9,7 +9,7 @@
 //! layer depth and caller-owned epoch/batch/RNG progress. Versions 1 and 2 remain readable
 //! for dense `Layer` models.
 
-use super::layer::{Layer, LayerLike};
+use super::layer::LayerLike;
 use super::optim::{AdamW, MuonHybrid, OptimState};
 use super::runner::muon_ranges;
 use super::stack::Model;
@@ -32,7 +32,6 @@ const VERSION_1: u32 = 1;
 const HEADER_1: u64 = 4 + 4 + 4 + 4 + 8;
 const HEADER_2: u64 = HEADER_1 + 4;
 const HEADER_3: u64 = HEADER_2 + 40;
-const HEADER: u64 = HEADER_2;
 const KIND_ADAM: u32 = 0;
 const KIND_MUON: u32 = 1;
 
@@ -77,8 +76,8 @@ fn read_f32s(bytes: &[u8], at: &mut usize, count: usize) -> io::Result<Vec<f32>>
 /// left a 32768-byte checkpoint where 56088 bytes was the only valid length, and the next
 /// resume failed with "is 32768 bytes, expected 56088". A rename is atomic on the same
 /// filesystem, so a reader sees either the previous complete checkpoint or the new one.
-pub fn save(path: &Path, model: &Model<Layer>, state: &OptimState) -> io::Result<u64> {
-    save_layer(path, model, state, None)
+pub fn save<L: LayerLike>(path: &Path, model: &Model<L>, state: &OptimState) -> io::Result<u64> {
+    save_layer(path, model, state, &CheckpointProgress::default())
 }
 
 pub fn save_with_progress<L: LayerLike>(
@@ -87,14 +86,14 @@ pub fn save_with_progress<L: LayerLike>(
     state: &OptimState,
     progress: &CheckpointProgress,
 ) -> io::Result<u64> {
-    save_layer(path, model, state, Some(progress))
+    save_layer(path, model, state, progress)
 }
 
 fn save_layer<L: LayerLike>(
     path: &Path,
     model: &Model<L>,
     state: &OptimState,
-    progress: Option<&CheckpointProgress>,
+    progress: &CheckpointProgress,
 ) -> io::Result<u64> {
     let weights = model.flatten();
     let (kind, adam, momentum) = match state {
@@ -108,9 +107,10 @@ fn save_layer<L: LayerLike>(
     if m.len() != weights.len() || v.len() != weights.len() {
         return Err(bad("optimiser state and weights disagree on size".into()));
     }
-    let mut size = progress.map_or(HEADER, |p| {
-        HEADER_3 + 16 * model.layers.len() as u64 + p.rng_state.len() as u64
-    }) + 12 * weights.len() as u64;
+    let mut size = HEADER_3
+        + 16 * model.layers.len() as u64
+        + progress.rng_state.len() as u64
+        + 12 * weights.len() as u64;
     if let Some(momentum) = momentum {
         size += 8 + 4 * momentum.len() as u64;
     }
@@ -120,30 +120,23 @@ fn save_layer<L: LayerLike>(
     {
         let mut f = BufWriter::new(File::create(&tmp)?);
         f.write_all(&MAGIC)?;
-        f.write_all(
-            &if progress.is_some() {
-                VERSION
-            } else {
-                VERSION_2
-            }
-            .to_le_bytes(),
-        )?;
+        f.write_all(&VERSION.to_le_bytes())?;
         f.write_all(&kind.to_le_bytes())?;
         f.write_all(&adam.step_count.to_le_bytes())?;
         f.write_all(&adam.lr.to_le_bytes())?;
         f.write_all(&(weights.len() as u64).to_le_bytes())?;
-        if let Some(p) = progress {
+        {
             f.write_all(&(model.layers.len() as u64).to_le_bytes())?;
-            f.write_all(&p.epoch.to_le_bytes())?;
-            f.write_all(&p.next_batch.to_le_bytes())?;
-            f.write_all(&p.total_steps.to_le_bytes())?;
-            f.write_all(&(p.rng_state.len() as u64).to_le_bytes())?;
+            f.write_all(&progress.epoch.to_le_bytes())?;
+            f.write_all(&progress.next_batch.to_le_bytes())?;
+            f.write_all(&progress.total_steps.to_le_bytes())?;
+            f.write_all(&(progress.rng_state.len() as u64).to_le_bytes())?;
             for layer in &model.layers {
                 f.write_all(&layer.checkpoint_kind().to_le_bytes())?;
                 f.write_all(&layer.checkpoint_depth().to_le_bytes())?;
                 f.write_all(&(layer.n_params() as u64).to_le_bytes())?;
             }
-            f.write_all(&p.rng_state)?;
+            f.write_all(&progress.rng_state)?;
         }
         for x in weights.iter().chain(m.iter()).chain(v.iter()) {
             f.write_all(&x.to_le_bytes())?;
@@ -165,7 +158,7 @@ fn save_layer<L: LayerLike>(
 }
 
 /// Legacy dense API remains readable. New loop checkpoints use `load_with_progress`.
-pub fn load(path: &Path, model: &mut Model<Layer>) -> io::Result<OptimState> {
+pub fn load<L: LayerLike>(path: &Path, model: &mut Model<L>) -> io::Result<OptimState> {
     load_layer(path, model).map(|(state, _)| state)
 }
 
@@ -329,7 +322,7 @@ mod tests {
     use super::*;
     use crate::train::runner::{TrainConfig, run_with};
     use crate::train::scratch::{ScratchCfg, model};
-    use crate::train::{LoopCore, Model};
+    use crate::train::{Layer, LoopCore, Model};
 
     fn cfg() -> ScratchCfg {
         ScratchCfg {
@@ -411,7 +404,7 @@ mod tests {
         );
         let opt = opt.expect("a step allocates the optimiser");
         let wrote = save(&path, &m, &opt).unwrap();
-        assert_eq!(wrote, HEADER + 12 * m.n_params() as u64);
+        assert_eq!(wrote, HEADER_3 + 16 + 12 * m.n_params() as u64);
 
         let OptimState::AdamW(opt) = &opt else {
             panic!("the default optimiser is AdamW")
@@ -490,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             wrote,
-            HEADER + 12 * m.n_params() as u64 + 8 + 4 * momentum.len() as u64
+            HEADER_3 + 16 + 12 * m.n_params() as u64 + 8 + 4 * momentum.len() as u64
         );
 
         let mut other = model(&cfg());
@@ -646,6 +639,37 @@ mod tests {
             before,
             "reject depth before mutating weights"
         );
+    }
+
+    #[test]
+    fn version_two_checkpoints_still_load_as_adamw() {
+        let path = tmp("v2.ckpt");
+        let original = model(&cfg());
+        let n = original.n_params();
+        let mut opt = AdamW::new(n, 3e-3);
+        opt.step_count = 4;
+        let weights = original.flatten();
+        let (m, v) = opt.state();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&VERSION_2.to_le_bytes());
+        bytes.extend_from_slice(&KIND_ADAM.to_le_bytes());
+        bytes.extend_from_slice(&opt.step_count.to_le_bytes());
+        bytes.extend_from_slice(&opt.lr.to_le_bytes());
+        bytes.extend_from_slice(&(n as u64).to_le_bytes());
+        for value in weights.iter().chain(m.iter()).chain(v.iter()) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut restored_model = model(&cfg());
+        let restored = load(&path, &mut restored_model).unwrap();
+        assert_eq!(restored_model.flatten(), weights);
+        let OptimState::AdamW(restored) = restored else {
+            panic!("a version 2 AdamW checkpoint changed optimizer kind")
+        };
+        assert_eq!(restored.step_count, 4);
+        assert_eq!(restored.lr, 3e-3);
     }
 
     #[test]
