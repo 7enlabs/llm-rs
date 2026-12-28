@@ -47,6 +47,13 @@ fn le64(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+fn le_f32(b: &[u8]) -> io::Result<f32> {
+    let raw: [u8; 4] = b
+        .try_into()
+        .map_err(|_| bad("checkpoint f32 field has invalid width".into()))?;
+    Ok(f32::from_le_bytes(raw))
+}
+
 /// Read `count` f32 values at `at`, advancing the cursor; a short file is an error, never a partial read.
 fn read_f32s(bytes: &[u8], at: &mut usize, count: usize) -> io::Result<Vec<f32>> {
     let len = count
@@ -187,7 +194,7 @@ fn load_layer<L: LayerLike>(
         VERSION_1 => (
             KIND_ADAM,
             le32(&bytes[8..12]),
-            f32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            le_f32(&bytes[12..16])?,
             le64(&bytes[16..24]) as usize,
             HEADER_1 as usize,
         ),
@@ -198,7 +205,7 @@ fn load_layer<L: LayerLike>(
             (
                 le32(&bytes[8..12]),
                 le32(&bytes[12..16]),
-                f32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+                le_f32(&bytes[16..20])?,
                 le64(&bytes[20..28]) as usize,
                 HEADER_2 as usize,
             )
@@ -209,7 +216,7 @@ fn load_layer<L: LayerLike>(
             }
             let kind = le32(&bytes[8..12]);
             let step = le32(&bytes[12..16]);
-            let lr = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            let lr = le_f32(&bytes[16..20])?;
             let n = usize::try_from(le64(&bytes[20..28]))
                 .map_err(|_| bad("parameter count overflows usize".into()))?;
             if le64(&bytes[28..36]) != model.layers.len() as u64 {
