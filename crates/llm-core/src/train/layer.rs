@@ -670,6 +670,13 @@ pub trait LayerLike {
     fn n_params(&self) -> usize;
     fn flatten(&self) -> Vec<f32>;
     fn unflatten(&mut self, flat: &[f32]);
+    /// Architecture identifier and recurrent depth stored with optimizer state.
+    fn checkpoint_kind(&self) -> u32 {
+        1
+    }
+    fn checkpoint_depth(&self) -> u32 {
+        1
+    }
     /// Matrix slices eligible for Muon, as `(offset, rows, cols)` in `flatten()` order.
     fn muon_matrices(&self) -> Vec<(usize, usize, usize)>;
 }
