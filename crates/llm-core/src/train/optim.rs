@@ -3,6 +3,12 @@
 
 use super::cross_entropy;
 
+#[cfg(test)]
+#[test]
+fn empty_batch_has_zero_loss_and_no_gradients() {
+    assert_eq!(masked_loss(&[], &[], &[]), (0.0, Vec::new()));
+}
+
 /// Mean cross entropy over the tokens the mask marks live, and the gradient of that same average on each
 /// token's logits.
 ///
@@ -12,7 +18,10 @@ pub fn masked_loss(logits: &[Vec<f32>], targets: &[usize], mask: &[bool]) -> (f3
     assert_eq!(logits.len(), mask.len(), "one mask entry per token");
     assert_eq!(targets.len(), mask.len(), "one target per token");
     let live = mask.iter().filter(|m| **m).count();
-    let mut dlogits = vec![vec![0f32; logits[0].len()]; logits.len()];
+    let mut dlogits = logits
+        .first()
+        .map(|row| vec![vec![0f32; row.len()]; logits.len()])
+        .unwrap_or_default();
     if live == 0 {
         return (0.0, dlogits);
     }
