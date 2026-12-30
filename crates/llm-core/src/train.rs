@@ -278,8 +278,7 @@ pub fn cross_entropy(logits: &[f32], target: usize) -> (f32, Vec<f32>) {
     for v in p.iter_mut() {
         *v /= sum;
     }
-    let lse = mx + sum.ln();
-    let loss = lse - logits[target];
+    let loss = (mx - logits[target]) + sum.ln();
     p[target] -= 1.0;
     (loss, p)
 }
@@ -328,6 +327,12 @@ mod loss_tests {
             );
         }
         assert!(loss.is_finite());
+    }
+
+    #[test]
+    fn cross_entropy_preserves_loss_at_large_common_offset() {
+        let (loss, _) = cross_entropy(&[1e20, 1e20], 0);
+        assert!((loss - 2.0_f32.ln()).abs() < 1e-6);
     }
 
     #[test]
