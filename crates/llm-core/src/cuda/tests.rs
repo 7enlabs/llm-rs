@@ -353,3 +353,52 @@ fn device_info_summary_names_compute_sm_and_versions() {
         "sm_86, 40 SMs, 2100 MHz, CUDA runtime 13000 driver 13010"
     );
 }
+
+#[test]
+fn generic_host_weight_preserves_rows_for_f32_and_quantized_v2() {
+    let rows = 2usize;
+    let cols = 256usize;
+    let data: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 17) % 61) as f32 * 0.01 - 0.3)
+        .collect();
+    let f32_mat = Mat::F32 {
+        data: data.clone(),
+        rows,
+        cols,
+    };
+    match host_weight_from_rows(&f32_mat, false, false) {
+        HostWeight::F32(v) => assert_eq!(v, data),
+        _ => panic!("f32 storage expected"),
+    }
+    match host_weight_from_rows(&f32_mat, true, false) {
+        HostWeight::F16(v) => {
+            let mut want = Vec::new();
+            let mut row16 = Vec::new();
+            for r in 0..rows {
+                crate::model::f32_to_f16_vec(&data[r * cols..(r + 1) * cols], &mut row16);
+                want.extend_from_slice(&row16);
+            }
+            assert_eq!(v, want);
+        }
+        _ => panic!("f16 storage expected"),
+    }
+    match host_weight_from_rows(&f32_mat, false, true) {
+        HostWeight::BF16(v) => {
+            let want: Vec<u16> = data.iter().map(|&x| crate::model::f32_to_bf16(x)).collect();
+            assert_eq!(v, want);
+        }
+        _ => panic!("bf16 storage expected"),
+    }
+    let q = Mat::Q4KV2(crate::q4k_v2::pack_f32(&data, rows, cols));
+    let h = host_weight_from_rows(&q, true, false);
+    match h {
+        HostWeight::F16(v) => {
+            assert_eq!(v.len(), rows * cols);
+            assert!(
+                v.iter().any(|&x| x != 0),
+                "dequantised f16 weights must not be all zero"
+            );
+        }
+        _ => panic!("f16 storage expected for Q4KV2"),
+    }
+}

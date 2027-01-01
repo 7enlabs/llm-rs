@@ -217,6 +217,34 @@ unsafe fn init() -> Result<Device, String> {
     })
 }
 
+/// Dequantise an in-memory matrix row by row into the storage the CUDA path wants.
+/// This is the generic fallback for every layout except Q8/Q8x4; it is separate so
+/// host tests can verify row order and dtype without a CUDA device.
+fn host_weight_from_rows(m: &Mat, want_f16: bool, want_bf16: bool) -> HostWeight {
+    let (rows, cols) = (m.rows(), m.cols());
+    if want_f16 {
+        let mut h = Vec::with_capacity(rows * cols);
+        let mut row16 = Vec::with_capacity(cols);
+        for r in 0..rows {
+            crate::model::f32_to_f16_vec(&m.row(r), &mut row16);
+            h.extend_from_slice(&row16);
+        }
+        HostWeight::F16(h)
+    } else if want_bf16 {
+        let mut h = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            h.extend(m.row(r).iter().map(|&x| crate::model::f32_to_bf16(x)));
+        }
+        HostWeight::BF16(h)
+    } else {
+        let mut w = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            w.extend_from_slice(&m.row(r));
+        }
+        HostWeight::F32(w)
+    }
+}
+
 impl Device {
     /// Dequantise a weight and leave it on the device, once per host matrix.
     ///
@@ -331,32 +359,7 @@ impl Device {
                         rows,
                         cols,
                         m as *const Mat as usize,
-                        Box::new(move || {
-                            if want_f16 {
-                                let mut h = Vec::with_capacity(rows * cols);
-                                let mut row16 = Vec::with_capacity(cols);
-                                for r in 0..rows {
-                                    let row = m.row(r);
-                                    crate::model::f32_to_f16_vec(&row, &mut row16);
-                                    h.extend_from_slice(&row16);
-                                }
-                                HostWeight::F16(h)
-                            } else if want_bf16 {
-                                let mut h = Vec::with_capacity(rows * cols);
-                                for r in 0..rows {
-                                    h.extend(
-                                        m.row(r).iter().map(|&x| crate::model::f32_to_bf16(x)),
-                                    );
-                                }
-                                HostWeight::BF16(h)
-                            } else {
-                                let mut w = Vec::with_capacity(rows * cols);
-                                for r in 0..rows {
-                                    w.extend_from_slice(&m.row(r));
-                                }
-                                HostWeight::F32(w)
-                            }
-                        }),
+                        Box::new(move || host_weight_from_rows(m, want_f16, want_bf16)),
                     )
                 }
             };
