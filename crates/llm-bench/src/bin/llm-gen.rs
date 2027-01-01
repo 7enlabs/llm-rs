@@ -40,6 +40,10 @@ fn main() {
     // only honest source for it is the driver. Printed before the model loads, so it is the
     // idle figure, and again at the end, so both ends of the run are on the record.
     #[cfg(all(feature = "cuda", unix))]
+    if let Some(info) = llm_core::cuda::device_info() {
+        eprintln!("[cuda device 0: {info}]");
+    }
+    #[cfg(all(feature = "cuda", unix))]
     if let Some((free, total)) = llm_core::cuda::vram_bytes() {
         eprintln!(
             "[vram idle {:.2} / {:.2} GiB free]",
