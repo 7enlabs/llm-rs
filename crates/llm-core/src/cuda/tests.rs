@@ -337,3 +337,19 @@ fn the_four_row_layout_rejects_a_row_remainder() {
         "1023 rows must not pack into the four-row layout"
     );
 }
+
+#[test]
+fn device_info_summary_names_compute_sm_and_versions() {
+    let info = DeviceInfo {
+        compute_major: 8,
+        compute_minor: 6,
+        multiprocessors: 40,
+        clock_khz: 2_100_000,
+        runtime_version: 13000,
+        driver_version: 13010,
+    };
+    assert_eq!(
+        info.to_string(),
+        "sm_86, 40 SMs, 2100 MHz, CUDA runtime 13000 driver 13010"
+    );
+}

@@ -12,6 +12,7 @@ type CudaVersion = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaErrorString = unsafe extern "C" fn(i32) -> *const c_char;
 type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
+type CudaDeviceGetAttribute = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
 type CublasCreate = unsafe extern "C" fn(*mut Handle) -> i32;
 type CublasDestroy = unsafe extern "C" fn(Handle) -> i32;
 /// FP16 storage, FP32 accumulate: `cublasGemmEx` with `CUDA_R_16F` operands and
@@ -97,6 +98,7 @@ struct Api {
     device_count: CudaDeviceCount,
     error_string: CudaErrorString,
     mem_get_info: CudaMemGetInfo,
+    device_attribute: CudaDeviceGetAttribute,
     handle: Handle,
 }
 unsafe impl Send for Api {}
@@ -186,6 +188,7 @@ unsafe fn init() -> Result<Device, String> {
         device_count: symbol(runtime, b"cudaGetDeviceCount\0")?,
         error_string: symbol(runtime, b"cudaGetErrorString\0")?,
         mem_get_info: symbol(runtime, b"cudaMemGetInfo\0")?,
+        device_attribute: symbol(runtime, b"cudaDeviceGetAttribute\0")?,
         handle: std::ptr::null_mut(),
     };
     let (mut runtime_ver, mut driver_ver, mut ndev) = (0i32, 0i32, 0i32);
@@ -317,10 +320,48 @@ impl Device {
                         }),
                     )
                 }
-                _ => return Err("CUDA backend supports Q8_0 layouts only".into()),
+                // Any matrix that already lives in host memory can be dequantised a row at a
+                // time. `File` is deliberately excluded: its rows are a streaming cache for a
+                // mixture of experts, and uploading every row would turn a small resident set
+                // into a copy of the whole file in VRAM.
+                Mat::File(_) => return Err("CUDA backend skips Mat::File weights".into()),
+                _ => {
+                    let (rows, cols) = (m.rows(), m.cols());
+                    (
+                        rows,
+                        cols,
+                        m as *const Mat as usize,
+                        Box::new(move || {
+                            if want_f16 {
+                                let mut h = Vec::with_capacity(rows * cols);
+                                let mut row16 = Vec::with_capacity(cols);
+                                for r in 0..rows {
+                                    let row = m.row(r);
+                                    crate::model::f32_to_f16_vec(&row, &mut row16);
+                                    h.extend_from_slice(&row16);
+                                }
+                                HostWeight::F16(h)
+                            } else if want_bf16 {
+                                let mut h = Vec::with_capacity(rows * cols);
+                                for r in 0..rows {
+                                    h.extend(
+                                        m.row(r).iter().map(|&x| crate::model::f32_to_bf16(x)),
+                                    );
+                                }
+                                HostWeight::BF16(h)
+                            } else {
+                                let mut w = Vec::with_capacity(rows * cols);
+                                for r in 0..rows {
+                                    w.extend_from_slice(&m.row(r));
+                                }
+                                HostWeight::F32(w)
+                            }
+                        }),
+                    )
+                }
             };
         if cols == 0 || rows == 0 || cols % 32 != 0 {
-            return Err("invalid Q8 GEMV shape".into());
+            return Err("invalid CUDA GEMV shape".into());
         }
         if !self.weights.contains_key(&key) {
             let w = dequant();
@@ -677,6 +718,66 @@ impl Device {
 
 /// Free and total device memory in bytes, as the runtime reports them.
 ///
+/// Static device facts used by benchmarks to prove which GPU and which SM count actually ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub compute_major: i32,
+    pub compute_minor: i32,
+    pub multiprocessors: i32,
+    pub clock_khz: i32,
+    pub runtime_version: i32,
+    pub driver_version: i32,
+}
+
+impl std::fmt::Display for DeviceInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sm_{}{}, {} SMs, {} MHz, CUDA runtime {} driver {}",
+            self.compute_major,
+            self.compute_minor,
+            self.multiprocessors,
+            self.clock_khz / 1000,
+            self.runtime_version,
+            self.driver_version
+        )
+    }
+}
+
+/// Query SM count, compute capability, clock and runtime/driver versions from the driver.
+///
+/// `None` when no CUDA device initialises. This is a diagnostic only; it does not
+/// change dispatch or allocate memory.
+pub fn device_info() -> Option<DeviceInfo> {
+    let mut guard = DEVICE.lock().ok()?;
+    if guard.is_none() {
+        let res = unsafe { init() };
+        if let Err(e) = &res {
+            eprintln!("llm-rs cuda: init failed ({e})");
+        }
+        *guard = Some(res);
+    }
+    let device = guard.as_mut()?.as_mut().ok()?;
+    let attr = |which: i32| -> Option<i32> {
+        let mut value = 0i32;
+        let rc = unsafe { (device.api.device_attribute)(&mut value, which, 0) };
+        (rc == 0).then_some(value)
+    };
+    let (mut rv, mut dv) = (0i32, 0i32);
+    unsafe {
+        let _ = (device.api.runtime_version)(&mut rv);
+        let _ = (device.api.driver_version)(&mut dv);
+    }
+    Some(DeviceInfo {
+        compute_major: attr(75)?,
+        compute_minor: attr(76)?,
+        multiprocessors: attr(16)?,
+        clock_khz: attr(13)?,
+        runtime_version: rv,
+        driver_version: dv,
+    })
+}
+
 /// Issue #413 asks for VRAM and the only defensible answer is the number the driver
 /// returns on the card that ran the measurement, not a calculation from tensor sizes.
 /// `None` when CUDA is not loaded or the device did not initialise.
@@ -716,7 +817,7 @@ pub fn device_runs() -> (usize, usize) {
 /// A whole prompt chunk through one cuBLAS call per weight. `None` means the caller should
 /// fall back to one matvec per activation, which is what every non-CUDA build does.
 pub fn try_gemm_batch(m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
-    if acts.len() < 2 || !matches!(m, Mat::Q8(_) | Mat::Q8x4(_)) {
+    if acts.len() < 2 || matches!(m, Mat::File(_)) {
         return None;
     }
     let mut guard = DEVICE.lock().ok()?;
@@ -748,7 +849,7 @@ pub fn try_gemm_batch(m: &Mat, acts: &[ActQ8]) -> Option<Vec<Vec<f32>>> {
 }
 
 pub fn try_gemv(m: &Mat, act: &ActQ8) -> Option<Vec<f32>> {
-    if !matches!(m, Mat::Q8(_) | Mat::Q8x4(_)) {
+    if matches!(m, Mat::File(_)) {
         DEVICE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
@@ -792,7 +893,7 @@ mod batched_tests {
 
     fn packed(rows: usize, cols: usize) -> Mat {
         let q: Vec<i8> = (0..rows * cols)
-            .map(|i| ((i * 37) % 251) as i8 - 125)
+            .map(|i| (((i * 37) % 251) as i32 - 125) as i8)
             .collect();
         let scales = vec![0.0078125f32; rows * cols / 32];
         Mat::Q8(crate::packed::PackedQ8 {
