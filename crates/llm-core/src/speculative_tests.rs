@@ -568,7 +568,7 @@ fn sampling_matches_the_target_distribution() {
                     &[d as u32],
                     std::slice::from_ref(&pl),
                     std::slice::from_ref(&ql),
-                    &[ua, ub],
+                    &[ua, ub, 0.5],
                 )
                 .expect("verify");
                 got[out.tokens[0] as usize] += pd as f64 / (cells * cells) as f64;
@@ -608,9 +608,25 @@ fn an_accepted_token_still_consumes_a_uniform() {
     let p = [0.5f32, 0.5];
     let l = |d: &[f32]| d.iter().map(|x| x.ln()).collect::<Vec<f32>>();
     // with p == q the ratio is 1.0, so u = 0.999 must still accept
-    let a = verify_sampled(&[1], &[l(&p)], &[l(&q)], &[0.999, 0.5]).expect("verify");
+    let a = verify_sampled(&[1], &[l(&p)], &[l(&q)], &[0.999, 0.5, 0.5]).expect("verify");
     assert_eq!(a.tokens, vec![1]);
     assert_eq!(a.from_draft, 1);
+}
+
+/// The bonus after a fully accepted draft must use its own uniform. Reusing `u[0]` would make a run with
+/// `u[0]` high emit the high bucket regardless of the target's bonus distribution.
+#[test]
+fn the_bonus_draw_uses_its_own_uniform() {
+    let p = [0.5f32, 0.5];
+    let q = [0.5f32, 0.5];
+    let l = |d: &[f32]| d.iter().map(|x| x.ln()).collect::<Vec<f32>>();
+    // draft 0 is accepted because p == q; bonus uses u[2] = 0.9, which must pick bucket 1.
+    let a = verify_sampled(&[0], &[l(&p)], &[l(&q), l(&q)], &[0.1, 0.2, 0.9]).expect("verify");
+    assert_eq!(a.tokens, vec![0, 1], "bonus must use u[2], not u[0]");
+    assert!(
+        verify_sampled(&[0], &[l(&p)], &[l(&q), l(&q)], &[0.1, 0.2]).is_err(),
+        "bonus uniform is required"
+    );
 }
 
 /// The residual is where the probability mass the draft over-claimed has to go, and it must be a
@@ -702,14 +718,15 @@ fn a_sampled_batched_round_keeps_the_distribution() {
             let mut committed = vec![3u32];
             let mut cache = Kv::half(1, 32, 2, 2);
             cache.set_len(1);
-            // exactly the two uniforms the round needs: accept, then the residual draw
-            let pair = [
+            // three uniforms: accept, residual, bonus
+            let triple = [
                 (a as f64 + 0.5) / cells as f64,
                 (b as f64 + 0.5) / cells as f64,
+                0.5,
             ];
             let mut next = 0usize;
             let mut gen = || {
-                let v = pair[next.min(1)];
+                let v = triple[next.min(2)];
                 next += 1;
                 v
             };

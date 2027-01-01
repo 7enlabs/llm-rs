@@ -469,6 +469,9 @@ impl<'a> SliceDraft<'a> {
 /// target would. [`sampling_matches_the_target_distribution`] checks that with a fixed seed.
 ///
 /// `u` holds **two** uniforms per draft position: `u[2i]` decides acceptance, `u[2i + 1]` draws the replacement.
+/// When `target_logits` has the extra bonus row, `u[2k]` draws that bonus. The bonus draw cannot reuse another
+/// uniform: the accept decision and every replacement already consumed their own, and reusing one makes the
+/// output distribution wrong while an individual run still looks reasonable.
 /// They must be independent, and taking one uniform for both steps is the mistake that makes the output
 /// distribution wrong while every individual run still looks reasonable: the accept decision and the residual
 /// draw end up correlated, and the test in this module fails on the first bucket.
@@ -495,10 +498,11 @@ pub fn verify_sampled(
             ),
         });
     }
-    if u.len() < 2 * k {
+    let bonus_draws = usize::from(target_logits.len() == k + 1);
+    if u.len() < 2 * k + bonus_draws {
         return Err(Mismatch {
             why: format!(
-                "{k} draft tokens but {} uniform draws; two are needed per position",
+                "{k} draft tokens but {} uniform draws; two are needed per position and one for the bonus",
                 u.len()
             ),
         });
@@ -543,9 +547,7 @@ pub fn verify_sampled(
 
     if target_logits.len() == k + 1 {
         let q = softmax(&target_logits[k]);
-        // the bonus draw needs its own uniform; with only the accept/residual pairs given, reuse the first one,
-        // which is independent of the target's own distribution
-        let pick = draw(&q, u[0])?;
+        let pick = draw(&q, u[2 * k])?;
         tokens.push(pick);
     }
     Ok(Accepted {
@@ -737,9 +739,10 @@ where
         });
     }
 
-    // draw the uniforms after the pass, so a caller's generator advances the same way whatever happens
-    let mut us = Vec::with_capacity(2 * drafted.len());
-    for _ in 0..2 * drafted.len() {
+    // draw the uniforms after the pass, so a caller's generator advances the same way whatever happens.
+    // `rows` always has the extra bonus row here, so one more draw is needed than the pair per position.
+    let mut us = Vec::with_capacity(2 * drafted.len() + 1);
+    for _ in 0..2 * drafted.len() + 1 {
         us.push(u());
     }
     let a = verify_sampled(drafted, draft_logits, &rows, &us)?;
