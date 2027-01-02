@@ -6,6 +6,7 @@ measurements, and fails when logits/top1 leave the thresholds. It is designed
 to run on a GPU host (for example a Kaggle T4 kernel); `--self-test` checks the
 parser and thresholds on a host without CUDA.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -21,7 +22,9 @@ from pathlib import Path
 def parse_gen(stdout: str, stderr: str) -> dict:
     text = stdout + "\n" + stderr
     out = re.search(r"--- output \(([0-9.]+) s, ([0-9.]+) tok/s\)", text)
-    prefill = re.search(r"prefill ([0-9.]+) s for (\d+) tokens \(([0-9.]+) tok/s\)", text)
+    prefill = re.search(
+        r"prefill ([0-9.]+) s for (\d+) tokens \(([0-9.]+) tok/s\)", text
+    )
     dev = re.search(r"\[cuda gemv on device (\d+), fell back (\d+)\]", text)
     vram = re.search(r"\[vram after decode ([0-9.]+) / ([0-9.]+) GiB free\]", text)
     # llm-gen prints the phase line and generated text on stdout, diagnostics on stderr.
@@ -38,8 +41,10 @@ def parse_gen(stdout: str, stderr: str) -> dict:
 
 
 def compare_logits(cpu_path: Path, cuda_path: Path) -> dict:
-    a = array.array("f"); a.frombytes(cpu_path.read_bytes())
-    b = array.array("f"); b.frombytes(cuda_path.read_bytes())
+    a = array.array("f")
+    a.frombytes(cpu_path.read_bytes())
+    b = array.array("f")
+    b.frombytes(cuda_path.read_bytes())
     if len(a) != len(b) or not a:
         raise ValueError(f"logit lengths differ: {len(a)} vs {len(b)}")
     diffs = [abs(x - y) for x, y in zip(a, b)]
@@ -61,6 +66,7 @@ def run(cmd: list[str], env: dict, timeout: int = 600) -> tuple[int, str, str]:
 
 def arm_env(cuda: bool) -> dict:
     import os
+
     e = os.environ.copy()
     e["LLM_RS_CUDA"] = "1" if cuda else "0"
     e["LLM_RS_CUDA_F16"] = "1" if cuda else "0"
@@ -109,33 +115,56 @@ def main() -> int:
         for trial in range(1, args.trials + 1):
             for arm, gen in (("cpu", args.gen_cpu), ("cuda_f16", args.gen_cuda)):
                 for prompt in args.prompt:
-                    rc, out, err = run([str(gen), str(path), prompt, str(args.tokens), "0"], arm_env(arm == "cuda_f16"))
+                    rc, out, err = run(
+                        [str(gen), str(path), prompt, str(args.tokens), "0"],
+                        arm_env(arm == "cuda_f16"),
+                    )
                     m = parse_gen(out, err)
-                    m.update(model=path.name, arm=arm, prompt=prompt, trial=trial, rc=rc)
+                    m.update(
+                        model=path.name, arm=arm, prompt=prompt, trial=trial, rc=rc
+                    )
                     rows.append(m)
                     if rc:
-                        print(f"FAIL model={path.name} arm={arm} prompt={prompt!r} rc={rc}", file=sys.stderr)
+                        print(
+                            f"FAIL model={path.name} arm={arm} prompt={prompt!r} rc={rc}",
+                            file=sys.stderr,
+                        )
                         print((out + err)[-2000:], file=sys.stderr)
         for ids in args.ids:
             logs = {}
             for arm, ids_bin in (("cpu", args.ids_cpu), ("cuda_f16", args.ids_cuda)):
                 out_path = Path(f"/tmp/{path.name}-{arm}.f32")
-                rc, out, err = run([str(ids_bin), str(path), ids, str(out_path)], arm_env(arm == "cuda_f16"))
+                rc, out, err = run(
+                    [str(ids_bin), str(path), ids, str(out_path)],
+                    arm_env(arm == "cuda_f16"),
+                )
                 if rc:
-                    print(f"FAIL logits model={path.name} arm={arm} rc={rc}", file=sys.stderr)
+                    print(
+                        f"FAIL logits model={path.name} arm={arm} rc={rc}",
+                        file=sys.stderr,
+                    )
                     return 1
                 logs[arm] = out_path
             lag = compare_logits(logs["cpu"], logs["cuda_f16"])
             print(f"LOGITS model={path.name} ids={ids} {json.dumps(lag)}")
             if not lag["same_top1"] or lag["max_abs"] > args.max_abs:
-                print(f"FAIL parity model={path.name} ids={ids} threshold max_abs={args.max_abs}", file=sys.stderr)
+                print(
+                    f"FAIL parity model={path.name} ids={ids} threshold max_abs={args.max_abs}",
+                    file=sys.stderr,
+                )
                 return 1
     for model in sorted({r["model"] for r in rows}):
         for arm in ("cpu", "cuda_f16"):
-            ok = [r for r in rows if r["model"] == model and r["arm"] == arm and r["rc"] == 0]
+            ok = [
+                r
+                for r in rows
+                if r["model"] == model and r["arm"] == arm and r["rc"] == 0
+            ]
             ts = [r["decode_tps"] for r in ok if r["decode_tps"] is not None]
             fb = sum(r["fallback"] for r in ok)
-            print(f"SUMMARY model={model} arm={arm} samples={len(ok)} median={statistics.median(ts) if ts else None} min={min(ts) if ts else None} max={max(ts) if ts else None} fallback={fb}")
+            print(
+                f"SUMMARY model={model} arm={arm} samples={len(ok)} median={statistics.median(ts) if ts else None} min={min(ts) if ts else None} max={max(ts) if ts else None} fallback={fb}"
+            )
     return 0
 
 
