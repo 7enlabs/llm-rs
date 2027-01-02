@@ -8,6 +8,14 @@ type Handle = *mut c_void;
 type CudaMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
 type CudaFree = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> i32;
+type CudaMemcpyAsync =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
+type CudaHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
+type CudaFreeHost = unsafe extern "C" fn(*mut c_void) -> i32;
+type CudaStreamCreate = unsafe extern "C" fn(*mut *mut c_void, u32) -> i32;
+type CudaStreamSync = unsafe extern "C" fn(*mut c_void) -> i32;
+type CudaStreamDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+type CublasSetStream = unsafe extern "C" fn(Handle, *mut c_void) -> i32;
 type CudaVersion = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaErrorString = unsafe extern "C" fn(i32) -> *const c_char;
@@ -99,6 +107,13 @@ struct Api {
     error_string: CudaErrorString,
     mem_get_info: CudaMemGetInfo,
     device_attribute: CudaDeviceGetAttribute,
+    memcpy_async: CudaMemcpyAsync,
+    host_alloc: CudaHostAlloc,
+    free_host: CudaFreeHost,
+    stream_create: CudaStreamCreate,
+    stream_sync: CudaStreamSync,
+    stream_destroy: CudaStreamDestroy,
+    set_stream: CublasSetStream,
     handle: Handle,
 }
 unsafe impl Send for Api {}
@@ -129,6 +144,10 @@ struct Device {
     dy: (*mut c_void, usize),
     /// f16 activation staging, used when `f16` is on.
     dh: (*mut c_void, usize),
+    /// Pinned host staging for the decode path, so copies can run async on `stream`.
+    hx_host: (*mut c_void, usize),
+    hy_host: (*mut c_void, usize),
+    stream: *mut c_void,
 }
 unsafe impl Send for Device {}
 
@@ -142,6 +161,14 @@ impl Drop for Device {
                 if cap > 0 && !ptr.is_null() {
                     let _ = (self.api.free)(ptr);
                 }
+            }
+            for (ptr, cap) in [self.hx_host, self.hy_host] {
+                if cap > 0 && !ptr.is_null() {
+                    let _ = (self.api.free_host)(ptr);
+                }
+            }
+            if !self.stream.is_null() {
+                let _ = (self.api.stream_destroy)(self.stream);
             }
             let _ = (self.api.destroy)(self.api.handle);
         }
@@ -189,6 +216,13 @@ unsafe fn init() -> Result<Device, String> {
         error_string: symbol(runtime, b"cudaGetErrorString\0")?,
         mem_get_info: symbol(runtime, b"cudaMemGetInfo\0")?,
         device_attribute: symbol(runtime, b"cudaDeviceGetAttribute\0")?,
+        memcpy_async: symbol(runtime, b"cudaMemcpyAsync\0")?,
+        host_alloc: symbol(runtime, b"cudaHostAlloc\0")?,
+        free_host: symbol(runtime, b"cudaFreeHost\0")?,
+        stream_create: symbol(runtime, b"cudaStreamCreate\0")?,
+        stream_sync: symbol(runtime, b"cudaStreamSynchronize\0")?,
+        stream_destroy: symbol(runtime, b"cudaStreamDestroy\0")?,
+        set_stream: symbol(blas, b"cublasSetStream_v2\0")?,
         handle: std::ptr::null_mut(),
     };
     let (mut runtime_ver, mut driver_ver, mut ndev) = (0i32, 0i32, 0i32);
@@ -206,6 +240,18 @@ unsafe fn init() -> Result<Device, String> {
     if rc != 0 {
         return Err(format!("cublasCreate_v2 failed rc={rc}"));
     }
+    let mut stream = std::ptr::null_mut();
+    let src = (api.stream_create)(&mut stream, 0);
+    if src != 0 {
+        let _ = (api.destroy)(api.handle);
+        return Err(format!("cudaStreamCreate failed rc={src}"));
+    }
+    let ssrc = (api.set_stream)(api.handle, stream);
+    if ssrc != 0 {
+        let _ = (api.stream_destroy)(stream);
+        let _ = (api.destroy)(api.handle);
+        return Err(format!("cublasSetStream_v2 failed rc={ssrc}"));
+    }
     Ok(Device {
         api,
         weights: HashMap::new(),
@@ -214,6 +260,9 @@ unsafe fn init() -> Result<Device, String> {
         dx: (std::ptr::null_mut(), 0),
         dy: (std::ptr::null_mut(), 0),
         dh: (std::ptr::null_mut(), 0),
+        hx_host: (std::ptr::null_mut(), 0),
+        hy_host: (std::ptr::null_mut(), 0),
+        stream,
     })
 }
 
@@ -243,6 +292,25 @@ fn host_weight_from_rows(m: &Mat, want_f16: bool, want_bf16: bool) -> HostWeight
         }
         HostWeight::F32(w)
     }
+}
+
+unsafe fn slot_host(
+    api: &Api,
+    buf: &mut (*mut c_void, usize),
+    bytes: usize,
+) -> Result<*mut c_void, String> {
+    if buf.1 < bytes {
+        if !buf.0.is_null() {
+            let _ = (api.free_host)(buf.0);
+        }
+        let mut p = std::ptr::null_mut();
+        if (api.host_alloc)(&mut p, bytes.max(1), 0) != 0 {
+            *buf = (std::ptr::null_mut(), 0);
+            return Err("cudaHostAlloc failed".into());
+        }
+        *buf = (p, bytes.max(1));
+    }
+    Ok(buf.0)
 }
 
 impl Device {
@@ -432,9 +500,12 @@ impl Device {
         }
         let dx = self.slot_activation(cols)?;
         let dy = self.slot_output(rows)?;
+        let hx = slot_host(&self.api, &mut self.hx_host, cols * 4)?;
+        let hy = slot_host(&self.api, &mut self.hy_host, rows * 4)?;
         (|| {
-            if (self.api.memcpy)(dx, x.as_ptr() as *const c_void, cols * 4, 1) != 0 {
-                return Err("cudaMemcpy activation failed".into());
+            std::ptr::copy_nonoverlapping(x.as_ptr(), hx as *mut f32, cols);
+            if (self.api.memcpy_async)(dx, hx, cols * 4, 1, self.stream) != 0 {
+                return Err("cudaMemcpyAsync activation failed".into());
             }
             let alpha = 1.0f32;
             let beta = 0.0f32;
@@ -457,17 +528,13 @@ impl Device {
             {
                 return Err("cublasSgemv_v2 failed".into());
             }
-            let mut out = vec![0f32; rows];
-            if (self.api.memcpy)(
-                out.as_mut_ptr() as *mut c_void,
-                dy as *const c_void,
-                rows * 4,
-                2,
-            ) != 0
-            {
-                return Err("cudaMemcpy output failed".into());
+            if (self.api.memcpy_async)(hy, dy as *const c_void, rows * 4, 2, self.stream) != 0 {
+                return Err("cudaMemcpyAsync output failed".into());
             }
-            Ok(out)
+            if (self.api.stream_sync)(self.stream) != 0 {
+                return Err("cudaStreamSynchronize failed".into());
+            }
+            Ok(std::slice::from_raw_parts(hy as *const f32, rows).to_vec())
         })()
     }
 
@@ -510,9 +577,12 @@ impl Device {
         };
         let dx = self.slot_activation_h(cols)?;
         let dy = self.slot_output(rows)?;
+        let host_x = slot_host(&self.api, &mut self.hx_host, hx.len() * 2)?;
+        let host_y = slot_host(&self.api, &mut self.hy_host, rows * 4)?;
         (|| {
-            if (self.api.memcpy)(dx, hx.as_ptr() as *const c_void, hx.len() * 2, 1) != 0 {
-                return Err("cudaMemcpy activation failed".into());
+            std::ptr::copy_nonoverlapping(hx.as_ptr() as *const c_void, host_x, hx.len() * 2);
+            if (self.api.memcpy_async)(dx, host_x, hx.len() * 2, 1, self.stream) != 0 {
+                return Err("cudaMemcpyAsync activation failed".into());
             }
             let alpha = 1.0f32;
             let beta = 0.0f32;
@@ -551,17 +621,13 @@ impl Device {
             if rc != 0 {
                 return Err(format!("cublasGemmEx failed rc={rc}"));
             }
-            let mut out = vec![0f32; rows];
-            if (self.api.memcpy)(
-                out.as_mut_ptr() as *mut c_void,
-                dy as *const c_void,
-                rows * 4,
-                2,
-            ) != 0
-            {
-                return Err("cudaMemcpy output failed".into());
+            if (self.api.memcpy_async)(host_y, dy as *const c_void, rows * 4, 2, self.stream) != 0 {
+                return Err("cudaMemcpyAsync output failed".into());
             }
-            Ok(out)
+            if (self.api.stream_sync)(self.stream) != 0 {
+                return Err("cudaStreamSynchronize failed".into());
+            }
+            Ok(std::slice::from_raw_parts(host_y as *const f32, rows).to_vec())
         })()
     }
 
@@ -623,6 +689,9 @@ impl Device {
         };
         let alpha = 1.0f32;
         let beta = 0.0f32;
+        if (self.api.stream_sync)(self.stream) != 0 {
+            return Err("cudaStreamSynchronize failed before batched GEMM".into());
+        }
         let rc = (self.api.gemm_ex)(
             self.api.handle,
             1, // CUBLAS_OP_T
@@ -646,6 +715,9 @@ impl Device {
         );
         if rc != 0 {
             return Err(format!("cublasGemmEx batched failed rc={rc}"));
+        }
+        if (self.api.stream_sync)(self.stream) != 0 {
+            return Err("cudaStreamSynchronize failed after batched GEMM".into());
         }
         let mut flat = vec![0f32; rows * b];
         if (self.api.memcpy)(
